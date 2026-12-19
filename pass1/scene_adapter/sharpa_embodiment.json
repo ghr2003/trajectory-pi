@@ -1,0 +1,507 @@
+{
+  "hands": {
+    "left": {
+      "root_body": "left_hand_C_MC",
+      "joint_actuator_map": {
+        "left_thumb_CMC_FE": "left_thumb_CMC_FE",
+        "left_thumb_CMC_AA": "left_thumb_CMC_AA",
+        "left_thumb_MCP_FE": "left_thumb_MCP_FE",
+        "left_thumb_MCP_AA": "left_thumb_MCP_AA",
+        "left_thumb_IP": "left_thumb_IP",
+        "left_index_MCP_FE": "left_index_MCP_FE",
+        "left_index_MCP_AA": "left_index_MCP_AA",
+        "left_index_PIP": "left_index_PIP",
+        "left_index_DIP": "left_index_DIP",
+        "left_middle_MCP_FE": "left_middle_MCP_FE",
+        "left_middle_MCP_AA": "left_middle_MCP_AA",
+        "left_middle_PIP": "left_middle_PIP",
+        "left_middle_DIP": "left_middle_DIP",
+        "left_ring_MCP_FE": "left_ring_MCP_FE",
+        "left_ring_MCP_AA": "left_ring_MCP_AA",
+        "left_ring_PIP": "left_ring_PIP",
+        "left_ring_DIP": "left_ring_DIP",
+        "left_pinky_CMC": "left_pinky_CMC",
+        "left_pinky_MCP_FE": "left_pinky_MCP_FE",
+        "left_pinky_MCP_AA": "left_pinky_MCP_AA",
+        "left_pinky_PIP": "left_pinky_PIP",
+        "left_pinky_DIP": "left_pinky_DIP"
+      },
+      "contact_surfaces": {
+        "thumb": {
+          "body": "left_thumb_DP",
+          "collision_geom_names": [
+            "left_thumb_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_TH",
+            "left__elastomer_HB1_TH"
+          ],
+          "shell_mesh_names": [
+            "DP_Visual_HB1_TH",
+            "left__DP_Visual_HB1_TH"
+          ],
+          "collision_links": {
+            "cmc_vl": {
+              "body": "left_thumb_CMC_VL",
+              "collision_geom_names": [
+                "left_thumb_CMC_VL_fit"
+              ]
+            },
+            "mc": {
+              "body": "left_thumb_MC",
+              "collision_geom_names": [
+                "left_thumb_MC_fit"
+              ]
+            },
+            "pp": {
+              "body": "left_thumb_PP",
+              "collision_geom_names": [
+                "left_thumb_PP_fit"
+              ]
+            }
+          }
+        },
+        "index": {
+          "body": "left_index_DP",
+          "collision_geom_names": [
+            "left_index_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "left__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "left__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mcp_vl": {
+              "body": "left_index_MCP_VL",
+              "collision_geom_names": [
+                "left_index_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "left_index_PP",
+              "collision_geom_names": [
+                "left_index_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "left_index_MP",
+              "collision_geom_names": [
+                "left_index_MP_fit"
+              ]
+            }
+          }
+        },
+        "middle": {
+          "body": "left_middle_DP",
+          "collision_geom_names": [
+            "left_middle_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "left__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "left__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mcp_vl": {
+              "body": "left_middle_MCP_VL",
+              "collision_geom_names": [
+                "left_middle_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "left_middle_PP",
+              "collision_geom_names": [
+                "left_middle_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "left_middle_MP",
+              "collision_geom_names": [
+                "left_middle_MP_fit"
+              ]
+            }
+          }
+        },
+        "ring": {
+          "body": "left_ring_DP",
+          "collision_geom_names": [
+            "left_ring_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "left__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "left__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mcp_vl": {
+              "body": "left_ring_MCP_VL",
+              "collision_geom_names": [
+                "left_ring_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "left_ring_PP",
+              "collision_geom_names": [
+                "left_ring_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "left_ring_MP",
+              "collision_geom_names": [
+                "left_ring_MP_fit"
+              ]
+            }
+          }
+        },
+        "pinky": {
+          "body": "left_pinky_DP",
+          "collision_geom_names": [
+            "left_pinky_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "left__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "left__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mc": {
+              "body": "left_pinky_MC",
+              "collision_geom_names": []
+            },
+            "mcp_vl": {
+              "body": "left_pinky_MCP_VL",
+              "collision_geom_names": [
+                "left_pinky_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "left_pinky_PP",
+              "collision_geom_names": [
+                "left_pinky_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "left_pinky_MP",
+              "collision_geom_names": [
+                "left_pinky_MP_fit"
+              ]
+            }
+          }
+        },
+        "palm": {
+          "body": "left_hand_C_MC",
+          "collision_geom_names": [
+            "palm000_collision",
+            "palm001_collision",
+            "palm002_collision",
+            "palm003_collision",
+            "palm004_collision",
+            "palm005_collision",
+            "palm006_collision",
+            "palm007_collision",
+            "palm008_collision",
+            "palm009_collision",
+            "palm010_collision",
+            "palm011_collision",
+            "palm012_collision",
+            "palm013_collision",
+            "palm014_collision",
+            "palm015_collision",
+            "palm016_collision",
+            "palm017_collision",
+            "palm018_collision",
+            "palm019_collision",
+            "palm020_collision",
+            "palm021_collision",
+            "palm022_collision",
+            "palm023_collision",
+            "palm024_collision",
+            "palm025_collision",
+            "palm026_collision",
+            "palm027_collision",
+            "palm028_collision",
+            "palm029_collision",
+            "palm030_collision",
+            "palm031_collision"
+          ],
+          "pad_mesh_names": [],
+          "shell_mesh_names": []
+        }
+      }
+    },
+    "right": {
+      "root_body": "right_hand_C_MC",
+      "joint_actuator_map": {
+        "right_thumb_CMC_FE": "right_thumb_CMC_FE",
+        "right_thumb_CMC_AA": "right_thumb_CMC_AA",
+        "right_thumb_MCP_FE": "right_thumb_MCP_FE",
+        "right_thumb_MCP_AA": "right_thumb_MCP_AA",
+        "right_thumb_IP": "right_thumb_IP",
+        "right_index_MCP_FE": "right_index_MCP_FE",
+        "right_index_MCP_AA": "right_index_MCP_AA",
+        "right_index_PIP": "right_index_PIP",
+        "right_index_DIP": "right_index_DIP",
+        "right_middle_MCP_FE": "right_middle_MCP_FE",
+        "right_middle_MCP_AA": "right_middle_MCP_AA",
+        "right_middle_PIP": "right_middle_PIP",
+        "right_middle_DIP": "right_middle_DIP",
+        "right_ring_MCP_FE": "right_ring_MCP_FE",
+        "right_ring_MCP_AA": "right_ring_MCP_AA",
+        "right_ring_PIP": "right_ring_PIP",
+        "right_ring_DIP": "right_ring_DIP",
+        "right_pinky_CMC": "right_pinky_CMC",
+        "right_pinky_MCP_FE": "right_pinky_MCP_FE",
+        "right_pinky_MCP_AA": "right_pinky_MCP_AA",
+        "right_pinky_PIP": "right_pinky_PIP",
+        "right_pinky_DIP": "right_pinky_DIP"
+      },
+      "contact_surfaces": {
+        "thumb": {
+          "body": "right_thumb_DP",
+          "collision_geom_names": [
+            "right_thumb_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_TH",
+            "right__elastomer_HB1_TH"
+          ],
+          "shell_mesh_names": [
+            "DP_Visual_HB1_TH",
+            "right__DP_Visual_HB1_TH"
+          ],
+          "collision_links": {
+            "cmc_vl": {
+              "body": "right_thumb_CMC_VL",
+              "collision_geom_names": [
+                "right_thumb_CMC_VL_fit"
+              ]
+            },
+            "mc": {
+              "body": "right_thumb_MC",
+              "collision_geom_names": [
+                "right_thumb_MC_fit"
+              ]
+            },
+            "pp": {
+              "body": "right_thumb_PP",
+              "collision_geom_names": [
+                "right_thumb_PP_fit"
+              ]
+            }
+          }
+        },
+        "index": {
+          "body": "right_index_DP",
+          "collision_geom_names": [
+            "right_index_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "right__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "right__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mcp_vl": {
+              "body": "right_index_MCP_VL",
+              "collision_geom_names": [
+                "right_index_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "right_index_PP",
+              "collision_geom_names": [
+                "right_index_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "right_index_MP",
+              "collision_geom_names": [
+                "right_index_MP_fit"
+              ]
+            }
+          }
+        },
+        "middle": {
+          "body": "right_middle_DP",
+          "collision_geom_names": [
+            "right_middle_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "right__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "right__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mcp_vl": {
+              "body": "right_middle_MCP_VL",
+              "collision_geom_names": [
+                "right_middle_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "right_middle_PP",
+              "collision_geom_names": [
+                "right_middle_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "right_middle_MP",
+              "collision_geom_names": [
+                "right_middle_MP_fit"
+              ]
+            }
+          }
+        },
+        "ring": {
+          "body": "right_ring_DP",
+          "collision_geom_names": [
+            "right_ring_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "right__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "right__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mcp_vl": {
+              "body": "right_ring_MCP_VL",
+              "collision_geom_names": [
+                "right_ring_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "right_ring_PP",
+              "collision_geom_names": [
+                "right_ring_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "right_ring_MP",
+              "collision_geom_names": [
+                "right_ring_MP_fit"
+              ]
+            }
+          }
+        },
+        "pinky": {
+          "body": "right_pinky_DP",
+          "collision_geom_names": [
+            "right_pinky_fingertip_collision"
+          ],
+          "pad_mesh_names": [
+            "elastomer_HB1_4F",
+            "right__elastomer_HB1_4F"
+          ],
+          "shell_mesh_names": [
+            "DP_visual_HB1_4F",
+            "right__DP_visual_HB1_4F"
+          ],
+          "collision_links": {
+            "mc": {
+              "body": "right_pinky_MC",
+              "collision_geom_names": []
+            },
+            "mcp_vl": {
+              "body": "right_pinky_MCP_VL",
+              "collision_geom_names": [
+                "right_pinky_MCP_VL_fit"
+              ]
+            },
+            "pp": {
+              "body": "right_pinky_PP",
+              "collision_geom_names": [
+                "right_pinky_PP_fit"
+              ]
+            },
+            "mp": {
+              "body": "right_pinky_MP",
+              "collision_geom_names": [
+                "right_pinky_MP_fit"
+              ]
+            }
+          }
+        },
+        "palm": {
+          "body": "right_hand_C_MC",
+          "collision_geom_names": [
+            "palm000_collision",
+            "palm001_collision",
+            "palm002_collision",
+            "palm003_collision",
+            "palm004_collision",
+            "palm005_collision",
+            "palm006_collision",
+            "palm007_collision",
+            "palm008_collision",
+            "palm009_collision",
+            "palm010_collision",
+            "palm011_collision",
+            "palm012_collision",
+            "palm013_collision",
+            "palm014_collision",
+            "palm015_collision",
+            "palm016_collision",
+            "palm017_collision",
+            "palm018_collision",
+            "palm019_collision",
+            "palm020_collision",
+            "palm021_collision",
+            "palm022_collision",
+            "palm023_collision",
+            "palm024_collision",
+            "palm025_collision",
+            "palm026_collision",
+            "palm027_collision",
+            "palm028_collision",
+            "palm029_collision",
+            "palm030_collision",
+            "palm031_collision"
+          ],
+          "pad_mesh_names": [],
+          "shell_mesh_names": []
+        }
+      }
+    }
+  },
+  "wrist_time_constant_s": 0.02,
+  "wrist_damping_ratio": 1.0,
+  "wrist_solimp": [
+    0.9,
+    0.95,
+    0.001,
+    0.5,
+    2.0
+  ],
+  "wrist_drive": {
+    "mode": "site_position_6dof",
+    "position_kp_n_m": 6000.0,
+    "position_kv_n_s_m": 175.0,
+    "rotation_kp_nm_rad": 250.0,
+    "rotation_kv_nm_s_rad": 3.6,
+    "max_force_n": 60.0,
+    "max_torque_nm": 8.0,
+    "gravity_compensation": true
+  }
+}

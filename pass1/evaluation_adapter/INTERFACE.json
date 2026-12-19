@@ -1,0 +1,26 @@
+{
+  "schema": "reference_bundle.evaluation_geometry.interface.v1",
+  "entrypoint": "bind_reference.py",
+  "callable": "build_contract(model, document, mapping, *, model_sha256)",
+  "input": {
+    "model": "The already compiled complete native MuJoCo scene; no compilation in this callable.",
+    "document.hands": "Ordered unique participating sides; one or two of left/right.",
+    "document.robot_embodiment": "Explicit RobotEmbodimentSpec; all five fingers and palm required for each participating side.",
+    "mapping": "Logical entity -> body_name, kind (robot/free/static), role; robot entries hand_left/hand_right; any number of physical entities.",
+    "model_sha256": "SHA-256 of the final source scene XML. The binary MJB SHA-256 is bound separately in the formal reset."
+  },
+  "output": {
+    "schema": "reference_bundle.evaluation_geometry.v1",
+    "contract_id": "SHA-256 of canonical JSON content excluding contract_id.",
+    "contact_role_policy.regions": "Canonical side_region robot names and entity:<logical_id> nonrobot names; geometry IDs/names bound to the same model.",
+    "contact_role_policy.geom_bindings": "Complete native geometry ordering and body ownership.",
+    "physical_contact_evidence": "not_observed"
+  },
+  "consumers": [
+    "scene_adapter.interaction_parts",
+    "scene_adapter.bimanual_reference"
+  ],
+  "execution": "Called once by unified scene construction before reference bundle publication. No external singlehand contracts, first-pose tracking terms, or static target policy.",
+  "physics_steps_added": 0,
+  "runtime_verification": "not_run"
+}

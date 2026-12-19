@@ -1,0 +1,133 @@
+{
+  "clock": {
+    "delay_duration_ratio": 0.5,
+    "elapsed_duration_ratio": 1.5,
+    "nominal_rate": 1.0
+  },
+  "motion_terms": [],
+  "progress_weight": 1.0,
+  "scales": {
+    "joint_q": {
+      "scale": 1.0,
+      "tolerance": 0.1
+    },
+    "object_orientation": {
+      "scale": 0.5,
+      "tolerance": 0.1
+    },
+    "object_position": {
+      "scale": 0.05,
+      "tolerance": 0.005
+    },
+    "wrist_orientation": {
+      "scale": 0.5,
+      "tolerance": 0.1
+    },
+    "wrist_position": {
+      "scale": 0.1,
+      "tolerance": 0.02
+    }
+  },
+  "schema": "video_only.r5_numeric_policy.v1",
+  "tracking_roles": {
+    "manipulated_orientation": {
+      "cost_mode": "squared_mean_plus_peak",
+      "required": true,
+      "scale": 0.5,
+      "tolerance": 0.1,
+      "weight": 1.0
+    },
+    "manipulated_position": {
+      "cost_mode": "squared_mean_plus_peak",
+      "required": true,
+      "scale": 0.05,
+      "tolerance": 0.005,
+      "weight": 1.0
+    },
+    "preserve_initial_orientation": {
+      "cost_mode": "bounded_mean_plus_squared_peak",
+      "required": false,
+      "scale": 0.5,
+      "tolerance": 0.1,
+      "weight": 1.0
+    },
+    "preserve_initial_position": {
+      "cost_mode": "bounded_mean_plus_squared_peak",
+      "required": false,
+      "scale": 0.05,
+      "tolerance": 0.005,
+      "weight": 1.0
+    },
+    "wrist_orientation": {
+      "required": true,
+      "scale": 0.5,
+      "tolerance": 0.1,
+      "weight": 1.0
+    },
+    "wrist_position": {
+      "required": true,
+      "scale": 0.1,
+      "tolerance": 0.02,
+      "weight": 1.0
+    }
+  },
+  "unknown_penalty": 1.0,
+  "whole_hand_feature_policy": [
+    {
+      "feature": "finger/index/tip_radius_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "finger/middle/tip_radius_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "finger/pinky/tip_radius_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "finger/ring/tip_radius_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "finger/thumb/tip_radius_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "pair/index_middle/proximal_angle_rad",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "pair/index_middle/tip_distance_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "pair/middle_ring/proximal_angle_rad",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "pair/middle_ring/tip_distance_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "pair/ring_pinky/proximal_angle_rad",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    },
+    {
+      "feature": "pair/ring_pinky/tip_distance_ratio",
+      "scale": 1.0,
+      "weight": 0.009090909090909092
+    }
+  ],
+  "whole_hand_model_only_weight_cap": 0.1
+}

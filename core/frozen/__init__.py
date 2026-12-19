@@ -1,0 +1,4 @@
+"""Byte-frozen Core contracts."""
+from core._namespace import install_namespace
+
+install_namespace()

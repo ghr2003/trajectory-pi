@@ -1,0 +1,33 @@
+{
+  "backend": {
+    "runtime_source": "/deployment/frozen_generic_source/src",
+    "scene_adapter": {
+      "robot": {
+        "model": "${WORKSPACE_ROOT}/hand/vendor/mujoco_menagerie/sharpa_wave/right_hand.xml",
+        "root_body": "right_hand_C_MC",
+        "T_retarget_robot": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        "root_mapping_basis": "Declared identity between existing anatomical retarget root and fixed Sharpa root; approximate embodiment prior, not measured human/robot registration",
+        "step_dt_s": 0.004,
+        "physics_dt_s": 0.004
+      },
+      "physics": {
+        "assumption_basis": "Generic rigid-body mass, uniform bounding-box inertia and friction priors; dimensions come from the current RGB joint fit",
+        "entity_mass_kg": {"object": 0.05, "target": 0.25, "initial_container": 0.25},
+        "friction": [1.0, 0.005, 0.0001]
+      },
+      "optimizer_policy": {
+        "scale": 1.0,
+        "wrist_translation_m": [0.03, 0.03, 0.03],
+        "wrist_rotation_rad": [0.2, 0.2, 0.2],
+        "joint_residual_rad": 0.15,
+        "max_log_speedup": 0.3
+      },
+      "collision": {
+        "method": "coacd",
+        "module_root": "${WORKSPACE_ROOT}/external/do-as-i-do-official/retargeting",
+        "python": "${WORKSPACE_ROOT}/env/daid_stage5/bin/python",
+        "parameters": {}
+      }
+    }
+  }
+}

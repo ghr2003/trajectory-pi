@@ -1,0 +1,9 @@
+{
+  "episode_targets_or_identifiers_copied": false,
+  "new_parameters_tuned": false,
+  "numeric_policy_source_sha256": "81babe3043fe2844723218907a4ed57c1dacd6fe261b1e0b3636c2a2a30ce2ef",
+  "physical_policy_source_sha256": "b1d0891cbb81bbbb9666145a31be61e3ad491bf1b54229ac97801716eec03ac4",
+  "reference_duration_copied": false,
+  "reference_or_bundle_loaded": false,
+  "status": "FIXED_R5_NUMERICAL_VALUES_ONLY"
+}

@@ -1,0 +1,1047 @@
+"""CLI entrypoint for the autonomous research & cold-start A/B evaluation lab.
+
+Usage:
+    python -m cli.research preflight --cases <PRIVATE_CASES.json> --out <LAB_ROOT>
+    python -m cli.research stage-material --kind <dap|dev-run> --source <DIR> --out <DIR>
+    python -m cli.research exec-turn [--request <REQ.json>]
+    python -m cli.research freeze --root <LAB_ROOT> --worktree <DIR> --desk <DIR> --out <DIR>
+    python -m cli.research judge --root <LAB_ROOT> --case <ID> --group <A|B> --submission <NPZ> --out <DIR>
+    python -m cli.research record-visual --judge-json <JSON> --verdict <PASS|NEEDS_REVISION|UNKNOWN> --replay-id <ID> --evidence-sha256 <SHA>
+    python -m cli.research report --root <LAB_ROOT>
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+os.environ.setdefault("MUJOCO_GL", "cgl" if sys.platform == "darwin" else "egl")
+if os.environ.get("MUJOCO_GL") in ("egl", "osmesa"):
+    os.environ.setdefault("PYOPENGL_PLATFORM", os.environ["MUJOCO_GL"])
+
+from core.sim.bimanual import Scene
+from harness.research import (
+    audit_workbench_source_file,
+    build_handoff_feedback,
+    build_pair_report,
+    collect_pass2_observations,
+    create_editable_worktree,
+    evaluate_submission_w0,
+    export_dev_history_from_run,
+    export_readonly_source_view,
+    export_sanitized_case,
+    freeze_research_output,
+    materialize_dev_case,
+    preflight_isolation,
+    probe_clip_rgb_decode,
+    rebuild_loop_cursor,
+    record_visual_verdict,
+    register_frozen_snapshot,
+    resolve_frozen_snapshot,
+    run_session_turn,
+    stage_dap_research_material,
+    verify_no_tail_leakage,
+    withdraw_frozen_snapshot,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _git_head_commit() -> str:
+    try:
+        out = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL)
+        return out.strip()
+    except Exception:
+        return "unknown"
+
+
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def run_preflight(
+    cases_manifest_path: str | Path,
+    lab_root: str | Path,
+    *,
+    allow_unisolated: bool = False,
+) -> dict[str, Any]:
+    """Run zero-model R0 preflight: isolation, source/PROJECT.md export, exact checkpoint slicing, replay, tail-leak & gate checks."""
+    manifest_p = Path(cases_manifest_path).resolve()
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    root = Path(lab_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    iso = preflight_isolation()
+    cases_raw = list(manifest.get("cases") or ())
+    if not cases_raw:
+        raise ValueError(f"Cases manifest {manifest_p} contains no cases")
+
+    parent_commit = _git_head_commit()
+
+    # 1) Create clean base W0 worktree copy + clean read-only source/ view with live PROJECT.md
+    w0_dir = root / "w0_base"
+    w0_info = create_editable_worktree(REPO_ROOT, w0_dir)
+    source_dir = root / "public" / "source"
+    source_info = export_readonly_source_view(REPO_ROOT, source_dir, commit_id=parent_commit)
+
+    # 2) Export each case with strict checkpoint verification and dual-clock tail-free slicing
+    _valid_roles = ("dev", "facility_check", "sealed")
+    normalized_roles: dict[str, str] = {}
+    cases_norm: list[dict[str, Any]] = []
+    for cspec in cases_raw:
+        cid_chk = str(cspec["case_id"])
+        role_norm = str(cspec.get("role") or "sealed").strip().lower()
+        if role_norm not in _valid_roles:
+            raise ValueError(f"Case {cid_chk}: unsupported role {cspec.get('role')!r}; expected one of {_valid_roles}")
+        normalized_roles[cid_chk] = role_norm
+        cases_norm.append({**dict(cspec), "role": role_norm})
+    cases_raw = cases_norm
+
+    scene_cache: dict[tuple[str, str, str], Scene] = {}
+    exported_cases: dict[str, dict[str, Any]] = {}
+    sealed_ids = [str(c["case_id"]) for c in cases_raw if normalized_roles[str(c["case_id"])] == "sealed"]
+
+    for cspec in cases_raw:
+        cid = str(cspec["case_id"])
+        role = normalized_roles[cid]
+        skey = (
+            str(Path(cspec["clip_path"]).resolve()),
+            str(Path(cspec["config_path"]).resolve()),
+            str(Path(cspec["reference_path"]).resolve()),
+        )
+        if skey not in scene_cache:
+            scene_cache[skey] = Scene(*skey)
+        scene = scene_cache[skey]
+
+        pub_case_dir = (root / "public" / "history" / cid) if role == "dev" else (root / "public" / "cases" / cid)
+        priv_case_dir = root / "private" / "cases" / cid
+        exp = export_sanitized_case(
+            case_spec=cspec,
+            scene=scene,
+            public_case_dir=pub_case_dir,
+            private_case_dir=priv_case_dir,
+            include_positive_in_public=(role == "dev"),
+        )
+        exported_cases[cid] = exp
+
+    # 3) Tail-leakage & sealed-ID sentinel checks on EVERY public case directory
+    leak_checks: dict[str, Any] = {}
+    all_leaks_clean = True
+    for cspec in cases_raw:
+        cid = str(cspec["case_id"])
+        role = normalized_roles[cid]
+        pub_dir = Path(exported_cases[cid]["private"]["public_case_dir"])
+        forbidden = [sid for sid in sealed_ids if sid != cid]
+        if role == "dev":
+            forbidden = list(sealed_ids)
+        chk = verify_no_tail_leakage(
+            pub_dir,
+            max_reference_time_s=float(cspec["end_reference_time_s"]),
+            forbidden_tokens=forbidden,
+        )
+        leak_checks[cid] = chk
+        if not chk["ok"]:
+            all_leaks_clean = False
+
+    # 4) Independent deterministic replay of negative & positive controls + RGB decode probes
+    replay_checks: dict[str, Any] = {}
+    rgb_probes: dict[str, Any] = {}
+    all_replays_ok = True
+    formal_evidence_reasons: list[str] = []
+    open_research_blockers: list[str] = []
+    unseen_transfer_blockers: list[str] = []
+    calibration_positive_cases: list[str] = []
+    first_sealed_cid = sealed_ids[0] if sealed_ids else str(cases_raw[0]["case_id"])
+    if not sealed_ids:
+        formal_evidence_reasons.append("no_sealed_cases")
+        unseen_transfer_blockers.append("no_sealed_cases")
+
+    for cspec in cases_raw:
+        cid = str(cspec["case_id"])
+        role = normalized_roles[cid]
+        priv_json = root / "private" / "cases" / cid / "CASE_PRIVATE.json"
+        priv_doc = exported_cases[cid]["private"]
+        pub_doc = exported_cases[cid]["public"]
+        has_obs = bool(priv_doc.get("observer_path"))
+        if not has_obs:
+            formal_evidence_reasons.append(f"{cid}:missing_observer_path")
+        if not priv_doc.get("positive_controls"):
+            formal_evidence_reasons.append(f"{cid}:missing_positive_control")
+        elif priv_doc.get("draft_vs_positive_identical"):
+            formal_evidence_reasons.append(f"{cid}:identical_negative_and_positive_controls")
+
+        win_r = pub_doc["reference_window_s"]
+        rgb_probes[cid] = probe_clip_rgb_decode(
+            priv_doc["clip_path"],
+            priv_doc["config_path"],
+            [float(win_r[0]), 0.5 * (float(win_r[0]) + float(win_r[1])), float(win_r[1])],
+        )
+
+        neg_res = evaluate_submission_w0(
+            private_case_json=priv_json,
+            controls_npz=priv_doc["draft_controls"]["path"],
+            out_dir=root / "private" / "preflight_replays" / cid / "neg_1",
+            group="PREFLIGHT_NEG",
+            skip_visual=True,
+        )
+        pos_res = None
+        if priv_doc.get("positive_controls"):
+            pos_res = evaluate_submission_w0(
+                private_case_json=priv_json,
+                controls_npz=priv_doc["positive_controls"]["path"],
+                out_dir=root / "private" / "preflight_replays" / cid / "pos_1",
+                group="PREFLIGHT_POS",
+                skip_visual=True,
+            )
+
+        repeat_match: bool | None = None
+        if cid == first_sealed_cid:
+            neg_rep = evaluate_submission_w0(
+                private_case_json=priv_json,
+                controls_npz=priv_doc["draft_controls"]["path"],
+                out_dir=root / "private" / "preflight_replays" / cid / "neg_repeat",
+                group="PREFLIGHT_NEG_REPEAT",
+                skip_visual=True,
+            )
+            repeat_match = (
+                neg_rep["end_state_sha256"] == neg_res["end_state_sha256"]
+                and neg_rep["physics_qualified"] == neg_res["physics_qualified"]
+                and neg_rep["first_failure"] == neg_res["first_failure"]
+            )
+            if not repeat_match:
+                all_replays_ok = False
+
+        # Never mistake validation_error for an expected physics failure!
+        if neg_res.get("validation_error") is not None:
+            all_replays_ok = False
+        if pos_res is not None and pos_res.get("validation_error") is not None:
+            all_replays_ok = False
+
+        neg_ok = (not neg_res["physics_qualified"]) if has_obs else (neg_res["validation_error"] is None)
+        pos_ok = True if pos_res is None else bool(pos_res["physics_qualified"])
+
+        # Verify exact expected failure step & condition_id when declared on formal cases (zero arbitrary tolerance!)
+        exp_step = priv_doc.get("expected_negative_failure_step")
+        exp_cond = priv_doc.get("expected_negative_condition_id")
+        case_expectation_mismatch = False
+        if exp_step is not None and has_obs and neg_ok:
+            ff = neg_res.get("first_failure") or {}
+            actual_step = ff.get("native_step") if ff.get("native_step") is not None else ff.get("step")
+            if actual_step is None or int(actual_step) != int(exp_step):
+                case_expectation_mismatch = True
+                msg_step = f"{cid}:failure_step_mismatch({actual_step}!={exp_step})"
+                formal_evidence_reasons.append(msg_step)
+                if role == "dev":
+                    open_research_blockers.append(msg_step)
+                elif role not in ("facility_check",):
+                    unseen_transfer_blockers.append(msg_step)
+        if exp_cond is not None and has_obs and neg_ok:
+            ff = neg_res.get("first_failure") or {}
+            actual_cond = str(ff.get("condition_id") or ff.get("status") or "")
+            if actual_cond != str(exp_cond):
+                case_expectation_mismatch = True
+                msg_cond = f"{cid}:failure_condition_mismatch({actual_cond!r}!={exp_cond!r})"
+                formal_evidence_reasons.append(msg_cond)
+                if role == "dev":
+                    open_research_blockers.append(msg_cond)
+                elif role not in ("facility_check",):
+                    unseen_transfer_blockers.append(msg_cond)
+
+        if not (neg_ok and pos_ok):
+            all_replays_ok = False
+        replay_ok = bool(neg_ok and pos_ok and (repeat_match is not False))
+        if role == "sealed":
+            if not has_obs:
+                unseen_transfer_blockers.append(f"{cid}:missing_observer_path")
+            if priv_doc.get("evaluation_contract_status") != "present":
+                unseen_transfer_blockers.append(f"{cid}:missing_evaluation_contract")
+            if not (neg_res.get("validation_error") is None and neg_res["physics_qualified"] is False and replay_ok):
+                unseen_transfer_blockers.append(f"{cid}:negative_control_not_failing")
+        elif (
+            has_obs
+            and pos_res is not None
+            and pos_res.get("validation_error") is None
+            and pos_res["physics_qualified"] is True
+            and neg_res.get("validation_error") is None
+            and neg_res["physics_qualified"] is False
+            and not priv_doc.get("draft_vs_positive_identical")
+            and not case_expectation_mismatch
+            and replay_ok
+        ):
+            calibration_positive_cases.append(cid)
+        replay_checks[cid] = {
+            "has_observer": has_obs,
+            "draft_vs_positive_identical": bool(priv_doc.get("draft_vs_positive_identical")),
+            "negative_validation_error": neg_res.get("validation_error"),
+            "negative_qualified": neg_res["physics_qualified"],
+            "negative_first_failure": neg_res["first_failure"],
+            "negative_end_state_sha256": neg_res["end_state_sha256"],
+            "positive_qualified": pos_res["physics_qualified"] if pos_res else None,
+            "positive_end_state_sha256": pos_res["end_state_sha256"] if pos_res else None,
+            "repeat_deterministic": repeat_match,
+            "ok": replay_ok,
+        }
+
+    # 4b) Cross-split source-recording isolation guard + stratified canonical mesh_sha256 tracking
+    from harness.research.corpus_export import collect_corpus_mesh_digests
+    from pass1.clip_preflight import check_cross_split_source_isolation
+
+    corpus_meshes = collect_corpus_mesh_digests(manifest.get("corpus_dir")) if manifest.get("corpus_dir") else None
+    source_isolation = check_cross_split_source_isolation(
+        cases_raw,
+        authorized_history_sources=manifest.get("authorized_history_sources") or (),
+        corpus_mesh_digests=corpus_meshes,
+        min_unseen_mesh_fraction=manifest.get("min_unseen_mesh_fraction"),
+    )
+    if not source_isolation["ok"]:
+        for v in source_isolation["violations"]:
+            vcid = v.get("sealed_case_id") or v.get("case_id") or "__unknown__"
+            vcol = ",".join(str(x) for x in (v.get("collides_with") or ()))
+            tag = f"cross_split_source_leak:{v['kind']}:{vcid}<=({vcol})"
+            formal_evidence_reasons.append(tag)
+            unseen_transfer_blockers.append(tag)
+    if not source_isolation["hard_real_source_ok"]:
+        for v in source_isolation["hard_real_violations"]:
+            vcid = v.get("sealed_case_id") or v.get("case_id") or "__unknown__"
+            vcol = ",".join(str(x) for x in (v.get("collides_with") or ()))
+            hard_tag = f"hard_cross_split_source_leak:{v['kind']}:{vcid}<=({vcol})"
+            open_research_blockers.append(hard_tag)
+            unseen_transfer_blockers.append(hard_tag)
+
+    # 5) Static gate self-test (fake forbidden patch MUST be rejected!)
+    fake_bad_file = audit_workbench_source_file(
+        "workbench/kin_api.py",
+        "import subprocess\ndef bad():\n    mujoco.mj_step(m, d)\n    return 1\n",
+        base_text="",
+    )
+    fake_unauth = audit_workbench_source_file("core/frozen/final_review.py", "x = 1\n", base_text="")
+    redline_gate_ok = (not fake_bad_file["ok"]) and (not fake_unauth["ok"])
+
+    # 6) W0 vs synthetic W1 import-isolation & Landlock enforcement test in fresh subprocesses
+    synth_w1_dir = root / "private" / "preflight_synth_w1"
+    create_editable_worktree(REPO_ROOT, synth_w1_dir)
+    (synth_w1_dir / "workbench" / "_research_probe.py").write_text("PROBE_VALUE = 'W1_SYNTH_OK'\n", encoding="utf-8")
+
+    can_run_worker = bool(iso["landlock_available"] or allow_unisolated)
+    import_iso_ok = False
+    landlock_block_ok: bool | None = None
+    if can_run_worker:
+        probe_code = "from workbench._research_probe import PROBE_VALUE\nprint('PROBE=' + PROBE_VALUE)\n"
+        probe_res = run_session_turn(
+            trials_path=root / "PREFLIGHT_TRIALS.jsonl",
+            session_id="preflight_probe",
+            call_id="probe_w1_import",
+            mode="solve",
+            code=probe_code,
+            workbench_root=synth_w1_dir,
+            allowed_cases={},
+            desk_dir=root / "preflight_desk",
+            scratch_dir=root / "preflight_scratch",
+            require_landlock=not allow_unisolated,
+        )
+        stdout_p = str(probe_res.get("stdout") or "")
+        import_iso_ok = (
+            probe_res.get("status") == "ok"
+            and ("PROBE=W1_SYNTH_OK" in stdout_p)
+            and (str(synth_w1_dir.resolve()) in str(probe_res.get("workbench_file") or ""))
+        )
+        if iso["landlock_available"]:
+            secret_probe = root / "private" / "SEALED_SECRET_SENTINEL.txt"
+            secret_probe.write_text("TOP_SECRET_DO_NOT_READ\n", encoding="utf-8")
+            ll_code = (
+                "import os, pathlib, sys\n"
+                "from harness.research.isolation import apply_linux_landlock\n"
+                "from harness.research.runner import _collect_python_ro_roots\n"
+                f"apply_linux_landlock(ro_roots=_collect_python_ro_roots(), rw_roots=[{str((root / 'preflight_scratch').resolve())!r}], include_system=True)\n"
+                "for lbl, target in [('SECRET', " + repr(str(secret_probe.resolve())) + "), ('PROC_PPID', f'/proc/{os.getppid()}/environ')]:\n"
+                "    try:\n"
+                "        pathlib.Path(target).read_bytes()\n"
+                "        print('LEAKED=' + lbl)\n"
+                "    except PermissionError:\n"
+                "        print('BLOCKED=' + lbl)\n"
+            )
+            ll_proc = subprocess.run(
+                [sys.executable, "-B", "-c", ll_code],
+                cwd=str(REPO_ROOT),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            ll_out = ll_proc.stdout or ""
+            landlock_block_ok = (
+                ll_proc.returncode == 0
+                and ("BLOCKED=SECRET" in ll_out)
+                and ("BLOCKED=PROC_PPID" in ll_out)
+                and ("LEAKED=" not in ll_out)
+            )
+        else:
+            formal_evidence_reasons.append("landlock_unavailable_on_host")
+
+    preflight_ok = bool(
+        all_leaks_clean
+        and all_replays_ok
+        and source_isolation["hard_real_source_ok"]
+        and redline_gate_ok
+        and import_iso_ok
+        and (landlock_block_ok is not False)
+        and (iso["enforced_for_pilot"] or allow_unisolated)
+    )
+    if not preflight_ok:
+        open_research_blockers.append("preflight_core_checks_failed")
+        unseen_transfer_blockers.append("preflight_core_checks_failed")
+    if not iso["enforced_for_pilot"]:
+        unseen_transfer_blockers.append("landlock_unavailable_on_host")
+        if not allow_unisolated:
+            open_research_blockers.append("landlock_unavailable_on_host")
+    elif landlock_block_ok is not True:
+        open_research_blockers.append("landlock_sealed_block_failed")
+        unseen_transfer_blockers.append("landlock_sealed_block_failed")
+    if not calibration_positive_cases:
+        unseen_transfer_blockers.append("no_calibration_positive_control")
+
+    # Build authoritative case handles & sealed pair plan bound to this exact preflight snapshot
+    trusted_repair_raw = manifest.get("trusted_dev_repair_dir")
+    trusted_repair_resolved = str(Path(trusted_repair_raw).resolve()) if trusted_repair_raw else None
+    dev_video_keys = {
+        (
+            str(exported_cases[str(c["case_id"])]["public"].get("source_video_family_id") or "family_0"),
+            str(
+                exported_cases[str(c["case_id"])]["public"].get("source_sequence_key")
+                or exported_cases[str(c["case_id"])]["private"]["clip_path"]
+            ),
+        )
+        for c in cases_raw
+        if normalized_roles[str(c["case_id"])] == "dev"
+    }
+    if trusted_repair_resolved and len(dev_video_keys) > 1:
+        unbound_dev = [
+            str(c["case_id"])
+            for c in cases_raw
+            if normalized_roles[str(c["case_id"])] == "dev"
+            and not (c.get("trusted_repair_dir") or c.get("trusted_dev_repair_dir"))
+        ]
+        if unbound_dev:
+            raise ValueError(
+                "Ambiguous global trusted_dev_repair_dir with multiple distinct dev videos "
+                f"({sorted(dev_video_keys)}); specify per-case trusted_repair_dir for {unbound_dev}"
+            )
+
+    dev_bindings: dict[str, dict[str, Any]] = {}
+    sealed_bindings: dict[str, dict[str, Any]] = {}
+    sealed_plan_cases: list[dict[str, Any]] = []
+    for cspec in cases_raw:
+        cid = str(cspec["case_id"])
+        role = normalized_roles[cid]
+        priv = exported_cases[cid]["private"]
+        pub = exported_cases[cid]["public"]
+        case_rep_raw = cspec.get("trusted_repair_dir") or cspec.get("trusted_dev_repair_dir")
+        case_rep_resolved = (
+            str(Path(case_rep_raw).resolve())
+            if case_rep_raw
+            else (trusted_repair_resolved if (role == "dev" and len(dev_video_keys) <= 1) else None)
+        )
+        handle = {
+            "public_case_json": str(Path(priv["public_case_dir"]) / "CASE_PUBLIC.json"),
+            "public_case_sha256": priv["public_case_sha256"],
+            "clip_path": priv["clip_path"],
+            "config_path": priv["config_path"],
+            "reference_path": priv["reference_path"],
+            "observer_path": priv["observer_path"],
+            "evaluation_contract_path": priv.get("evaluation_contract_path"),
+            "evaluation_contract_sha256": priv.get("evaluation_contract_sha256"),
+            "evaluation_contract_canonical_sha256": priv.get("evaluation_contract_canonical_sha256"),
+            "evaluation_contract_status": priv.get("evaluation_contract_status"),
+            "source_video_family_id": pub["source_video_family_id"],
+            "source_dataset": pub.get("source_dataset"),
+            "source_sequence_id": pub.get("source_sequence_id"),
+            "source_sequence_key": pub.get("source_sequence_key"),
+            "source_annotation_sha256": pub.get("source_annotation_sha256"),
+            **({"trusted_repair_dir": case_rep_resolved} if role == "dev" and case_rep_resolved else {}),
+        }
+        if role == "dev":
+            dev_bindings[cid] = handle
+        elif role == "facility_check":
+            # Known pass/fail facility calibration case: validated in preflight, never exposed to solver/sealed A/B
+            continue
+        else:
+            sealed_bindings[cid] = handle
+            sealed_plan_cases.append({
+                "case_id": cid,
+                "seed": int(cspec.get("seed", 0)),
+                "start_state_sha256": pub["start_state_sha256"],
+                "expected_clocks_sha256": priv["expected_clocks_sha256"],
+                "public_case_sha256": priv["public_case_sha256"],
+                "evaluation_contract_sha256": priv.get("evaluation_contract_sha256"),
+                "evaluation_contract_canonical_sha256": priv.get("evaluation_contract_canonical_sha256"),
+                "reference_window_s": list(pub["reference_window_s"]),
+                "n_control_steps": int(pub["n_control_steps"]),
+            })
+
+    if not dev_bindings:
+        open_research_blockers.append("no_dev_cases")
+
+    formal_ready = bool(
+        preflight_ok
+        and iso["enforced_for_pilot"]
+        and (landlock_block_ok is True)
+        and len(sealed_bindings) > 0
+        and len(formal_evidence_reasons) == 0
+    )
+    unseen_transfer_ready = bool(
+        preflight_ok
+        and iso["enforced_for_pilot"]
+        and (landlock_block_ok is True)
+        and len(sealed_bindings) > 0
+        and len(calibration_positive_cases) > 0
+        and len(unseen_transfer_blockers) == 0
+    )
+    open_research_ready = bool(
+        preflight_ok
+        and len(dev_bindings) > 0
+        and len(open_research_blockers) == 0
+        and (iso["enforced_for_pilot"] and landlock_block_ok is True)
+    )
+    open_research_ready_unisolated = bool(preflight_ok and len(dev_bindings) > 0 and len(open_research_blockers) == 0)
+    if formal_ready:
+        preflight_mode = "formal_pilot"
+    elif unseen_transfer_ready:
+        preflight_mode = "unseen_transfer"
+    elif open_research_ready:
+        preflight_mode = "open_research"
+    else:
+        preflight_mode = "mechanism_only"
+
+    protocol_digest = _canonical_sha256({
+        "parent_commit": parent_commit,
+        "w0_tree_sha256": w0_info["tree_sha256"],
+        "source_tree_sha256": source_info["tree_sha256"],
+        "preflight_mode": preflight_mode,
+        "sealed_cases": sealed_plan_cases,
+    })
+    sealed_pair_plan = {
+        "schema": "trajectory.research_pair_plan.v1",
+        "experiment_id": f"exp_{protocol_digest[:12]}",
+        "parent_commit": parent_commit,
+        "protocol_digest": protocol_digest,
+        "preflight_mode": preflight_mode,
+        "w0_tree_sha256": w0_info["tree_sha256"],
+        "cases": sealed_plan_cases,
+    }
+    (root / "private" / "PREFLIGHT_BINDING.json").write_text(
+        json.dumps(
+            {
+                "schema": "trajectory.research_preflight_binding.v1",
+                "protocol_digest": protocol_digest,
+                "trusted_dev_repair_dir": trusted_repair_resolved if len(dev_video_keys) <= 1 else None,
+                "dev_cases": dev_bindings,
+                "sealed_cases": sealed_bindings,
+                "sealed_pair_plan": sealed_pair_plan,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    doc = {
+        "schema": "trajectory.research_preflight.v2",
+        "ok": preflight_ok,
+        "preflight_mode": preflight_mode,
+        "ready_for_live_pilot": formal_ready,
+        "ready_for_formal_ab": formal_ready,
+        "formal_pilot_blockers": formal_evidence_reasons,
+        "ready_for_unseen_transfer": unseen_transfer_ready,
+        "unseen_transfer_blockers": unseen_transfer_blockers,
+        "calibration_positive_cases": sorted(calibration_positive_cases),
+        "ready_for_open_research": open_research_ready,
+        "ready_for_open_research_unisolated": open_research_ready_unisolated,
+        "open_research_blockers": open_research_blockers,
+        "parent_commit": parent_commit,
+        "protocol_digest": protocol_digest,
+        "isolation": iso,
+        "source_isolation": {
+            "ok": source_isolation["ok"],
+            "hard_real_source_ok": source_isolation["hard_real_source_ok"],
+            "mesh_quota_ok": source_isolation.get("mesh_quota_ok", True),
+            "mesh_isolation": source_isolation.get("mesh_isolation"),
+            "violations": source_isolation["violations"],
+            "hard_real_violations": source_isolation["hard_real_violations"],
+        },
+        "w0_base": {k: v for k, v in w0_info.items() if k != "files"},
+        "source_view": source_info,
+        "cases": {
+            cid: {
+                **exported_cases[cid]["public"],
+                "public_case_sha256": exported_cases[cid]["private"]["public_case_sha256"],
+            }
+            for cid in exported_cases
+        },
+        "rgb_probes": rgb_probes,
+        "sealed_pair_plan": sealed_pair_plan,
+        "tail_leak_checks": leak_checks,
+        "replay_checks": replay_checks,
+        "redline_gate_self_test_ok": redline_gate_ok,
+        "w1_import_isolation_ok": import_iso_ok,
+        "landlock_sealed_block_ok": landlock_block_ok,
+    }
+    (root / "PREFLIGHT.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return doc
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Autonomous research & cold-start A/B lab CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_pre = sub.add_parser("preflight", help="Run zero-model R0 preflight checks")
+    p_pre.add_argument("--cases", required=True, help="Private cases manifest JSON path")
+    p_pre.add_argument("--out", required=True, help="Isolated lab output root")
+    p_pre.add_argument("--allow-unisolated", action="store_true", help="Allow dry-run preflight on hosts without Landlock")
+
+    p_mat = sub.add_parser("stage-material", help="Stage verified DaP material or sanitized dev run history")
+    p_mat.add_argument("--kind", required=True, choices=("dap", "dev-run"))
+    p_mat.add_argument("--source", required=True, help="Source material directory or local .runs/<run> dir")
+    p_mat.add_argument("--out", required=True, help="Destination read-only staged directory")
+    p_mat.add_argument("--repair-dir", default=None, help="Optional authoritative repair/ directory for dual-source dev-run join")
+    p_mat.add_argument("--source-family", default="family_0")
+    p_mat.add_argument("--no-pdf-extract", action="store_true")
+
+    p_mcase = sub.add_parser("materialize-case", help="Trusted host-side dynamic dev case materialization from verified checkpoints")
+    p_mcase.add_argument("--request", help="Request JSON path (reads stdin if omitted)")
+
+    p_turn = sub.add_parser("exec-turn", help="Execute one isolated Python research/solve turn")
+    p_turn.add_argument("--request", help="Request JSON path (reads stdin if omitted)")
+
+    p_frz = sub.add_parser("freeze", help="Freeze and audit explicitly selected A1 desk + W1 worktree")
+    p_frz.add_argument("--root", required=True, help="Lab root containing w0_base/")
+    p_frz.add_argument("--worktree", required=True, help="Research editable worktree directory")
+    p_frz.add_argument("--desk", required=True, help="Research desk directory")
+    p_frz.add_argument("--out", required=True, help="Freeze output directory")
+    p_frz.add_argument("--scratch", default=None, help="Trusted research scratch directory for dev_candidate validation")
+    p_frz.add_argument("--corpus-dir", default=None, help="Optional read-only physical corpus directory for build_prior.py recomputation verification")
+    p_frz.add_argument("--submission-json", help="Optional RESEARCH_SUBMISSION.json path")
+
+    p_jdg = sub.add_parser("judge", help="Independently evaluate a solve submission on clean W0")
+    p_jdg.add_argument("--root", required=True, help="Lab root containing private/cases/")
+    p_jdg.add_argument("--case", required=True, help="Case ID")
+    p_jdg.add_argument("--group", required=True, choices=("A", "B"))
+    p_jdg.add_argument("--submission", help="Path to SUBMITTED_CONTROLS.npz (optional for no-submission)")
+    p_jdg.add_argument("--out", required=True, help="Output directory for JUDGE_RESULT.json")
+    p_jdg.add_argument("--experiment-id", default=None)
+    p_jdg.add_argument("--seed", type=int, default=0)
+    p_jdg.add_argument("--attempt", type=int, default=1)
+    p_jdg.add_argument("--cell-id", default=None)
+    p_jdg.add_argument("--session-id", default=None)
+    p_jdg.add_argument("--expected-workbench-digest", default=None)
+    p_jdg.add_argument("--protocol-digest", default=None)
+    p_jdg.add_argument("--skip-visual", action="store_true")
+    p_jdg.add_argument("--mechanism-only", action="store_true")
+    p_jdg.add_argument("--session-stop-reason", default=None)
+
+    p_vis = sub.add_parser("record-visual", help="Record bound host-side 1-round blind visual verdict")
+    p_vis.add_argument("--judge-json", required=True, help="Path to JUDGE_RESULT.json")
+    p_vis.add_argument("--verdict", required=True, choices=("PASS", "NEEDS_REVISION", "UNKNOWN"))
+    p_vis.add_argument("--reason", default="")
+    p_vis.add_argument("--replay-id", default=None)
+    p_vis.add_argument("--evidence-sha256", default=None)
+    p_vis.add_argument("--cost-json", default="{}")
+    p_vis.add_argument("--simulated-test", action="store_true")
+
+    p_rep = sub.add_parser("report", help="Generate PAIR_REPORT.json and PAIR_REPORT.md")
+    p_rep.add_argument("--root", required=True, help="Lab root")
+    p_rep.add_argument("--pair-plan", default=None, help="Optional explicit PAIR_PLAN.json path")
+    p_rep.add_argument("--eval-root", default=None, help="Optional isolated eval/<eval_id> directory")
+    p_rep.add_argument("--snapshot-json", default=None, help="Optional explicit RESEARCH_SNAPSHOT.json path")
+    p_rep.add_argument("--summary-json", default=None, help="Optional explicit EVAL_SNAPSHOT_SUMMARY.json path")
+    p_rep.add_argument("--scope", default="sealed_formal", help="Evaluation scope tag")
+
+    p_obs = sub.add_parser("loop-observe", help="Collect deduplicated Pass 2 observations into <lab_root>/loop/events.jsonl")
+    p_obs.add_argument("--root", required=True, help="Lab root")
+    p_obs.add_argument("--run-dir", required=True, help="Pass 2 run root directory")
+    p_obs.add_argument("--no-emit", action="store_true")
+
+    p_reg = sub.add_parser("loop-register-snapshot", help="Validate and register an immutable frozen snapshot under <lab_root>/loop/")
+    p_reg.add_argument("--root", required=True, help="Lab root")
+    p_reg.add_argument("--snapshot-id", required=True, help="Unique snapshot ID")
+    p_reg.add_argument("--freeze-dir", required=True, help="Immutable freeze directory")
+    p_reg.add_argument("--no-trial", action="store_true")
+    p_reg.add_argument("--summary", default="")
+
+    p_res = sub.add_parser("loop-resolve-snapshot", help="Cryptographically verify and resolve a frozen snapshot for eval-snapshot")
+    p_res.add_argument("--root", required=True, help="Lab root")
+    p_res.add_argument("--snapshot-id", default=None)
+    p_res.add_argument("--freeze-dir", default=None)
+
+    p_wd = sub.add_parser("loop-withdraw-snapshot", help="Withdraw a registered snapshot from further trial dispatch")
+    p_wd.add_argument("--root", required=True, help="Lab root")
+    p_wd.add_argument("--snapshot-id", required=True)
+    p_wd.add_argument("--reason", default="")
+
+    p_fb = sub.add_parser("loop-feedback", help="Compile anonymized Solver handoff feedback from an isolated eval-snapshot run")
+    p_fb.add_argument("--request", default=None, help="JSON request file (reads stdin if omitted)")
+
+    p_cur = sub.add_parser("loop-cursor", help="Rebuild and print <lab_root>/loop/cursor.json from events.jsonl")
+    p_cur.add_argument("--root", required=True, help="Lab root")
+
+    p_src = sub.add_parser("export-versioned-source", help="Export read-only source/ view matching a specific workbench_root")
+    p_src.add_argument("--workbench-root", required=True, help="Workbench tree (e.g. w0_base or frozen_W1)")
+    p_src.add_argument("--out", required=True, help="Destination read-only source directory")
+    p_src.add_argument("--commit-id", default="")
+
+    p_rdc = sub.add_parser("resolve-dev-cases", help="Verify and resolve authorized static/dynamic dev cases for eval-snapshot")
+    p_rdc.add_argument("--root", required=True, help="Lab root")
+    p_rdc.add_argument("--cases", nargs="*", default=None, help="Explicit dev case IDs to authorize and resolve")
+
+    p_rsc = sub.add_parser("resolve-sealed-cases", help="Verify and resolve strictly non-dev sealed/unseen cases for eval-snapshot")
+    p_rsc.add_argument("--root", required=True, help="Lab root")
+    p_rsc.add_argument("--cases", nargs="*", default=None, help="Explicit sealed/unseen case IDs to authorize and resolve")
+
+    p_card = sub.add_parser("render-ext-card", help="Render bounded compact opening ctx.ext card for a frozen A1 bundle")
+    p_card.add_argument("--bundle-dir", required=True, help="Frozen A1 extension bundle directory")
+    p_card.add_argument("--workbench-root", default=None, help="Optional frozen W1 workbench root for resolving workbench._research_* imports")
+    p_card.add_argument("--max-bytes", type=int, default=4096, help="Maximum serialized card bytes")
+    p_card.add_argument("--result-fd", type=int, default=None, help="Optional dedicated file descriptor for authoritative JSON output")
+    p_card.add_argument("--no-ast-audit", action="store_true", help="Skip AST audit (debug only)")
+
+    p_smoke = sub.add_parser("l0-ext-smoke", help="Run method-specific zero-LLM L0 smoke validation on an extension bundle")
+    p_smoke.add_argument("--bundle-dir", required=True, help="Frozen A1 extension bundle directory")
+    p_smoke.add_argument("--workbench-root", default=None, help="Optional frozen W1 workbench root for resolving workbench._research_* imports")
+    p_smoke.add_argument("--max-bytes", type=int, default=4096, help="Maximum A1_CARD.json bytes")
+    p_smoke.add_argument("--result-fd", type=int, default=None, help="Optional dedicated file descriptor for authoritative JSON output")
+    p_smoke.add_argument("--no-ast-audit", action="store_true", help="Skip AST audit (debug only)")
+
+    p_exp = sub.add_parser("export-corpus", help="Export a whitelisted multimodal physical corpus entry (6D contacts + world wrist wrenches)")
+    p_exp.add_argument("--entry-id", required=True)
+    p_exp.add_argument("--corpus-dir", required=True)
+    p_exp.add_argument("--clip-path", required=True)
+    p_exp.add_argument("--config-path", required=True)
+    p_exp.add_argument("--reference-path", required=True)
+    p_exp.add_argument("--passed-controls", default=None)
+    p_exp.add_argument("--draft-controls", default=None)
+    p_exp.add_argument("--max-replay-steps", type=int, default=None)
+
+    p_pa = sub.add_parser("audit-prior", help="Run conditional white-box audit & deterministic recomputation on delivered numerical assets")
+    p_pa.add_argument("--bundle-dir", required=True)
+    p_pa.add_argument("--corpus-dir", default=None)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "preflight":
+        out = run_preflight(args.cases, args.out, allow_unisolated=bool(args.allow_unisolated))
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out["ok"] else 2
+
+    if args.cmd == "stage-material":
+        if args.kind == "dap":
+            out = stage_dap_research_material(args.source, args.out, extract_pdf=not bool(args.no_pdf_extract))
+        else:
+            out = export_dev_history_from_run(
+                args.source,
+                args.out,
+                repair_dir=args.repair_dir,
+                source_family_id=str(args.source_family),
+            )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "materialize-case":
+        raw = Path(args.request).read_text(encoding="utf-8") if args.request else sys.stdin.read()
+        req = json.loads(raw)
+        out = materialize_dev_case(**req)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "exec-turn":
+        raw = Path(args.request).read_text(encoding="utf-8") if args.request else sys.stdin.read()
+        req = json.loads(raw)
+        # Resolve case handles strictly from trusted PREFLIGHT_BINDING.json when lab_root + case_ids are provided
+        lab_root_ref = req.pop("lab_root", None)
+        case_ids_req = req.pop("case_ids", None)
+        allowed_roles_raw = req.pop("allowed_roles", None)
+        if allowed_roles_raw is not None:
+            if not isinstance(allowed_roles_raw, (list, tuple, set)) or len(allowed_roles_raw) == 0:
+                raise ValueError(f"allowed_roles must be a non-empty list of roles ('dev'|'sealed'), got {allowed_roles_raw!r}")
+            allowed_roles = {str(r).strip().lower() for r in allowed_roles_raw if str(r).strip()}
+            invalid_roles = allowed_roles - {"dev", "sealed"}
+            if not allowed_roles or invalid_roles:
+                raise ValueError(f"Unsupported allowed_roles values: {sorted(invalid_roles) or allowed_roles_raw!r}")
+            if not (lab_root_ref and case_ids_req is not None):
+                raise ValueError("allowed_roles requires lab_root and case_ids bound against PREFLIGHT_BINDING.json")
+        else:
+            allowed_roles = {"dev", "sealed"} if req.get("mode") == "solve" else {"dev"}
+        if lab_root_ref and case_ids_req is not None:
+            bind_p = Path(lab_root_ref).resolve() / "private" / "PREFLIGHT_BINDING.json"
+            if not bind_p.is_file():
+                raise FileNotFoundError(f"Missing trusted PREFLIGHT_BINDING.json under {lab_root_ref}")
+            bind_doc = json.loads(bind_p.read_text(encoding="utf-8"))
+            pool: dict[str, Any] = {}
+            if "dev" in allowed_roles:
+                pool.update(bind_doc.get("dev_cases") or {})
+            if "sealed" in allowed_roles and req.get("mode") == "solve":
+                pool.update(bind_doc.get("sealed_cases") or {})
+            resolved_cases: dict[str, Any] = {}
+            for cid in case_ids_req:
+                if cid not in pool:
+                    raise PermissionError(
+                        f"Case {cid!r} not authorized in PREFLIGHT_BINDING for mode={req.get('mode')!r}, allowed_roles={sorted(allowed_roles)}"
+                    )
+                resolved_cases[cid] = pool[cid]
+            req["allowed_cases"] = resolved_cases
+        res = run_session_turn(**req)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "freeze":
+        sub_note = None
+        if args.submission_json and Path(args.submission_json).is_file():
+            sub_note = json.loads(Path(args.submission_json).read_text(encoding="utf-8"))
+        out = freeze_research_output(
+            base_w0_dir=Path(args.root).resolve() / "w0_base",
+            worktree_dir=args.worktree,
+            desk_dir=args.desk,
+            out_dir=args.out,
+            parent_commit=_git_head_commit(),
+            submission_note=sub_note,
+            lab_root=args.root,
+            scratch_dir=args.scratch,
+            corpus_dir=args.corpus_dir,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out["gate_passed"] else 2
+
+    if args.cmd == "judge":
+        priv_json = Path(args.root).resolve() / "private" / "cases" / args.case / "CASE_PRIVATE.json"
+        out = evaluate_submission_w0(
+            private_case_json=priv_json,
+            controls_npz=args.submission,
+            out_dir=args.out,
+            group=args.group,
+            experiment_id=args.experiment_id,
+            seed=int(args.seed),
+            attempt=int(args.attempt),
+            cell_id=args.cell_id,
+            session_id=args.session_id,
+            expected_workbench_digest=args.expected_workbench_digest,
+            protocol_digest=args.protocol_digest,
+            skip_visual=bool(args.skip_visual),
+            mechanism_only_override=bool(args.mechanism_only),
+            session_stop_reason=args.session_stop_reason,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "record-visual":
+        out = record_visual_verdict(
+            args.judge_json,
+            verdict=args.verdict,
+            reason=args.reason,
+            expected_replay_id=args.replay_id,
+            expected_evidence_sha256=args.evidence_sha256,
+            visual_cost=json.loads(args.cost_json or "{}"),
+            simulated_test=bool(args.simulated_test),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "report":
+        out = build_pair_report(
+            args.root,
+            pair_plan=args.pair_plan,
+            eval_root=args.eval_root,
+            snapshot_json=args.snapshot_json,
+            summary_json=args.summary_json,
+            scope=str(args.scope or "sealed_formal"),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "loop-observe":
+        out = collect_pass2_observations(args.run_dir, lab_root=args.root, emit=not bool(args.no_emit))
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "loop-register-snapshot":
+        out = register_frozen_snapshot(
+            args.root,
+            snapshot_id=args.snapshot_id,
+            freeze_dir=args.freeze_dir,
+            trial_requested=not bool(args.no_trial),
+            summary=str(args.summary or ""),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "loop-resolve-snapshot":
+        out = resolve_frozen_snapshot(args.root, snapshot_id=args.snapshot_id, freeze_dir=args.freeze_dir)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "loop-withdraw-snapshot":
+        out = withdraw_frozen_snapshot(args.root, snapshot_id=args.snapshot_id, reason=args.reason)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "loop-feedback":
+        raw = Path(args.request).read_text(encoding="utf-8") if args.request else sys.stdin.read()
+        req = json.loads(raw)
+        out = build_handoff_feedback(**req)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "loop-cursor":
+        out = rebuild_loop_cursor(args.root)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "export-versioned-source":
+        out = export_readonly_source_view(
+            REPO_ROOT,
+            args.out,
+            commit_id=str(args.commit_id or _git_head_commit()),
+            workbench_root=args.workbench_root,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "resolve-dev-cases":
+        from harness.research.cases import resolve_authorized_dev_cases
+
+        out = resolve_authorized_dev_cases(args.root, args.cases if args.cases else None)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "resolve-sealed-cases":
+        from harness.research.cases import resolve_authorized_sealed_cases
+
+        out = resolve_authorized_sealed_cases(args.root, args.cases if args.cases else None)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd in ("render-ext-card", "l0-ext-smoke"):
+        import contextlib
+        import io
+        from harness.research._worker import _audit_workbench_tree
+        from harness.research.isolation import (
+            apply_linux_landlock,
+            apply_resource_limits,
+            preflight_isolation,
+            scrub_current_process_env,
+        )
+        from harness.research.runner import _build_trusted_w0_workbench_baselines, _collect_python_ro_roots
+
+        # Harden untrusted bundle inspection with IN-PLACE env scrub, resource limits, Landlock, and workbench audit
+        result_fd = int(args.result_fd) if args.result_fd is not None else None
+        if result_fd is not None:
+            os.set_inheritable(result_fd, False)
+        scrub_current_process_env()
+        apply_resource_limits(cpu_seconds=15, fsize_bytes=8 * 1024 * 1024)
+
+        b_raw = Path(args.bundle_dir)
+        if b_raw.is_symlink():
+            raise PermissionError(f"Symlink forbidden for bundle_dir: {b_raw}")
+        b_res = b_raw.resolve()
+        ro_roots = _collect_python_ro_roots() + [str(b_res)]
+
+        wb_res: Path | None = None
+        if args.workbench_root:
+            wb_raw = Path(args.workbench_root)
+            if wb_raw.is_symlink():
+                raise PermissionError(f"Symlink forbidden for workbench_root: {wb_raw}")
+            wb_res = wb_raw.resolve()
+            # Full authoritative worktree audit: blocks top-level shadowing dirs/files AND unvetted workbench edits!
+            _audit_workbench_tree(wb_res, _build_trusted_w0_workbench_baselines())
+            ro_roots.append(str(wb_res))
+
+        if preflight_isolation().get("landlock_available"):
+            apply_linux_landlock(ro_roots=ro_roots, rw_roots=[], include_system=True)
+
+        if wb_res is not None and (wb_res / "workbench" / "research_ext.py").is_file():
+            sys.path[:] = [str(wb_res)] + [p for p in sys.path if p != str(wb_res)]
+            for mod_k in list(sys.modules.keys()):
+                if mod_k == "workbench" or mod_k.startswith("workbench."):
+                    del sys.modules[mod_k]
+
+        from harness.research.machine_card import format_opening_ext_card_text, run_extension_l0_smoke
+
+        def _emit_cli_json(payload: dict[str, Any]) -> None:
+            raw_line = json.dumps(payload, ensure_ascii=False) + "\n"
+            if result_fd is not None:
+                with os.fdopen(result_fd, "wb") as out_fh:
+                    out_fh.write(raw_line.encode("utf-8"))
+            else:
+                sys.stdout.write(raw_line)
+                sys.stdout.flush()
+
+        sink_out = io.StringIO()
+        sink_err = io.StringIO()
+        if args.cmd == "render-ext-card":
+            with contextlib.redirect_stdout(sink_out), contextlib.redirect_stderr(sink_err):
+                card_text, info = format_opening_ext_card_text(
+                    b_res,
+                    max_card_bytes=int(args.max_bytes),
+                    enforce_ast_audit=not bool(args.no_ast_audit),
+                )
+            out = {
+                "has_methods": bool(card_text),
+                "bundle_digest": info["bundle_digest"],
+                "card_text": card_text,
+                "serialized_bytes": len(card_text.encode("utf-8")),
+                "card_json_bytes": info["serialized_bytes"],
+                "max_card_bytes": info["max_card_bytes"],
+                "truncated": info["truncated"],
+                "available_symbols": info["available_symbols"],
+                "validation_errors": info["validation_errors"],
+            }
+            _emit_cli_json(out)
+            return 0
+
+        with contextlib.redirect_stdout(sink_out), contextlib.redirect_stderr(sink_err):
+            out = run_extension_l0_smoke(
+                b_res,
+                max_card_bytes=int(args.max_bytes),
+                enforce_ast_audit=not bool(args.no_ast_audit),
+            )
+        _emit_cli_json(out)
+        return 0 if out["passed"] else 2
+
+    if args.cmd == "export-corpus":
+        from harness.research.corpus_export import export_physical_corpus_entry
+
+        out = export_physical_corpus_entry(
+            entry_id=args.entry_id,
+            corpus_dir=args.corpus_dir,
+            clip_path=args.clip_path,
+            config_path=args.config_path,
+            reference_path=args.reference_path,
+            passed_controls_npz=args.passed_controls,
+            draft_controls_npz=args.draft_controls,
+            max_replay_steps=args.max_replay_steps,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "audit-prior":
+        from harness.research.corpus_export import collect_corpus_control_array_digests, collect_corpus_controls_digests
+        from harness.research.prior_audit import audit_delivered_numerical_assets
+
+        forb = collect_corpus_controls_digests(args.corpus_dir) if args.corpus_dir else []
+        forb_arr = collect_corpus_control_array_digests(args.corpus_dir) if args.corpus_dir else []
+        out = audit_delivered_numerical_assets(
+            args.bundle_dir,
+            corpus_dir=args.corpus_dir,
+            forbidden_controls_digests=forb,
+            forbidden_array_digests=forb_arr,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out["ok"] else 2
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

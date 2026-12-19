@@ -1,0 +1,24 @@
+{
+  "schema": "video_only_deployment_v1",
+  "camera_python": "${WORKSPACE_ROOT}/egohand_sharpa_v1/env/bin/python",
+  "camera_script": "${WORKSPACE_ROOT}/egohand_sharpa_v1/estimate_camera.py",
+  "pi3_kv_root": "${WORKSPACE_ROOT}/object_pose/upstream/kv_tracker",
+  "pi3_checkpoint": "${WORKSPACE_ROOT}/object_pose/cache/huggingface/hub/models--yyfz233--Pi3/snapshots/ae722e7039287d0c8fde9f11f197f804f44b510c",
+  "frontend_python": "${WORKSPACE_ROOT}/egohand_sharpa_v1/env/bin/python",
+  "frontend_code": "${WORKSPACE_ROOT}/rgb_reconstruction_hints_v1/code",
+  "rgb_runtime": {
+    "egohand_root": "${WORKSPACE_ROOT}/egohand_sharpa_v1",
+    "object_root": "${WORKSPACE_ROOT}/object_pose",
+    "sam_python": "${WORKSPACE_ROOT}/env/sam3/bin/python",
+    "sam_checkpoint": "${WORKSPACE_ROOT}/object_pose/weights/modelscope/facebook-sam3/sam3.pt",
+    "sam3d_python": "${WORKSPACE_ROOT}/env/sam3d/bin/python",
+    "sam3d_pipeline_config": "${WORKSPACE_ROOT}/object_pose/weights/modelscope/facebook-sam-3d-objects/checkpoints/pipeline.yaml"
+  },
+  "joint_python": "${WORKSPACE_ROOT}/egohand_sharpa_v1/env/bin/python",
+  "joint_code": "${WORKSPACE_ROOT}/joint_rgb_scene_repair_v2/releases/20261108_r1/code",
+  "joint_device": "cuda:0",
+  "hand_python": "${WORKSPACE_ROOT}/env/hand/bin/python",
+  "hand_root": "${WORKSPACE_ROOT}/hand",
+  "provider_root": "${WORKSPACE_ROOT}/egohand_sharpa_v1",
+  "sam3d_scene_to_camera_rotation_hypothesis": [[-1, 0, 0], [0, -1, 0], [0, 0, 1]]
+}

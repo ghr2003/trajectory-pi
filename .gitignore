@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Node
+node_modules/
+pi/node_modules/
+
+# Local runs & secrets
+.runs/
+machine.json
+.env
+*.local.json
+auth.json
+credentials.json
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+
+MUJOCO_LOG.TXT

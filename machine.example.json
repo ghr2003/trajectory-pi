@@ -1,0 +1,86 @@
+{
+  "compute": {
+    "root": "${ROOT}",
+    "source_root": "${SOURCE_ROOT}",
+    "experience_root": "${EXPERIENCE_ROOT}",
+    "pipeline_root": "${PIPELINE_ROOT}",
+    "python": "${PYTHON}",
+    "preview_python": "${PREVIEW_PYTHON}",
+    "deployment": "${DEPLOYMENT}",
+    "compute_lock": "${COMPUTE_LOCK}",
+    "environment": {
+      "MUJOCO_GL": "egl",
+      "PYOPENGL_PLATFORM": "egl"
+    },
+    "host": "${HOST}",
+    "release_base": "${RELEASE_BASE}",
+    "workspace_root": "${WORKSPACE_ROOT}"
+  },
+  "model": {
+    "id": "gpt-6-astra",
+    "provider": "openai-codex",
+    "thinking": "high",
+    "retry": {
+      "enabled": true,
+      "maxRetries": 2
+    }
+  },
+  "codex_auth_path": "${CODEX_AUTH_PATH}",
+  "local_runs": ".runs",
+  "network": {},
+  "context": {
+    "maxInputTokens": null,
+    "keepRecentTokens": null,
+    "summaryReserveTokens": null,
+    "maxMemoryBytes": null,
+    "workingSetTargetTokens": null,
+    "outputReserveTokens": null,
+    "safetyReserveTokens": null,
+    "historyReadChars": null,
+    "historyPageSize": null,
+    "historyPreviewChars": null,
+    "localToolAllowlist": []
+  },
+  "transport": "sse",
+  "domain": {
+    "pollIntervalMs": null,
+    "maxWaitMs": null,
+    "requestTimeoutMs": null
+  },
+  "repair": {
+    "default_pipeline": "hypothesis_repair",
+    "mode": "hypothesis_repair_v2",
+    "start_kind": "formal_reset",
+    "source_config": "${SOURCE_DOMAIN_CONFIG}",
+    "worker_python": "${GPU_PYTHON}",
+    "input_artifact_ids": {},
+    "experiment_protocol_ref": null,
+    "budget_account": null,
+    "budget": null,
+    "frozen_task_description": null,
+    "tool_allowlist": null,
+    "daemon": {
+      "native_workers": null
+    },
+    "loop_policy": {
+      "auto_advance": null,
+      "window_span_s": null,
+      "rolling_buffer_s": null,
+      "commit_fraction": null,
+      "beam_width": null,
+      "branch_retry_limit": null,
+      "diversity_position_scale_m": null,
+      "diversity_rotation_scale_rad": null,
+      "diversity_joint_scale_rad": null,
+      "contact_disagreement_weight": null,
+      "minimum_diversity_distance": null,
+      "rewind_before_onset_s": null
+    }
+  },
+  "release_inputs": {
+    "deployment": "${DEPLOYMENT_MANIFEST}",
+    "default_interpreters": "${DEFAULT_INTERPRETERS_MANIFEST}",
+    "numerical_interpreter": "${NUMERICAL_INTERPRETER_MANIFEST}",
+    "actual_physics_environment": "${ACTUAL_PHYSICS_ENVIRONMENT_MANIFEST}"
+  }
+}

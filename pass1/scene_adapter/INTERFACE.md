@@ -1,0 +1,27 @@
+# Unified RGB scene adapter
+
+Public entry: `python -m scene_adapter --frontend FRONTEND_MANIFEST.json --deployment DEPLOYMENT.json --hints HINTS.json --output NEW_DIR`. An optional `--authoring-plan` binds a reviewed source revision. `prepare_backend.py` invokes the same `convert_frontend` in process.
+
+The complete ordered set of one or two hands and every physical entity is assembled before the single `MjModel.from_xml_path` call. There is no separate second-hand append, single-hand runtime, repeated sealing, or native reset re-import. Source assets are read only. Copied XML assets, input hashes, geometry, collision decomposition and calibration receipts remain in the output.
+
+`backend.scene_adapter` requires `robots_by_hand`, `robot_embodiment`, `physics`, `collision`, `initial_calibration`, `reference_config`, and `optimizer_policy`. Robot records contain the fixed root mapping, joint speed and acceleration limits, native torque-clamp provenance, canonical keypoint indices and named sites. Physics owns native options and declared mass/friction priors. Example defaults are unmeasured engineering assumptions, not task acceptance thresholds.
+
+Entities have arbitrary logical IDs, an `asset_id`, physical `kind` (`free` or `static`), role and nominal mass. A free body can contain passive articulated children. Work surfaces can move with another hand or through a joint. Each entity declares `initial_support={mode,support_body_names}` from source evidence. Modes are `environment`, `hand_held`, `airborne`, or `static`; only `environment` names world-fixed support bodies. The initializer never lowers an airborne or hand-held object onto a table.
+
+Collision meshes use CoACD. Carrier mass, center of mass and inertia come from signed tetrahedral integration of closed convex parts, with explicit optional material weights. Collision geoms have density zero to avoid double counting the separately written inertial. Free-joint armature must be zero. Passive compliant skins add contact geometry and mass but no generalized coordinates. Articulated submeshes also pass through CoACD.
+
+The one authoring-time initial calibration projects object coordinates along contact normals within configured translation, rotation, joint and slide bounds. Short damped settling advances only environment-supported coordinates. It checks residual penetration, support load, drift and residual speed before zeroing velocities, solver warmstarts, applied forces and time. Temporary damping is restored. Exceeding a bound fails preparation; it does not relax tolerances or choose a different reset.
+
+`formal_reset/FORMAL_RESET.json` binds its NPZ integration state to the exact native MJB hash and MuJoCo version. Pass 2 restores that state and requires `native_step=0` and `assistance=none`. Preview terminal states never become resets.
+
+The exported `reference/RESULT.json` uses `reference_bundle.v1`. Its hash-bound artifacts are the clip, config, retarget NPZ, camera NPZ, formal reset and native whole-hand contract. Sources refer directly to the frontend, hints, deployment and authoring inputs; no preparation/bundle hash cycle exists. Hand order is explicit and identical in arrays and model configuration. Trajectories live in NPZ; JSON carries metadata and identities.
+
+`ADAPTER_RECEIPT.json` publishes `reference_bundle`, `formal_reset`, `model`, `compiled_model_sha256`, `native_compilations=1`, `initial_calibration`, and geometry/measurement/input manifests. A successful preparation certifies construction and initialization only. Physical task success requires independent unaided replay.
+
+The once-compiled scene validates and exports the exact authored wrist and joint commands. The `reference_refinement` artifact binds their audit and the native warmup report. The immutable video prior stays separate from the authored commands.
+
+All explicit authoring edits use one transform order: source/camera trajectory replacement, scene scale, world transform, then per-entity pose deltas and per-hand refinements. Every hand derives from the same latest camera. Per-hand absolute edits use `reference.hands[side]`; `hand_edits.hands[side]` supports selected posture applications. There is no primary-hand scalar editing branch.
+
+The reference export runs bounded native privileged preview through `library.coupling_modes.export_preview`, without changing the compiled model or reset. `coupling_contract` binds the five-mode/contact-force timeline NPZ and explicit preload/classification/evaluation policy. Reference NPZ also contains `q_video`, `root_pose_video`, `hand_confidence`, and `contact_joint_gate`. Warmup keeps the established force, torque and tracking bounds. The publication check covers whole-hand contact in declared interaction cores and extreme penetration. Individual pad-gap diagnostics are available to the author during visual review.
+
+`reference_config.model.video_prior_policy` and `reference_config.model.repair_dynamics` parameterize Pass-2 confidence weights, event-spanning horizons and onset diagnostics. `repair.loop_policy` controls rolling-buffer commits and bounded disk beams. Domain configurations require `repair.daemon.native_workers` plus `repair.loop_policy`; freeze the supplied deployment policy into the run configuration before launch. Node uses one long-lived JSON-RPC pipe to `DomainDaemon`; a daemon restart reloads durable ledger/checkpoint state. Numerical search records live in the Python backend, while CommandPlan and final evaluation remain frozen.

@@ -1,0 +1,12 @@
+{
+  "contact_force_epsilon_n": 0.0001,
+  "containment_semantics": "whole_object_membership_v1",
+  "containment_tolerance_m": 0.0,
+  "maximum_environment_load_ratio": 0.2,
+  "maximum_hold_relative_speed_m_s": 0.1,
+  "maximum_opposition_residual": 0.2,
+  "maximum_settle_speed_m_s": 0.05,
+  "minimum_custody_duration_s": 0.08,
+  "minimum_hand_load_ratio": 0.65,
+  "minimum_target_load_ratio": 0.65
+}

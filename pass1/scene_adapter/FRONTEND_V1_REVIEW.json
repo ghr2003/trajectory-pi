@@ -1,0 +1,91 @@
+{
+  "schema": "video_only.scene_adapter_readonly_review.v1",
+  "status": "FRONTEND_GEOMETRY_INCONSISTENT_WITH_DECLARED_INITIAL_SUPPORT",
+  "frontend_manifest": "outputs/video_only_pipeline_v1/M07/FRONTEND_V1/FRONTEND_MANIFEST.json",
+  "frontend_sha256": "e79ed0d043dd7935ff7d0f956d976fd897a846ccb39988bd9f3aff6d406cd663",
+  "source_video_sha256": "792aa86faffe3740dd943d839451b15332cbd5b0a666a1cda92bdd3053694b1a",
+  "method": "Read-only array/XML/source inspection. Remote paths mapped to downloaded files only in memory; no fresh files rewritten. Actual conversion not run.",
+  "checks": {
+    "frontend_references_verified": 161,
+    "load_products_fingerprints_verified": 157,
+    "source_frames": 68,
+    "frame_ids_and_pts_exact": true,
+    "key_numeric_arrays_finite_nonempty": true,
+    "solved_hand_frames": 68,
+    "observed_object_frames": [
+      68,
+      68
+    ],
+    "xml_joint_limit_violations": 0,
+    "robot_actuator_joint_set_equal": true,
+    "robot_model_sha256": "22208af2ee00bcb62a197dbba8e5ed6577ec41f30ba1fa13fdee375a299ab27e",
+    "wrist_camera_composition_max_error": 1.1102230246251565e-16,
+    "target_pose_max_change": 0.0
+  },
+  "support_geometry": {
+    "normal_before_gauge": [
+      0.03840160742402076,
+      -0.9747837781906128,
+      -0.21982233226299286
+    ],
+    "scaled_offset_before_gauge": 0.19535168202177391,
+    "normal_after_gauge": [
+      1.7125211361837533e-09,
+      -2.7755575615628914e-17,
+      0.999999955437856
+    ],
+    "offset_after_gauge": 8.70528976681939e-09,
+    "camera_center_world_z_range": [
+      0.19242677532607863,
+      0.1974085362899965
+    ],
+    "gauge_signed_distance_max_difference": 1.3877787807814457e-16,
+    "entities": [
+      {
+        "id": "object",
+        "vertices": 4878,
+        "initial_world_z_range_estimated_m": [
+          -0.0349119822717635,
+          -0.0025570002233219515
+        ],
+        "frames_entirely_below": 42,
+        "mesh_scale_center_max_error": 4.999473057765158e-14,
+        "explicit_initial_table_support": true
+      },
+      {
+        "id": "target",
+        "vertices": 9953,
+        "initial_world_z_range_estimated_m": [
+          -0.16881547856056597,
+          -0.016060572165921133
+        ],
+        "frames_entirely_below": 68,
+        "mesh_scale_center_max_error": 4.997668945350142e-13,
+        "explicit_initial_table_support": false
+      }
+    ],
+    "conclusion": "Inconsistency is present in fresh fit/assets before adapter assembly; no evidence of adapter double scale/center/gauge or plane sign reversal. Plane positive side points toward observed camera/free space."
+  },
+  "root_mapping": {
+    "provider": "root_camera rotation=anatomical basis; translation=human wrist landmark",
+    "config_vector_origin": "right_hand_C_MC",
+    "mjcf_root": "right_hand_C_MC",
+    "urdf_root": "right_hand_wrist",
+    "urdf_fixed_wrist_to_c_mc_translation": [
+      0,
+      0,
+      0.029
+    ],
+    "interpretation": "Identity maps the human anatomical root onto the C_MC link used as vector origin. Vector retargeting cancels fixed translations, so the 0.029 m URDF parent offset does not establish a required extra transform. Identity remains an explicit embodiment prior, not a measured human/robot registration."
+  },
+  "model_fit": {
+    "status": "iteration_limit",
+    "solver_success": false,
+    "metric_scale_verified": false,
+    "physical_success_claimed": false
+  },
+  "action": "Narrow explicit-initial-support quality gate implemented and tested synthetically. M07 to generate real conversion failure record after preview; no reference correction or physics.",
+  "native_calls": 0,
+  "physics_steps": 0,
+  "gpu_jobs": 0
+}

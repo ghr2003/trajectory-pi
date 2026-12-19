@@ -1,0 +1,18 @@
+{
+  "status": "UPSTREAM_INTERFACE_CONFIRMED_FRESH_INPUT_PENDING",
+  "order": [
+    "M01 initial compile",
+    "M05/evaluation_adapter/bind_reference.py bind whole_hand contract",
+    "M01 finalize compiled task",
+    "M06 native binding export by M07",
+    "M05 evaluation_adapter spec",
+    "M06 original reset and search export by M07"
+  ],
+  "physical_policy_file": "work/video_only_pipeline_v1/evaluation_adapter/R5_PHYSICAL_DIAGNOSTIC_POLICY.json",
+  "physical_policy_sha256": "b1d0891cbb81bbbb9666145a31be61e3ad491bf1b54229ac97801716eec03ac4",
+  "native_cli_argument": "--physical-policy-file",
+  "contract_owner": "M05/evaluation_adapter/bind_reference.py",
+  "duplicate_contract_binder_created": false,
+  "execution_started": false,
+  "coordination_note": "Latest coordinator decision supersedes prior M02 ownership; M02 confirmed no binder implementation."
+}

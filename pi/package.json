@@ -1,0 +1,19 @@
+{
+  "name": "spline-rpc-clean-pi",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node run.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.3.0",
+    "@earendil-works/pi-ai": "1.3.0",
+    "typebox": "1.3.27",
+    "sol-pi": "https://codeload.github.com/NVlabs/SoL-Pi/tar.gz/097fad0105181dd93003eb4948a0d649a550bfe2",
+    "jiti": "2.7.0"
+  }
+}

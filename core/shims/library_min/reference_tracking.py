@@ -1,0 +1,22 @@
+"""Thin reference-tracking delegate for Core shims (delegates to core.sim.reference_tracking_eval)."""
+from core.sim.reference_tracking_eval import (  # noqa: F401
+    SCHEMA,
+    annotate_execution,
+    conjugate,
+    evaluate,
+    execution_contract,
+    interpolate,
+    local_pose,
+    matrix_quaternion,
+    native_observation,
+    poses_from_matrices,
+    prepare,
+    quaternion_multiply,
+    quaternion_slerp,
+    recovered_speed_excursions,
+    reference_track,
+    resolve_device,
+    rotate,
+    save_batch,
+    validate,
+)
