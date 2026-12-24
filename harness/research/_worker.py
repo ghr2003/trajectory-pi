@@ -118,6 +118,7 @@ def _build_research_sandbox_validator_and_builtins(
     trusted_w0_workbench: Mapping[str, Mapping[str, Any]],
     namespace_ref: dict[str, Any],
     import_log: dict[str, set[str]] | None = None,
+    mode: str = "research",
 ) -> tuple[Any, dict[str, Any], Any]:
     """Extend workbench.sandbox with strictly whitelisted & AST-audited research/desk imports."""
     from .snapshot import (
@@ -132,6 +133,7 @@ def _build_research_sandbox_validator_and_builtins(
         _FORBIDDEN_MODULE_ATTRS,
         _INTERNAL_NUMPY_C_RUNTIME_MODULES,
         ALLOWED_IMPORTS,
+        ALLOWED_WORKBENCH_SUBMODULE_NAMES,
         FORBIDDEN_DUNDERS,
         FORBIDDEN_FRAME_ATTRS,
         FORBIDDEN_FROM_IMPORT_NAMES,
@@ -147,16 +149,8 @@ def _build_research_sandbox_validator_and_builtins(
 
     _BLOCKED_DIRECT_CALLS = FORBIDDEN_NAMES | {"eval_native_batch"}
     _BLOCKED_ATTR_MODULES = _FORBIDDEN_MODULE_ATTRS
-    _ALLOWED_WB_SUBMODS = frozenset({
-        "workbench.candidate",
-        "workbench.kinematics_math",
-        "workbench.kin_api",
-        "workbench._kin_comotion",
-        "workbench._kin_hand_geom",
-        "workbench._stability_diag",
-        "workbench._meta_cards",
-        "workbench.contact_diff",
-    })
+    # Single Source of Truth (SSOT) from workbench.sandbox
+    _ALLOWED_WB_SUBMODS = frozenset(f"workbench.{name}" for name in ALLOWED_WORKBENCH_SUBMODULE_NAMES)
 
     sandboxed_modules: dict[str, types.ModuleType] = {}
     sandbox_finder_ref: list[Any] = [None]
@@ -229,10 +223,15 @@ def _build_research_sandbox_validator_and_builtins(
 
             src_file = assert_path_within(desk_dir, f"{mod_name}.py")
             if src_file.is_file():
+                # Keep 100% of sandbox security/escape AST checks ALWAYS active in every mode.
+                # Only enforce Red-Line #1 deliverable hardcode blocking on research-mode desk modules
+                # (delivered frozen_A1 bundles are already Red-Line #1 gated at freeze, l0-ext-smoke,
+                # and ctx.ext bind time; ephemeral solver-authored scratch scripts in solve mode are not deliverables).
                 aud = audit_desk_python_file(
                     f"desk/{mod_name}.py",
                     src_file.read_text(encoding="utf-8"),
                     allowed_desk_modules=frozenset(desk_mods),
+                    check_redline_hardcodes=(mode != "solve"),
                 )
                 if not aud["ok"]:
                     raise ImportError(f"Blocked untrusted desk module {mod_name!r}: {aud['violations']}")
@@ -288,18 +287,32 @@ def _build_research_sandbox_validator_and_builtins(
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == "__future__" or not _is_preexec_allowed_mod(alias.name):
-                        raise ValueError(f"Disallowed import {alias.name!r} in research sandbox")
+                        hint = (
+                            " (for desk/<mod>.py, use bare 'import <mod>' without 'desk.' prefix)"
+                            if str(alias.name).startswith("desk.")
+                            else ""
+                        )
+                        raise ValueError(f"Disallowed import {alias.name!r} in research sandbox{hint}")
             elif isinstance(node, ast.ImportFrom):
                 if node.level != 0 or not node.module or not _is_preexec_allowed_mod(node.module):
-                    raise ValueError(f"Disallowed import from {node.module!r} in research sandbox")
+                    hint = (
+                        " (for desk/<mod>.py, use 'from <mod> import fn' without 'desk.' prefix)"
+                        if str(node.module or "").startswith("desk.")
+                        else ""
+                    )
+                    raise ValueError(f"Disallowed import from {node.module!r} in research sandbox{hint}")
                 for alias in node.names:
                     if node.module == "__future__" and alias.name != "annotations":
                         raise ValueError(f"Disallowed __future__ import {alias.name!r} in research sandbox")
                     if node.module == "mujoco" and alias.name in ("rollout", "_rollout"):
                         raise ValueError(f"Disallowed imported symbol {alias.name!r} from 'mujoco' in research sandbox")
+                    if alias.name == "*":
+                        raise ValueError(
+                            f"Disallowed imported symbol '*' from {node.module!r} "
+                            f"(wildcard imports are forbidden; use 'import {node.module}' or explicit 'from {node.module} import name')"
+                        )
                     if (
-                        alias.name == "*"
-                        or alias.name.startswith("_")
+                        alias.name.startswith("_")
                         or alias.name in _BLOCKED_ATTR_MODULES
                         or alias.name in _BLOCKED_DIRECT_CALLS
                         or alias.name in FORBIDDEN_IO_ATTRS
@@ -318,7 +331,12 @@ def _build_research_sandbox_validator_and_builtins(
                     raise ValueError(f"Read-only attribute cannot be modified: {node.attr!r}")
             elif isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name) and node.func.id in _BLOCKED_DIRECT_CALLS:
-                    raise ValueError(f"Forbidden call to {node.func.id!r}")
+                    hint = (
+                        " (save reusable helpers to desk/<mod>.py and use 'import <mod>' instead)"
+                        if node.func.id in ("exec", "eval")
+                        else (" (use files.read/write or lab.open instead)" if node.func.id == "open" else "")
+                    )
+                    raise ValueError(f"Forbidden call to {node.func.id!r}{hint}")
             elif isinstance(node, ast.Name):
                 if (
                     node.id in _BLOCKED_DIRECT_CALLS
@@ -816,7 +834,21 @@ def _create_scoped_files_api(
         chunk = lines[s - 1 : e]
         return "\n".join(f"{i}: {ln}" for i, ln in enumerate(chunk, start=s))
 
-    def _search(rel_path: str, pattern: str, *, max_hits: int = 50, regex: bool = False) -> list[dict[str, Any]]:
+    def _search(
+        rel_path: str,
+        pattern: str,
+        *,
+        max_hits: int = 50,
+        limit: int | None = None,
+        regex: bool = False,
+    ) -> list[dict[str, Any]]:
+        def _require_int_cap(name: str, val: Any) -> int:
+            if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+                raise TypeError(f"{name} must be an integer, got {type(val).__name__}")
+            return int(val)
+
+        validated_max_hits = _require_int_cap("max_hits", max_hits)
+        validated_limit = _require_int_cap("limit", limit) if limit is not None else None
         target = _resolve(rel_path, write=False)
         if not target.exists():
             return []
@@ -824,12 +856,13 @@ def _create_scoped_files_api(
         if not pat:
             return []
         rx = re.compile(pat) if regex else None
-        limit = max(1, min(200, int(max_hits)))
+        raw_cap = validated_limit if validated_limit is not None else validated_max_hits
+        hit_limit = max(1, min(200, raw_cap))
         hits: list[dict[str, Any]] = []
         prefix = str(rel_path).rstrip("/")
         files_iter = [target] if target.is_file() else sorted(target.rglob("*"))
         for p in files_iter:
-            if len(hits) >= limit:
+            if len(hits) >= hit_limit:
                 break
             if "__pycache__" in p.parts or p.is_symlink() or not p.is_file():
                 continue
@@ -846,7 +879,7 @@ def _create_scoped_files_api(
                 matched = bool(rx.search(line)) if rx is not None else (pat in line)
                 if matched:
                     hits.append({"path": rel_out, "line": lineno, "text": line[:300]})
-                    if len(hits) >= limit:
+                    if len(hits) >= hit_limit:
                         break
         access_log.append({"op": "search", "path": rel_path})
         return hits
@@ -985,6 +1018,7 @@ def _create_research_lab_api(
     allowed_cases: Mapping[str, Mapping[str, Any]],
     scratch_dir: Path,
     desk_dir: Path | None = None,
+    ext_bundle_dir: Path | None = None,
     wb_root: Path,
     trusted_w0_workbench: Mapping[str, Mapping[str, Any]],
     max_candidates: int,
@@ -998,6 +1032,7 @@ def _create_research_lab_api(
     allowed = {str(k): dict(v) for k, v in allowed_cases.items()}
     scratch = Path(scratch_dir).resolve()
     desk = Path(desk_dir).resolve() if desk_dir is not None else None
+    ext_bundle = Path(ext_bundle_dir).resolve() if ext_bundle_dir is not None else None
     eff_native_workers = max(1, int(native_workers))
     eff_cpu_timeout_s = float(cpu_timeout_s) if (cpu_timeout_s is not None and int(cpu_timeout_s) > 0) else None
     state: dict[str, Any] = {
@@ -1019,6 +1054,8 @@ def _create_research_lab_api(
         "evaluated_digests": set(),
         "kin_attrs_accessed": set(),
         "kin_methods_called": set(),
+        "help_queries": [],
+        "help_query_count": 0,
         "ext_usage_sink": {
             "ext_bundle_digest": None,
             "ext_load_error": None,
@@ -1067,18 +1104,56 @@ def _create_research_lab_api(
         state["native_pool"] = pool
         return pool
 
-    def _budget_status() -> dict[str, int]:
-        return {
+    def _budget_status() -> dict[str, Any]:
+        out_b: dict[str, Any] = {
             "used_candidates": int(state["controlled_candidates"]),
             "remaining_candidates": max(0, int(max_candidates) - int(state["controlled_candidates"])),
             "max_candidates": int(max_candidates),
             "used_steps": int(state["controlled_steps"]),
             "remaining_steps": max(0, int(max_controlled_steps) - int(state["controlled_steps"])),
             "max_controlled_steps": int(max_controlled_steps),
+            "native_workers": int(eff_native_workers),
         }
+        if eff_cpu_timeout_s is not None:
+            used_cpu = round(float(_aggregate_cpu_so_far_s()), 3)
+            out_b["used_cpu_s"] = used_cpu
+            out_b["remaining_cpu_s"] = round(max(0.0, float(eff_cpu_timeout_s) - used_cpu), 3)
+            out_b["cpu_timeout_s"] = round(float(eff_cpu_timeout_s), 3)
+        return out_b
 
     def _list_cases() -> list[str]:
         return sorted(allowed.keys())
+
+    def _load_case_acceptance_contract(spec_doc: Mapping[str, Any], phase_contract: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        from harness.opening_contract_summary import build_acceptance_contract_summary
+
+        nc_doc: Mapping[str, Any] | None = None
+        ec_doc: Mapping[str, Any] | None = None
+        obs_p = spec_doc.get("observer_path")
+        if obs_p:
+            p_obs = Path(str(obs_p))
+            if not p_obs.is_symlink() and p_obs.is_file():
+                try:
+                    parsed = json.loads(p_obs.read_text(encoding="utf-8"))
+                    if isinstance(parsed, Mapping):
+                        nc_doc = parsed
+                except (OSError, ValueError, TypeError):
+                    nc_doc = None
+        ec_p = spec_doc.get("evaluation_contract_path")
+        if ec_p:
+            p_ec = Path(str(ec_p))
+            if not p_ec.is_symlink() and p_ec.is_file():
+                try:
+                    parsed = json.loads(p_ec.read_text(encoding="utf-8"))
+                    if isinstance(parsed, Mapping):
+                        ec_doc = parsed
+                except (OSError, ValueError, TypeError):
+                    ec_doc = None
+        return build_acceptance_contract_summary(
+            native_contract=nc_doc,
+            evaluation_contract=ec_doc,
+            phase_contract=phase_contract,
+        )
 
     def _open(case_id: str) -> dict[str, Any]:
         cid = str(case_id)
@@ -1089,6 +1164,7 @@ def _create_research_lab_api(
         pub_meta = json.loads(Path(spec["public_case_json"]).read_text(encoding="utf-8"))
         with np.load(pub_meta["draft_controls_npz"], allow_pickle=False) as z:
             draft_arrays = {k: np.array(z[k], copy=True) for k in z.files}
+        acc_summary = _load_case_acceptance_contract(spec)
         return {
             "case_id": cid,
             "role": pub_meta["role"],
@@ -1102,6 +1178,7 @@ def _create_research_lab_api(
             "draft_series_dir": pub_meta["draft_series_dir"],
             "draft_series_early_stopped": pub_meta.get("draft_series_early_stopped"),
             "draft_series_observed_state_steps": pub_meta.get("draft_series_observed_state_steps"),
+            "acceptance_contract": acc_summary,
             # P0-1: NEVER expose dev reference solutions to solve-mode sessions (eval-snapshot / A/B)!
             "has_dev_reference_solution": bool(pub_meta.get("has_dev_reference_solution", False)) if mode == "research" else False,
             "dev_reference_controls_npz": pub_meta.get("dev_reference_controls_npz") if mode == "research" else None,
@@ -1240,6 +1317,48 @@ def _create_research_lab_api(
         if not np.array_equal(ctx._initial_state, start_state):
             ctx.close()
             raise RuntimeError(f"WorkbenchContext._initial_state diverged from checkpoint on {cid}")
+
+        # Populate SSOT read-only ctx.meta['opening_summary'] matching Production Pass-2 structure.
+        from harness.opening_contract_summary import (
+            build_scene_hand_physics_cards,
+            extract_compact_phases,
+        )
+
+        m_fork = ctx.model
+        dt_fork = float(getattr(scene, "dt", float(m_fork.opt.timestep)))
+        hand_chains_fork, physics_card_fork = build_scene_hand_physics_cards(m_fork, scene, dt_s=dt_fork)
+        bound_objs = getattr(getattr(scene, "b", None), "objects", ()) or ()
+        obj_ids_fork = [str(o["id"]) for o in bound_objs if isinstance(o, Mapping) and "id" in o]
+        phases_fork, total_phases_fork, phases_trunc_fork = extract_compact_phases(
+            pc if isinstance(pc, Mapping) else None
+        )
+        fork_opening = {
+            "schema": "trajectory.opening_summary.v1",
+            "head_revision": 0,
+            "task_clock": {
+                "dt_s": dt_fork,
+                "start_reference_s": float(win_s[0]),
+                "task_end_reference_s": float(win_s[1]),
+                "remaining_s": max(0.0, float(win_s[1]) - float(win_s[0])),
+            },
+            "objects": obj_ids_fork,
+            "hand_chains": hand_chains_fork,
+            "command_shapes": {
+                "wrist_position_world_m": ["N", "H", 3],
+                "wrist_quaternion_wxyz": ["N", "H", 4],
+                "actuator_target": ["N", int(m_fork.nu)],
+                "actual_time_s": ["N+1"],
+                "reference_time_s": ["N+1"],
+            },
+            "physics_card": physics_card_fork,
+            "acceptance_contract": _load_case_acceptance_contract(spec, pc if isinstance(pc, Mapping) else None),
+            "phases": phases_fork,
+            "total_phases": total_phases_fork,
+            "phases_truncated": phases_trunc_fork,
+            "baseline_eval": None,
+        }
+        if callable(getattr(ctx, "set_opening_summary", None)):
+            ctx.set_opening_summary(fork_opening)
 
         orig_eval = ctx.eval_native
         default_ctrl_steps = int(pub_meta["n_control_steps"])
@@ -1528,8 +1647,52 @@ def _create_research_lab_api(
                         state["evaluated_candidate_digests"].add(ctrl_dig)
                         if ctrl_dig in ext_prod:
                             state["ext_candidate_digests_evaluated"].add(ctrl_dig)
-                    if state["first_physics_pass_eval_seq"] is None and bool(getattr(r, "qualified", False)):
-                        state["first_physics_pass_eval_seq"] = int(state["eval_seq_counter"])
+                    if state["first_physics_pass_eval_seq"] is None and bool(getattr(r, "qualified", False)) and bool(getattr(r, "horizon_complete", False)):
+                        # Strict full-window & non-accelerated clock check (sub-window or 1-step forged clock jump MUST NOT pass).
+                        _dt_raw = ctx._static_meta.get("dt_s")
+                        _dt_val = float(_dt_raw) if isinstance(_dt_raw, (int, float)) and math.isfinite(float(_dt_raw)) and float(_dt_raw) > 0.0 else 0.0
+                        _step_tol = _dt_val + 1e-6
+                        _rw = getattr(r, "window_s", None)
+                        _mvt_raw = getattr(r, "max_valid_time_s", None)
+                        _mvt_ok = (
+                            isinstance(_mvt_raw, (int, float))
+                            and not isinstance(_mvt_raw, bool)
+                            and math.isfinite(float(_mvt_raw))
+                            and float(_mvt_raw) >= float(win_s[1]) - _step_tol
+                        )
+                        _req_idxs = getattr(r, "requested_indices", None)
+                        _c_idx = int(_req_idxs[0]) if (_req_idxs and len(_req_idxs) > 0) else row_i
+                        _clock_ok = True
+                        if 0 <= _c_idx < len(coerced_cands):
+                            _cd_raw = coerced_cands[_c_idx]
+                            _cd = getattr(_cd_raw, "dense_commands", _cd_raw)
+                            if not isinstance(_cd, Mapping):
+                                _clock_ok = False
+                            else:
+                                from workbench.native_eval import validate_dense_clock_invariants
+
+                                _clk_err, _ = validate_dense_clock_invariants(
+                                    _cd,
+                                    dt_s=_dt_val if _dt_val > 0.0 else None,
+                                    require_present=True,
+                                )
+                                if _clk_err is not None:
+                                    _clock_ok = False
+                                elif _dt_val > 0.0:
+                                    _n_exec_ctrl = max(0, int(getattr(r, "native_steps", 0) or 0) - 1)
+                                    _min_span_s = max(0.0, float(win_s[1]) - float(win_s[0]))
+                                    if float(_n_exec_ctrl) * _dt_val < _min_span_s - _step_tol:
+                                        _clock_ok = False
+                        _covers_full = (
+                            _mvt_ok
+                            and _clock_ok
+                            and isinstance(_rw, (list, tuple))
+                            and len(_rw) == 2
+                            and float(_rw[0]) <= float(win_s[0]) + _step_tol
+                            and float(_rw[1]) >= float(win_s[1]) - _step_tol
+                        )
+                        if _covers_full:
+                            state["first_physics_pass_eval_seq"] = int(state["eval_seq_counter"])
                     n_state_obs = max(0, int(getattr(r, "native_steps", 0) or 0))
                     actual_steps_this += max(0, n_state_obs - 1) if n_state_obs > 0 else 0
                     if rdig:
@@ -1541,7 +1704,15 @@ def _create_research_lab_api(
                 state["dedup_skipped_candidates"] += max(batch_dups, max(0, len(items_list) - n_unique_exec))
                 state["early_stopped_saved_steps"] += max(0, planned_new_steps - actual_steps_this)
                 _emit_meter(reserved_in_flight=False)
-                print(f"[meter_done] mode={actual_mode} unique={n_unique_exec} steps={actual_steps_this}", flush=True)
+                cpu_suffix = (
+                    f" rem_cpu_s={max(0.0, eff_cpu_timeout_s - _aggregate_cpu_so_far_s()):.1f}"
+                    if eff_cpu_timeout_s is not None
+                    else ""
+                )
+                print(
+                    f"[meter_done] mode={actual_mode} unique={n_unique_exec} steps={actual_steps_this}{cpu_suffix}",
+                    flush=True,
+                )
                 if state["controlled_candidates"] > max_candidates:
                     raise RuntimeError(
                         f"Research/solve candidate budget exceeded: {state['controlled_candidates']} > {max_candidates}"
@@ -1628,28 +1799,41 @@ def _create_research_lab_api(
         )
 
         eff_safe_b = safe_builtins_ref[0] if (safe_builtins_ref and safe_builtins_ref[0] is not None) else None
-        desk_has_entries = bool(desk is not None and desk.is_dir() and any(desk.iterdir()))
-        if mode == "solve" and desk_has_entries and desk is not None:
-            # Fail-closed on any symlink inside desk/ in solve mode (even if no regular .py file exists)
-            compute_extension_bundle_digest(desk)
-        has_top_py = bool(
-            desk is not None
-            and desk.is_dir()
-            and any(
-                p.is_file() and not p.is_symlink() and p.suffix == ".py" and not p.stem.startswith("_")
-                for p in desk.iterdir()
+        if mode == "solve":
+            # SSOT isolation (P0-1): in solve mode, ctx.ext binds EXCLUSIVELY to the read-only delivered
+            # ext_bundle_dir (never Solver's writable desk/), preventing scratch desk/*.py from crashing
+            # lab.fork(), polluting ext telemetry, or tampering with delivered extensions!
+            ext_has_entries = bool(ext_bundle is not None and ext_bundle.is_dir() and any(ext_bundle.iterdir()))
+            if ext_has_entries and ext_bundle is not None:
+                compute_extension_bundle_digest(ext_bundle)
+            has_ext_py = bool(
+                ext_bundle is not None
+                and ext_bundle.is_dir()
+                and any(
+                    p.is_file() and not p.is_symlink() and p.suffix == ".py" and not p.stem.startswith("_")
+                    for p in ext_bundle.iterdir()
+                )
             )
-        )
-        if has_top_py and desk is not None:
-            if mode == "solve":
+            if has_ext_py and ext_bundle is not None:
                 bind_research_extension_bundle(
                     ctx,
-                    bundle_dir=desk,
+                    bundle_dir=ext_bundle,
                     usage_sink=state["ext_usage_sink"],
                     enforce_ast_audit=True,
                     restricted_builtins=eff_safe_b,
                 )
             else:
+                bind_empty_extension_registry(ctx, usage_sink=state["ext_usage_sink"])
+        else:
+            has_top_py = bool(
+                desk is not None
+                and desk.is_dir()
+                and any(
+                    p.is_file() and not p.is_symlink() and p.suffix == ".py" and not p.stem.startswith("_")
+                    for p in desk.iterdir()
+                )
+            )
+            if has_top_py and desk is not None:
                 try:
                     bind_research_extension_bundle(
                         ctx,
@@ -1661,8 +1845,8 @@ def _create_research_lab_api(
                 except Exception as ext_exc:
                     state["ext_usage_sink"]["ext_load_error"] = f"{type(ext_exc).__name__}: {ext_exc}"[:240]
                     bind_empty_extension_registry(ctx, usage_sink=state["ext_usage_sink"])
-        else:
-            bind_empty_extension_registry(ctx, usage_sink=state["ext_usage_sink"])
+            else:
+                bind_empty_extension_registry(ctx, usage_sink=state["ext_usage_sink"])
         if getattr(ctx, "_kin", None) is not None:
             from workbench.sandbox import _FORBIDDEN_MODULE_ATTRS, _is_safe_attr_name, wrap_module_proxy
 
@@ -1677,6 +1861,26 @@ def _create_research_lab_api(
                 allow_attr_fn=_kin_safe_attr,
                 wrap_mod_fn=wrap_module_proxy,
             )
+        if callable(getattr(ctx, "help", None)):
+            _orig_help = ctx.help
+
+            def _tracked_help(topic: str | None = None, *, search: str | None = None) -> str:
+                state["help_query_count"] += 1
+                t_s = str(topic).strip() if topic is not None and str(topic).strip() else ""
+                s_s = str(search).strip() if search is not None and str(search).strip() else ""
+                if t_s and s_s:
+                    q_tok = f"{t_s}|search={s_s}"[:64]
+                elif t_s:
+                    q_tok = t_s[:64]
+                elif s_s:
+                    q_tok = f"search={s_s}"[:64]
+                else:
+                    q_tok = "<root>"
+                if len(state["help_queries"]) < 64:
+                    state["help_queries"].append(q_tok)
+                return _orig_help(topic=topic, search=search)
+
+            ctx.help = _tracked_help  # type: ignore[method-assign]
         state["open_contexts"].append(ctx)
         return ctx
 
@@ -2000,7 +2204,65 @@ def _create_research_lab_api(
         sub_path = scratch / "SOLVE_SUBMISSION.json"
         sub_path.write_text(json.dumps(sub_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         state["submission"] = sub_doc
-        return {"accepted": True, "kind": "solve_submission", "controls_npz": str(ctrl_path)}
+        ret_solve: dict[str, Any] = {"accepted": True, "kind": "solve_submission", "controls_npz": str(ctrl_path)}
+        # White-box read-only posture summary (SSOT review_rollout, zero extra rollout, never pollutes telemetry or blocks submission)
+        _prev_kin_attrs = set(state["kin_attrs_accessed"])
+        _prev_kin_methods = set(state["kin_methods_called"])
+        try:
+            from workbench.candidate import RolloutResult as _RolloutResult
+
+            if isinstance(ref, _RolloutResult) and state["open_contexts"]:
+                # Match the context owning ref.batch_ref (fall back to most recent context)
+                row_bref = str(getattr(ref, "batch_ref", "") or "")
+                ctx_live = state["open_contexts"][-1]
+                if row_bref:
+                    for cand_ctx in reversed(state["open_contexts"]):
+                        b_root = getattr(cand_ctx, "_batch_root", None)
+                        if b_root is not None and (Path(b_root) / row_bref).exists():
+                            ctx_live = cand_ctx
+                            break
+                raw_kin = getattr(getattr(ctx_live, "_kin", None), "_target", None) or getattr(ctx_live, "_kin", None)
+                if raw_kin is not None and callable(getattr(raw_kin, "review_rollout", None)):
+                    ref_ts = ctrl_arrs["reference_time_s"]
+                    t_end_obs = float(ref_ts[-1])
+                    obs_max_t = getattr(ref, "max_valid_time_s", None)
+                    if obs_max_t is not None and math.isfinite(float(obs_max_t)):
+                        t_end_obs = min(t_end_obs, float(obs_max_t))
+                    t_win = (float(ref_ts[0]), t_end_obs)
+                    if t_win[1] > t_win[0]:
+                        hand_sides = [str(h["side"]) for h in (ctx_live.meta.get("hands") or ()) if isinstance(h, Mapping) and h.get("side")]
+                        posture_by_side: dict[str, Any] = {}
+                        for hside in hand_sides:
+                            rv = raw_kin.review_rollout(ref, hside, t_win, n_samples=25)
+                            c_rev = rv.get("chain_tip_review") or {}
+                            worst_ch = None
+                            worst_mm = -1.0
+                            worst_ts = None
+                            for cid_k, cval in c_rev.items():
+                                if isinstance(cval, Mapping):
+                                    pk = float(cval.get("peak_mm") or 0.0)
+                                    if pk > worst_mm:
+                                        worst_mm = pk
+                                        worst_ch = str(cid_k)
+                                        worst_ts = cval.get("peak_t_s")
+                            posture_by_side[hside] = {
+                                "wrist_pos_peak_mm": (rv.get("wrist_pos_mm") or {}).get("peak"),
+                                "wrist_rot_peak_deg": (rv.get("wrist_rot_deg") or {}).get("peak"),
+                                "posture_peak_mm": (rv.get("posture_mm") or {}).get("peak"),
+                                "worst_chain": worst_ch,
+                                "worst_chain_peak_mm": round(worst_mm, 1) if worst_mm >= 0.0 else None,
+                                "worst_chain_t_s": worst_ts,
+                            }
+                        if posture_by_side:
+                            ret_solve["posture_review"] = posture_by_side
+        except Exception:
+            pass
+        finally:
+            state["kin_attrs_accessed"].clear()
+            state["kin_attrs_accessed"].update(_prev_kin_attrs)
+            state["kin_methods_called"].clear()
+            state["kin_methods_called"].update(_prev_kin_methods)
+        return ret_solve
 
     def _attach_image(rel_path: str, *, caption: str = "") -> dict[str, Any]:
         """Attach a rendered PNG/JPEG plot from scratch/ or desk/ for visual inspection on the next turn."""
@@ -2178,6 +2440,7 @@ def main(argv: list[str] | None = None) -> None:
             allowed_cases=req.get("allowed_cases") or {},
             scratch_dir=scratch_dir,
             desk_dir=desk_path,
+            ext_bundle_dir=Path(req["ext_bundle_dir"]) if req.get("ext_bundle_dir") else None,
             wb_root=wb_root,
             trusted_w0_workbench=trusted_w0_workbench,
             max_candidates=int(req.get("max_candidates", 16)),
@@ -2210,6 +2473,7 @@ def main(argv: list[str] | None = None) -> None:
             trusted_w0_workbench=trusted_w0_workbench,
             namespace_ref=exec_ns,
             import_log=import_log,
+            mode=str(req.get("mode") or "research"),
         )
         safe_builtins_ref[0] = safe_builtins
         exec_ns["__builtins__"] = safe_builtins
@@ -2331,6 +2595,8 @@ def main(argv: list[str] | None = None) -> None:
         "workbench_submodules_imported": sorted(import_log.get("workbench") or ()),
         "kin_attrs_accessed": sorted(lab_state["kin_attrs_accessed"]),
         "kin_methods_called": sorted(lab_state["kin_methods_called"]),
+        "help_queries": list(lab_state["help_queries"]),
+        "help_query_count": int(lab_state["help_query_count"]),
         "candidates_evaluated": int(lab_state["controlled_candidates"]),
         "candidate_submitted": bool(lab_state["submission"] is not None),
         "ext_bundle_digest": ext_sink.get("ext_bundle_digest"),

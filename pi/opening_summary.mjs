@@ -47,6 +47,9 @@ export async function maybeInjectOpeningSummary(
         hand_chains: osDoc.hand_chains,
         command_shapes: osDoc.command_shapes,
         physics_card: osDoc.physics_card,
+        ...(osDoc.acceptance_contract && Object.keys(osDoc.acceptance_contract).length > 0
+          ? { acceptance_contract: osDoc.acceptance_contract }
+          : {}),
         phases: osDoc.phases,
         ...(osDoc.total_phases !== undefined ? { total_phases: osDoc.total_phases } : {}),
         ...(osDoc.phases_truncated === true ? { phases_truncated: true } : {}),

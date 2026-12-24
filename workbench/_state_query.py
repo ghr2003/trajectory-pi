@@ -10,7 +10,7 @@ import numpy as np
 
 from .candidate import Candidate, RolloutResult
 from .kinematics_math import quat_angle_diff_rad, quat_hemisphere_align, quat_slerp_wxyz
-from .native_eval import load_candidate_controls
+from .native_eval import load_candidate_controls, resolve_candidate_dir_strict
 from .telemetry import HandReferenceTrack, load_step_series, sample_hand_reference_track
 
 _MAX_SIM_CACHE = 16
@@ -21,6 +21,11 @@ def load_dense_for_ref(ctx: Any, ref: Candidate | RolloutResult) -> Mapping[str,
     if ref.dense_commands is not None:
         return ref.dense_commands
     if isinstance(ref, RolloutResult) and ref.batch_ref:
+        cdir = resolve_candidate_dir_strict(ctx._batch_root, ref.batch_ref, ref.cid, require_registered=True)
+        for leaf_name in ('CONTROLS.npz', 'OBSERVATION.json'):
+            lp = cdir / leaf_name
+            if lp.is_symlink():
+                raise PermissionError(f'Symlink forbidden for {leaf_name}: {lp}')
         cache_key = (str(ref.batch_ref), str(ref.cid))
         dense_cache = getattr(ctx, '_dense_cache', None)
         if dense_cache is not None and cache_key in dense_cache:
@@ -29,6 +34,8 @@ def load_dense_for_ref(ctx: Any, ref: Candidate | RolloutResult) -> Mapping[str,
         try:
             loaded = load_candidate_controls(ref.batch_ref, ref.cid, batch_root=ctx._batch_root)
             dense_cmds = loaded.get('dense_commands')
+        except PermissionError:
+            raise
         except Exception:
             return None
         if dense_cache is not None and isinstance(dense_cmds, Mapping):
@@ -44,13 +51,19 @@ def _load_step_series_cached(ctx: Any, batch_ref: str | None, cid: str | None) -
     cid_s = str(cid or '')
     if not bref or not cid_s:
         return None
+    cdir = resolve_candidate_dir_strict(ctx._batch_root, bref, cid_s, require_registered=True)
+    meta_p = cdir / 'STEP_SERIES_META.json'
+    npz_p = cdir / 'STEP_SERIES.npz'
+    if meta_p.is_symlink():
+        raise PermissionError(f'Symlink forbidden for STEP_SERIES_META.json: {meta_p}')
+    if npz_p.is_symlink():
+        raise PermissionError(f'Symlink forbidden for STEP_SERIES.npz: {npz_p}')
     cache_key = (bref, cid_s)
     ss_cache = getattr(ctx, '_step_series_cache', None)
     if ss_cache is not None and cache_key in ss_cache:
         ss_cache.move_to_end(cache_key)
         return ss_cache[cache_key]
-    cdir = ctx._batch_root / bref / 'candidates' / cid_s
-    if not (cdir / 'STEP_SERIES_META.json').is_file():
+    if not meta_p.is_file() or not npz_p.is_file():
         return None
     ss = load_step_series(cdir)
     if ss_cache is not None and isinstance(ss, Mapping):
@@ -90,11 +103,11 @@ def simulate_dense_states_cached(ctx: Any, cache_key: str, dense: Mapping[str, A
     for k in range(T_ctrl):
         if pos.ndim == 3 and k < len(pos):
             for mi, mid in enumerate(mocap_ids):
-                if mi < pos.shape[1] and mid < int(ctx.model.nmocap):
+                if mi < pos.shape[1] and 0 <= mid < int(ctx.model.nmocap):
                     d_sim.mocap_pos[mid] = pos[k, mi]
         if quat.ndim == 3 and k < len(quat):
             for mi, mid in enumerate(mocap_ids):
-                if mi < quat.shape[1] and mid < int(ctx.model.nmocap):
+                if mi < quat.shape[1] and 0 <= mid < int(ctx.model.nmocap):
                     d_sim.mocap_quat[mid] = quat[k, mi]
         if ctrl.ndim == 2 and k < len(ctrl) and nu > 0:
             if ctrl.shape[1] == nu:
@@ -152,7 +165,10 @@ def _load_states_npz_cached(ctx: Any, batch_ref: str | None, cid: str | None) ->
     cid_s = str(cid or '')
     if not bref or not cid_s:
         return None
-    states_path = ctx._batch_root / bref / 'candidates' / cid_s / 'STATES.npz'
+    cdir = resolve_candidate_dir_strict(ctx._batch_root, bref, cid_s, require_registered=True)
+    states_path = cdir / 'STATES.npz'
+    if states_path.is_symlink():
+        raise PermissionError(f'Symlink forbidden for STATES.npz: {states_path}')
     if not states_path.is_file():
         return None
     with np.load(states_path, allow_pickle=False) as z:
@@ -190,7 +206,7 @@ def resolve_data_for_ref(ctx: Any, ref: Any, t: float | None, *, native_step: in
         return d_tmp
 
     if ref in (None, 'actual') and t is None and native_step is None:
-        return ctx.data
+        return getattr(ctx, '_data', ctx.data)
 
     d_tmp = mujoco.MjData(ctx.model)
     ctx._apply_flat_state(d_tmp, ctx._initial_state)
@@ -268,7 +284,7 @@ def resolve_data_for_ref(ctx: Any, ref: Any, t: float | None, *, native_step: in
             )
             if trk is not None:
                 mid = mocap_ids[mi] if mi < len(mocap_ids) else mi
-                if mid < int(ctx.model.nmocap):
+                if 0 <= mid < int(ctx.model.nmocap):
                     d_tmp.mocap_pos[mid] = trk.pos_world_m[0]
                     d_tmp.mocap_quat[mid] = trk.quat_wxyz[0]
                 if trk.joints_rad is not None and isinstance(b_hands, (list, tuple)):
@@ -486,7 +502,9 @@ def query_contact_frame(
 
     near_pairs: list[dict[str, Any]] = []
     if include_near:
-        fromto = np.zeros(6, dtype=np.float64)
+        from ._kin_hand_geom import orient_geom_pair_distance
+
+        hull_cache = getattr(getattr(ctx, '_kin', None), '_hull_cache', None)
         ngeom = int(ctx.model.ngeom)
         for g1 in range(ngeom):
             if int(ctx.model.geom_contype[g1]) == 0 and int(ctx.model.geom_conaffinity[g1]) == 0:
@@ -498,8 +516,12 @@ def query_contact_frame(
                 b2 = int(ctx.model.geom_bodyid[g2])
                 if b1 == b2 or int(ctx.model.body_parentid[b1]) == b2 or int(ctx.model.body_parentid[b2]) == b1:
                     continue
-                fromto.fill(0.0)
-                dist = float(mujoco.mj_geomDistance(ctx.model, d_work, g1, g2, float(dist_cutoff_m), fromto))
+                res_pair = orient_geom_pair_distance(
+                    ctx.model, d_work, g1, g2, float(dist_cutoff_m), hull_cache=hull_cache
+                )
+                if res_pair is None:
+                    continue
+                dist, pt_a, pt_b, _nrm = res_pair
                 if math.isfinite(dist) and 0.0 < dist < float(dist_cutoff_m):
                     n1 = str(mujoco.mj_id2name(ctx.model, mujoco.mjtObj.mjOBJ_GEOM, g1) or f'g{g1}')
                     n2 = str(mujoco.mj_id2name(ctx.model, mujoco.mjtObj.mjOBJ_GEOM, g2) or f'g{g2}')
@@ -509,7 +531,7 @@ def query_contact_frame(
                         continue
                     if entity_b and entity_b not in n1 and entity_b not in n2 and entity_b not in bn1 and entity_b not in bn2:
                         continue
-                    pm_w = 0.5 * (fromto[:3] + fromto[3:6])
+                    pm_w = 0.5 * (pt_a + pt_b)
                     near_pairs.append(dict(
                         geom_id_a=g1,
                         geom_id_b=g2,
@@ -523,8 +545,8 @@ def query_contact_frame(
                         hand_region_b=grm.get(g2)[1] if g2 in grm else None,
                         frame=str(frame),
                         signed_distance_m=round(dist, 6),
-                        point_a_world_m=fromto[:3].tolist(),
-                        point_b_world_m=fromto[3:6].tolist(),
+                        point_a_world_m=pt_a.tolist(),
+                        point_b_world_m=pt_b.tolist(),
                         position_world_m=pm_w.tolist(),
                         position_frame_m=(f_rot.T @ (pm_w - f_origin)).tolist(),
                         in_contact=False,
@@ -616,12 +638,18 @@ def query_history(
         bref = ent.get('batch_ref')
         cid = ent.get('cid')
         if bref and cid:
-            cdir = ctx._batch_root / str(bref) / 'candidates' / str(cid)
-            if (cdir / 'STEP_SERIES_META.json').is_file():
-                try:
+            try:
+                cdir = resolve_candidate_dir_strict(ctx._batch_root, str(bref), str(cid), require_registered=True)
+                meta_p = cdir / 'STEP_SERIES_META.json'
+                npz_p = cdir / 'STEP_SERIES.npz'
+                if meta_p.is_symlink() or npz_p.is_symlink():
+                    raise PermissionError(f'Symlink forbidden for STEP_SERIES in {cdir}')
+                if meta_p.is_file() and npz_p.is_file():
                     loaded_series.append(load_step_series(cdir))
-                except Exception:
-                    pass
+            except PermissionError:
+                raise
+            except Exception:
+                pass
 
     results: list[dict[str, Any]] = []
     for qt in q_times:
@@ -763,8 +791,9 @@ def build_default_dense(ctx: Any, *, end_s: float) -> dict[str, Any]:
     quat = np.zeros((n_ctrl, n_hands, 4), dtype='<f4')
     quat[:, :, 0] = 1.0
 
+    d_auth = getattr(ctx, '_data', ctx.data)
     nu = int(ctx.model.nu)
-    ctrl = np.broadcast_to(np.asarray(ctx.data.ctrl, dtype='<f4')[None, :], (n_ctrl, nu)).copy() if nu > 0 else np.zeros((n_ctrl, 0), dtype='<f4')
+    ctrl = np.broadcast_to(np.asarray(d_auth.ctrl, dtype='<f4')[None, :], (n_ctrl, nu)).copy() if nu > 0 else np.zeros((n_ctrl, 0), dtype='<f4')
 
     mocap_ids = ctx._hand_mocap_ids(hand_names)
     b_obj = getattr(ctx._scene, 'b', None) if ctx._scene is not None else None
@@ -789,9 +818,9 @@ def build_default_dense(ctx: Any, *, end_s: float) -> dict[str, Any]:
                     ctrl[:, aids_h] = sampled.joints_rad.astype('<f4')
             continue
         mid = mocap_ids[hi] if hi < len(mocap_ids) else hi
-        if mid < int(ctx.model.nmocap):
-            pos[:, hi, :] = np.asarray(ctx.data.mocap_pos[mid], dtype='<f4')[None, :]
-            quat[:, hi, :] = np.asarray(ctx.data.mocap_quat[mid], dtype='<f4')[None, :]
+        if 0 <= mid < int(ctx.model.nmocap):
+            pos[:, hi, :] = np.asarray(d_auth.mocap_pos[mid], dtype='<f4')[None, :]
+            quat[:, hi, :] = np.asarray(d_auth.mocap_quat[mid], dtype='<f4')[None, :]
 
     if b_obj is not None and hasattr(b_obj, 'aids') and hasattr(ctx._scene, 'lower') and hasattr(ctx._scene, 'upper') and nu > 0:
         lo64 = np.asarray(ctx._scene.lower, dtype=np.float64)
@@ -926,8 +955,9 @@ def query_intent(
         else:
             hi = all_hand_names.index(hname) if hname in all_hand_names else 0
             mi = mocap_ids[hi] if hi < len(mocap_ids) else hi
-            p0 = np.asarray(ctx.data.mocap_pos[mi], dtype=np.float64) if mi < int(ctx.model.nmocap) else np.zeros(3)
-            q0_w = np.asarray(ctx.data.mocap_quat[mi], dtype=np.float64) if mi < int(ctx.model.nmocap) else np.array([1.0, 0.0, 0.0, 0.0])
+            d_auth_i = getattr(ctx, '_data', ctx.data)
+            p0 = np.asarray(d_auth_i.mocap_pos[mi], dtype=np.float64) if 0 <= mi < int(ctx.model.nmocap) else np.zeros(3)
+            q0_w = np.asarray(d_auth_i.mocap_quat[mi], dtype=np.float64) if 0 <= mi < int(ctx.model.nmocap) else np.array([1.0, 0.0, 0.0, 0.0])
             trk = HandReferenceTrack(
                 hand_name=hname,
                 times_s=times,

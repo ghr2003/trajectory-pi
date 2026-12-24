@@ -424,7 +424,7 @@ def _resolve_contact_source(
     if obid == 0:
         return 'support'
     bname = model.body(obid).name or f'body_{obid}'
-    if int(model.body_jntnum[obid]) == 0 and int(model.body_mocapid[obid]) < 0:
+    if int(model.body_weldid[obid]) == 0 and int(model.body_mocapid[obid]) < 0:
         return f'support:{bname}'
     return f'body:{bname}'
 

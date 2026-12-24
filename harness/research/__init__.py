@@ -5,11 +5,18 @@ from .adoption_metrics import (
     ADOPTION_WEIGHT_IN_PROMOTION,
     summarize_extension_adoption,
 )
+from .blind_feedback import (
+    BLIND_VAL_FEEDBACK_SCHEMA,
+    build_blind_val_aggregate_feedback,
+    is_blind_val_feedback_allowed,
+    summarize_blind_feedback_for_event,
+)
 from .cases import (
     decode_clip_rgb_frame_with_meta,
     export_sanitized_case,
     load_verified_checkpoint,
     probe_clip_rgb_decode,
+    resolve_authorized_blind_val_cases,
     resolve_authorized_dev_cases,
     resolve_authorized_sealed_cases,
     resolve_clip_camera_track_files,
@@ -21,11 +28,17 @@ from .cases import (
 )
 from .corpus_export import (
     CORPUS_ENTRY_SCHEMA,
+    CORPUS_INDEX_SCHEMA,
     collect_corpus_control_array_digests,
     collect_corpus_controls_digests,
     collect_corpus_mesh_digests,
     export_physical_corpus_entry,
     replay_export_physics_fields,
+    write_corpus_index,
+)
+from .corpus_view import (
+    PHYSICAL_PANORAMA_SCHEMA,
+    build_anonymized_corpus_panorama,
 )
 from .eval_contract import (
     build_research_contract_evaluator,
@@ -47,10 +60,17 @@ from .isolation import (
     scrub_current_process_env,
     scrub_environment,
 )
-from .judge import build_pair_report, evaluate_submission_w0, record_visual_verdict, validate_submitted_controls
+from .judge import (
+    build_pair_report,
+    build_solve_visual_check_bundle,
+    evaluate_submission_w0,
+    record_visual_verdict,
+    validate_submitted_controls,
+)
 from .loop_events import (
     build_handoff_feedback,
     collect_pass2_observations,
+    emit_gate_rejection_feedback,
     emit_loop_event,
     read_loop_events,
     rebuild_loop_cursor,
@@ -59,6 +79,8 @@ from .loop_events import (
     withdraw_frozen_snapshot,
 )
 from .machine_card import (
+    ALLOWED_CARD_TOP_KEYS,
+    ALLOWED_METHOD_KEYS,
     DEFAULT_MAX_INJECTED_CARD_BYTES,
     MACHINE_CARD_SCHEMA,
     build_compact_opening_card,
@@ -66,7 +88,6 @@ from .machine_card import (
     run_extension_l0_smoke,
     validate_machine_card_doc,
 )
-from .materials import export_dev_history_from_run, extract_pdf_pages_text, stage_dap_research_material
 from .materialize import materialize_dev_case
 from .prior_audit import (
     ALLOWED_NUMERICAL_SUFFIXES,
@@ -95,10 +116,14 @@ from .snapshot import (
 
 __all__ = [
     "ADOPTION_WEIGHT_IN_PROMOTION",
+    "ALLOWED_CARD_TOP_KEYS",
+    "ALLOWED_METHOD_KEYS",
     "ALLOWED_NEW_WORKBENCH_PREFIX",
     "ALLOWED_NUMERICAL_SUFFIXES",
     "ALLOWED_WORKBENCH_FILES",
+    "BLIND_VAL_FEEDBACK_SCHEMA",
     "CORPUS_ENTRY_SCHEMA",
+    "CORPUS_INDEX_SCHEMA",
     "DEFAULT_MAX_INJECTED_CARD_BYTES",
     "DEFAULT_MAX_PRIOR_ARCHIVE_BYTES",
     "DEFAULT_MAX_PRIOR_UNPACKED_BYTES",
@@ -106,6 +131,7 @@ __all__ = [
     "FORBIDDEN_OPAQUE_SUFFIXES",
     "FORBIDDEN_RESEARCH_SYMBOLS",
     "MACHINE_CARD_SCHEMA",
+    "PHYSICAL_PANORAMA_SCHEMA",
     "apply_linux_landlock",
     "apply_resource_limits",
     "assert_path_within",
@@ -113,10 +139,13 @@ __all__ = [
     "audit_delivered_numerical_assets",
     "audit_desk_python_file",
     "audit_workbench_source_file",
+    "build_anonymized_corpus_panorama",
+    "build_blind_val_aggregate_feedback",
     "build_compact_opening_card",
     "build_handoff_feedback",
     "build_pair_report",
     "build_research_contract_evaluator",
+    "build_solve_visual_check_bundle",
     "canonical_cell_id",
     "canonical_evaluation_contract_digest",
     "canonical_npz_content_digest",
@@ -127,20 +156,20 @@ __all__ = [
     "compare_numerical_assets",
     "create_editable_worktree",
     "decode_clip_rgb_frame_with_meta",
+    "emit_gate_rejection_feedback",
     "emit_loop_event",
     "evaluate_submission_w0",
     "export_complete_dev_history",
-    "export_dev_history_from_run",
     "export_physical_corpus_entry",
     "export_readonly_source_view",
     "export_sanitized_case",
     "export_sanitized_evaluation_contract",
-    "extract_pdf_pages_text",
     "extract_physical_limit_evidence",
     "format_opening_ext_card_text",
     "freeze_research_output",
     "generate_project_map",
     "inspect_numerical_asset_hygiene",
+    "is_blind_val_feedback_allowed",
     "landlock_abi_version",
     "load_verified_checkpoint",
     "materialize_dev_case",
@@ -151,6 +180,7 @@ __all__ = [
     "record_visual_verdict",
     "register_frozen_snapshot",
     "replay_export_physics_fields",
+    "resolve_authorized_blind_val_cases",
     "resolve_authorized_dev_cases",
     "resolve_authorized_sealed_cases",
     "resolve_case_evaluation_contract",
@@ -164,10 +194,11 @@ __all__ = [
     "scrub_environment",
     "slice_controls_strict",
     "slice_step_series_strict",
-    "stage_dap_research_material",
+    "summarize_blind_feedback_for_event",
     "summarize_extension_adoption",
     "validate_machine_card_doc",
     "validate_submitted_controls",
+    "write_corpus_index",
     "verify_evaluation_contract_file",
     "verify_no_tail_leakage",
     "verify_prior_recomputation",

@@ -138,6 +138,9 @@ def load_products(inputs):
         inputs.artifact({'path': asset['path'], 'sha256': asset['sha256']})
         for attachment in asset.get('appearance', []):
             inputs.artifact(attachment)
+        for part in asset.get('parts', []):
+            if isinstance(part, dict) and isinstance(part.get('mesh'), dict):
+                inputs.artifact(part['mesh'])
     for path, digest in prepared['fingerprints'].items():
         inputs.artifact({'path': path, 'sha256': digest}, generated=inputs.resolve(path) != video)
     raw_path = inputs.child(prepared_path, 'INPUT.npz', prepared['arrays_sha256'])
@@ -148,10 +151,30 @@ def load_products(inputs):
         for opt_key in ('K', 'support_plane_polygon_xy', 'support_plane_basis'):
             if opt_key in archive.files:
                 raw[opt_key] = archive[opt_key]
-    fit = npz(inputs.child(result_path, 'JOINT_SCENE.npz', result['arrays_sha256']), (
+    joint_scene_path = inputs.child(result_path, 'JOINT_SCENE.npz', result['arrays_sha256'])
+    fit = npz(joint_scene_path, (
         'T_world_camera', 'T_world_object', 'camera_scale', 'common_gauge', 'hand_sides',
         'hands_joints_world', 'hands_valid', 'object_confidence', 'object_ids',
         'object_observed_mask', 'pts_s', 'raw_q_accepted_mask', 'source_frame_id'))
+    passive_joint_names = []
+    passive_joint_positions = None
+    with np.load(joint_scene_path, allow_pickle=False) as fit_archive:
+        has_pnames = 'passive_joint_names' in fit_archive.files
+        has_ppos = 'passive_joint_positions' in fit_archive.files
+        require(has_pnames == has_ppos, 'JOINT_SCENE.npz must provide passive_joint_names and passive_joint_positions together')
+        if has_pnames:
+            passive_joint_names = [str(x) for x in fit_archive['passive_joint_names'].tolist()]
+            passive_joint_positions = np.asarray(fit_archive['passive_joint_positions'], dtype=np.float64)
+            require(
+                len(passive_joint_names) == len(set(passive_joint_names))
+                and all(bool(n.strip()) for n in passive_joint_names),
+                'JOINT_SCENE.npz passive_joint_names must be unique non-empty strings',
+            )
+            require(
+                passive_joint_positions.shape == (len(fit['source_frame_id']), len(passive_joint_names))
+                and np.isfinite(passive_joint_positions).all(),
+                'JOINT_SCENE.npz passive_joint_positions shape or finiteness invalid',
+            )
     require(binding['hand_sides'] == sides and list(map(str, fit['hand_sides'])) == sides,
             'Fit and retarget hand order differs from the scene')
     frames = fit['source_frame_id']; times = np.asarray(fit['pts_s'], float)
@@ -234,12 +257,16 @@ def load_products(inputs):
                 'Stable non-hand entity name required')
         require(spec['asset_id'] in ids and spec['kind'] in ('free','static'), 'Invalid physical entity')
         pose_array(fit['T_world_object'][ids.index(spec['asset_id'])], entity+' poses')
-    return dict(video=video,timeline=timeline,prepared=prepared,result=result,fit=fit,raw_fit=copy.deepcopy(fit),hands=hands,
+    out_products = dict(video=video,timeline=timeline,prepared=prepared,result=result,fit=fit,raw_fit=copy.deepcopy(fit),hands=hands,
         assets=assets,assets_path=assets_path,frames=frames,time_s=times-times[0],
         source_time_s=times-times[0],support_plane_world=plane_world,
         support_plane_polygon_world_xy=support_polygon_world_xy,
         intrinsics_K=np.asarray(raw['K'],float) if 'K' in raw else None,
         source_pts_origin=float(times[0]))
+    if passive_joint_names:
+        out_products['passive_joint_names'] = passive_joint_names
+        out_products['passive_joint_positions'] = passive_joint_positions
+    return out_products
 
 
 def support_plane(products):
@@ -865,6 +892,8 @@ def workspace_points(inputs, products, assets, vertices, fit_ids):
                 continue
             if mechanism['type'] == 'passive_patch':
                 touched = capsule_corners(mechanism['parameters'])
+            elif mechanism['type'] == 'rigid_attached':
+                touched = obj_vertices(inputs.artifact(part['mesh']))
             else:
                 mesh = obj_vertices(inputs.artifact(part['mesh']))
                 if mechanism['joint_type'] == 'hinge':
@@ -1412,20 +1441,26 @@ def _canonical_json_sha256(payload):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _extract_official_coacd_defaults(official_path):
-    """Extract literal default arguments of `coacd_convex_decomp` via AST without importing CoACD."""
+def _extract_official_coacd_signature(official_path):
+    """Extract literal defaults and accepted keyword names of `coacd_convex_decomp` via AST.
+
+    Mirrors `coacd_worker._filter_params_for_callable` without importing CoACD so cache keys
+    and `effective_parameters` validation remain strictly identical across cold/warm/shared runs.
+    """
     path = Path(official_path)
     if not path.is_file():
-        return {}
+        return {}, None, False
     try:
         st = path.stat()
     except OSError:
-        return {}
+        return {}, None, False
     cache_id = (str(path.resolve()), st.st_mtime_ns, st.st_size)
     cached = _COACD_DEFAULTS_CACHE.get(cache_id)
     if cached is not None:
         return copy.deepcopy(cached)
     defaults = {}
+    accepted = None
+    has_var_kw = False
     try:
         tree = ast.parse(path.read_text(encoding='utf-8'))
         for node in tree.body:
@@ -1444,18 +1479,34 @@ def _extract_official_coacd_defaults(official_path):
                             defaults[arg.arg] = ast.literal_eval(default_node)
                         except (ValueError, SyntaxError):
                             continue
+                has_var_kw = node.args.kwarg is not None
+                accepted = {a.arg for a in node.args.args} | {a.arg for a in node.args.kwonlyargs}
                 break
     except (OSError, SyntaxError, ValueError):
         defaults = {}
-    _COACD_DEFAULTS_CACHE[cache_id] = copy.deepcopy(defaults)
+        accepted = None
+        has_var_kw = False
+    result = (defaults, accepted, has_var_kw)
+    _COACD_DEFAULTS_CACHE[cache_id] = copy.deepcopy(result)
+    return result
+
+
+def _extract_official_coacd_defaults(official_path):
+    """Extract literal default arguments of `coacd_convex_decomp` via AST without importing CoACD."""
+    defaults, _, _ = _extract_official_coacd_signature(official_path)
     return defaults
 
 
 def _effective_coacd_parameters(module_root, parameters):
     official = Path(module_root) / 'retargeting/pipeline/decompose_mesh.py'
-    defaults = _extract_official_coacd_defaults(official)
+    defaults, accepted, has_var_kw = _extract_official_coacd_signature(official)
     effective = dict(defaults)
-    effective.update(parameters or {})
+    raw_params = parameters or {}
+    if accepted is not None and not has_var_kw:
+        filtered = {k: v for k, v in raw_params.items() if k in accepted}
+    else:
+        filtered = dict(raw_params)
+    effective.update(filtered)
     return effective, _canonical_json_sha256(effective)
 
 
@@ -1749,6 +1800,7 @@ def coacd_cache_key(
     coacd_version,
     *,
     schema=None,
+    policy_tag=None,
 ):
     """Content-addressed CoACD cache key bound strictly to mesh, official source, effective params, and CoACD version."""
     from . import coacd_worker
@@ -1759,10 +1811,12 @@ def coacd_cache_key(
         coacd_version=coacd_version,
         part_schema=coacd_worker.SCHEMA if schema is None else schema,
     )
+    if policy_tag is not None:
+        payload['policy_tag'] = policy_tag
     return _canonical_json_sha256(payload)
 
 
-def _coacd_cache_key(config, asset, module_root, parameters, schema, exporter_file=None, *, base=None):
+def _coacd_cache_key(config, asset, module_root, parameters, schema, exporter_file=None, *, base=None, policy_tag=None):
     del exporter_file  # Cache key stays stable across non-geometric worker refactors.
     official = Path(module_root) / 'retargeting/pipeline/decompose_mesh.py'
     official_sha = sha(official) if official.is_file() else None
@@ -1774,6 +1828,7 @@ def _coacd_cache_key(config, asset, module_root, parameters, schema, exporter_fi
         effective_params_sha,
         coacd_version,
         schema=schema,
+        policy_tag=policy_tag,
     )
 
 
@@ -1826,41 +1881,37 @@ def _try_reuse_local_coacd_cache(
         return None
 
 
-def collision_parts(inputs, products, asset, folder, *, active_workers=1, omp_num_threads=None):
-    config = inputs.document['collision']
-    visual = inputs.artifact({'path': asset['path'], 'sha256': asset['sha256']})
-    if config['method'] == 'provided':
-        # An explicitly supplied decomposition can live beside an earlier
-        # same-source authoring attempt. Its video, visual and part hashes bind
-        # reuse; copying it into the frontend directory adds no evidence.
-        receipt = read_json(inputs.artifact(config['receipt'], generated=False))
-        require(receipt['assets_manifest_sha256'] == sha(products['assets_path']) and
-                receipt['source_video_sha256'] == sha(products['video']), 'Collision/source binding')
-        entry = receipt['entities'][asset['id']]
-        require(entry['visual_asset_sha256'] == asset['sha256'], 'Collision/visual asset binding')
-        paths = [inputs.artifact(p, generated=False) for p in entry['parts']]
-        require(paths, 'Empty collision decomposition')
-        return paths, {'method': 'provided_fresh_decomposition', 'receipt': config['receipt']}
-    require(config['method'] == 'coacd', 'Fresh CoACD decomposition required; no hull fallback')
+def _run_single_coacd_pass(
+    inputs,
+    config,
+    visual,
+    asset,
+    folder,
+    parameters,
+    *,
+    active_workers=1,
+    omp_num_threads=None,
+    exact_seam_weld=False,
+    direct_coacd_preprocess_mode=None,
+    direct_coacd_extra=None,
+    policy_tag=None,
+):
     from . import coacd_worker
     SCHEMA, decompose = coacd_worker.SCHEMA, coacd_worker.decompose
     module_root = inputs.resolve(config['module_root'])
     folder = Path(folder).resolve()
     require(not folder.exists(), 'Collision output must be new')
-    parameters = copy.deepcopy(config.get('parameters', {}))
     official = module_root / 'retargeting/pipeline/decompose_mesh.py'
     official_sha = sha(official) if official.is_file() else None
     effective_parameters, effective_params_sha = _effective_coacd_parameters(module_root, parameters)
     coacd_version = _resolve_coacd_version(config, base=inputs.base)
-    # A pose or material edit does not change the object's local collision mesh.
-    # Reuse completed decompositions within this frontend run and across runs via
-    # the content-addressed shared collision cache.
     cache_key = coacd_cache_key(
         asset['sha256'],
         official_sha,
         effective_params_sha,
         coacd_version,
         schema=SCHEMA,
+        policy_tag=policy_tag,
     )
     cache_path = inputs.run_root / '.coacd_cache' / (cache_key + '.json')
     shared_dir = resolve_collision_cache_root(inputs)
@@ -1912,14 +1963,18 @@ def collision_parts(inputs, products, asset, folder, *, active_workers=1, omp_nu
                             f'omp_num_threads must be a positive integer, got {omp_num_threads!r}')
                     resolved_omp = omp_num_threads
                 if config.get('python'):
-                    # Preserve the venv executable spelling: resolving its symlink can
-                    # select the base interpreter and lose the installed geometry packages.
                     python = Path(config['python'])
                     if not python.is_absolute():
                         python = inputs.base/python
                     argv = [str(python), '-B', str(Path(__file__).with_name('coacd_worker.py')),
                             '--mesh', str(visual), '--mesh-sha256', asset['sha256'],
                             '--module-root', str(module_root), '--parameters-json', json.dumps(parameters), '--output', str(folder)]
+                    if exact_seam_weld:
+                        argv.append('--exact-seam-weld')
+                    if direct_coacd_preprocess_mode is not None:
+                        argv.extend(['--direct-coacd-preprocess-mode', str(direct_coacd_preprocess_mode)])
+                    if direct_coacd_extra:
+                        argv.extend(['--direct-coacd-extra-json', json.dumps(direct_coacd_extra, sort_keys=True)])
                     log_path = folder.with_name(folder.name + '.log')
                     child_env, _ = coacd_worker.worker_subprocess_env(
                         os.environ,
@@ -1929,7 +1984,19 @@ def collision_parts(inputs, products, asset, folder, *, active_workers=1, omp_nu
                         completed = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=False, env=child_env)
                     require(completed.returncode == 0, 'CoACD worker failed; inspect ' + str(log_path))
                 else:
-                    decompose(visual, asset['sha256'], module_root, parameters, folder)
+                    if exact_seam_weld or direct_coacd_preprocess_mode is not None or direct_coacd_extra is not None:
+                        decompose(
+                            visual,
+                            asset['sha256'],
+                            module_root,
+                            parameters,
+                            folder,
+                            exact_seam_weld=exact_seam_weld,
+                            direct_coacd_preprocess_mode=direct_coacd_preprocess_mode,
+                            direct_coacd_extra=direct_coacd_extra,
+                        )
+                    else:
+                        decompose(visual, asset['sha256'], module_root, parameters, folder)
             require(sha(visual) == asset['sha256'], 'Final collision input changed during decomposition')
             receipt_path = folder/'RECEIPT.json'
             receipt = read_json(receipt_path)
@@ -1953,11 +2020,209 @@ def collision_parts(inputs, products, asset, folder, *, active_workers=1, omp_nu
             temporary = Path(work) / 'receipt.json'
             dump(temporary, ref(receipt_path))
             temporary.replace(cache_path)
-    return paths, {'method': 'coacd_convex_decomp', 'parameters': parameters, 'source_visual': ref(visual),
-        'receipt': ref(receipt_path), 'reused': reused or from_shared, 'part_count': len(paths), 'input_bbox': receipt['input_bbox'],
-        'output_bbox': receipt['output_bbox'], 'environment': receipt.get('environment'),
-        'official_source': receipt.get('official_source'), 'cache_key': cache_key,
-        'omp_num_threads': receipt.get('omp_num_threads')}
+    meta = {
+        'method': 'coacd_convex_decomp',
+        'parameters': parameters,
+        'source_visual': ref(visual),
+        'receipt': ref(receipt_path),
+        'reused': reused or from_shared,
+        'part_count': len(paths),
+        'input_bbox': receipt['input_bbox'],
+        'output_bbox': receipt['output_bbox'],
+        'environment': receipt.get('environment'),
+        'official_source': receipt.get('official_source'),
+        'cache_key': cache_key,
+        'omp_num_threads': receipt.get('omp_num_threads'),
+    }
+    return paths, meta
+
+
+def collision_parts(inputs, products, asset, folder, *, active_workers=1, omp_num_threads=None):
+    config = inputs.document['collision']
+    visual = inputs.artifact({'path': asset['path'], 'sha256': asset['sha256']})
+    if config['method'] == 'provided':
+        receipt = read_json(inputs.artifact(config['receipt'], generated=False))
+        require(receipt['assets_manifest_sha256'] == sha(products['assets_path']) and
+                receipt['source_video_sha256'] == sha(products['video']), 'Collision/source binding')
+        entry = receipt['entities'][asset['id']]
+        require(entry['visual_asset_sha256'] == asset['sha256'], 'Collision/visual asset binding')
+        paths = [inputs.artifact(p, generated=False) for p in entry['parts']]
+        require(paths, 'Empty collision decomposition')
+        return paths, {'method': 'provided_fresh_decomposition', 'receipt': config['receipt']}
+    require(config['method'] == 'coacd', 'Fresh CoACD decomposition required; no hull fallback')
+    parameters = copy.deepcopy(config.get('parameters', {}))
+
+    from .collision_fidelity import (
+        load_obj_mesh,
+        measure_convex_union_bloat,
+        resolve_fidelity_escalation_policy,
+    )
+    policy = resolve_fidelity_escalation_policy(config, document=inputs.document)
+    if policy is None:
+        return _run_single_coacd_pass(
+            inputs,
+            config,
+            visual,
+            asset,
+            folder,
+            parameters,
+            active_workers=active_workers,
+            omp_num_threads=omp_num_threads,
+        )
+
+    # Opt-in fidelity escalation: audit default pass exterior bloat against contract-derived
+    # budget; escalate ONLY high-concavity meshes exceeding budget to isolated hifi pass,
+    # keeping strictly better bloat (no regression) and isolated content-addressed cache keys.
+    folder = Path(folder).resolve()
+    require(not folder.exists(), 'Collision output must be new')
+    module_root = inputs.resolve(config['module_root'])
+    official = module_root / 'retargeting/pipeline/decompose_mesh.py'
+    official_sha = sha(official) if official.is_file() else None
+    _, def_params_sha = _effective_coacd_parameters(module_root, parameters)
+    coacd_ver = _resolve_coacd_version(config, base=inputs.base)
+    decision_key = _canonical_json_sha256(dict(
+        mesh_sha=asset['sha256'],
+        official_sha=official_sha,
+        default_params_sha=def_params_sha,
+        coacd_version=coacd_ver,
+        fidelity_policy_sha=policy['policy_sha256'],
+    ))
+    shared_dir = resolve_collision_cache_root(inputs)
+    decision_cache_dir = (shared_dir / '_fidelity_decisions') if shared_dir is not None else (inputs.run_root / '.coacd_cache' / '_fidelity_decisions')
+    decision_file = decision_cache_dir / f'{decision_key}.json'
+
+    hifi_params = copy.deepcopy(policy['high_fidelity_parameters'])
+    # When direct_coacd_preprocess_mode='off' is active, coacd_worker passes full threshold /
+    # max_convex_hull / max_ch_vertex / preprocess_resolution directly to coacd.run_coacd regardless
+    # of whether the official wrapper signature accepts all 4 args; bind them explicitly in hifi_tag
+    # so changing any direct CoACD knob can never collide with a stale cache entry (P1-A1b).
+    direct_params_bound = None
+    if policy['use_exact_weld_off_when_strict_watertight']:
+        off_defaults = _extract_official_coacd_defaults(official)
+        direct_params_bound = dict(
+            threshold=float(hifi_params.get('threshold', off_defaults.get('threshold', 0.05))),
+            max_convex_hull=int(hifi_params.get('max_convex_hull', off_defaults.get('max_convex_hull', 48))),
+            max_ch_vertex=int(hifi_params.get('max_ch_vertex', off_defaults.get('max_ch_vertex', 256))),
+            preprocess_resolution=int(hifi_params.get('preprocess_resolution', off_defaults.get('preprocess_resolution', 150))),
+        )
+    hifi_tag = dict(
+        fidelity_tier='high_fidelity',
+        exact_seam_weld=bool(policy['exact_seam_weld']),
+        direct_coacd_preprocess_mode='off' if policy['use_exact_weld_off_when_strict_watertight'] else None,
+        direct_coacd_parameters=direct_params_bound,
+        direct_coacd_extra=policy['direct_coacd_extra'] if policy['use_exact_weld_off_when_strict_watertight'] else None,
+    )
+    def_tag = dict(exact_seam_weld=True) if policy['exact_seam_weld'] else None
+
+    # Warm-run fast path: if prior bloat audit already decided tier for this exact (mesh, policy), go straight there.
+    prior_decision = None
+    if decision_file.is_file():
+        try:
+            cand_dec = read_json(decision_file)
+            if cand_dec.get('decision_key') == decision_key and cand_dec.get('selected_tier') in ('default', 'high_fidelity'):
+                prior_decision = cand_dec
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            prior_decision = None
+
+    if prior_decision is not None:
+        if prior_decision['selected_tier'] == 'high_fidelity':
+            paths, meta = _run_single_coacd_pass(
+                inputs, config, visual, asset, folder, hifi_params,
+                active_workers=active_workers, omp_num_threads=omp_num_threads,
+                exact_seam_weld=bool(policy['exact_seam_weld']),
+                direct_coacd_preprocess_mode='off' if policy['use_exact_weld_off_when_strict_watertight'] else None,
+                direct_coacd_extra=policy['direct_coacd_extra'] if policy['use_exact_weld_off_when_strict_watertight'] else None,
+                policy_tag=hifi_tag,
+            )
+        else:
+            paths, meta = _run_single_coacd_pass(
+                inputs, config, visual, asset, folder, parameters,
+                active_workers=active_workers, omp_num_threads=omp_num_threads,
+                exact_seam_weld=bool(policy['exact_seam_weld']),
+                policy_tag=def_tag,
+            )
+        meta['fidelity_escalation'] = dict(prior_decision, decision_cache_hit=True)
+        return paths, meta
+
+    # Cold path: run default pass in isolated sibling dir (never holding both cache locks simultaneously).
+    def_folder = folder.with_name(folder.name + '__default')
+    def_paths, def_meta = _run_single_coacd_pass(
+        inputs, config, visual, asset, def_folder, parameters,
+        active_workers=active_workers, omp_num_threads=omp_num_threads,
+        exact_seam_weld=bool(policy['exact_seam_weld']),
+        policy_tag=def_tag,
+    )
+    raw_v, raw_f = load_obj_mesh(visual)
+    def_bloat = measure_convex_union_bloat(raw_v, raw_f, def_paths)
+    bloat_budget = float(policy['max_surface_bloat_m'])
+
+    selected_tier = 'default'
+    chosen_paths, chosen_meta, chosen_folder = def_paths, def_meta, def_folder
+    hifi_bloat = None
+    hifi_meta = None
+    hifi_folder = None
+    escalated_attempted = False
+
+    if float(def_bloat['max_bloat_m']) > bloat_budget:
+        escalated_attempted = True
+        hifi_folder = folder.with_name(folder.name + '__hifi')
+        hifi_paths, hifi_meta = _run_single_coacd_pass(
+            inputs, config, visual, asset, hifi_folder, hifi_params,
+            active_workers=active_workers, omp_num_threads=omp_num_threads,
+            exact_seam_weld=bool(policy['exact_seam_weld']),
+            direct_coacd_preprocess_mode='off' if policy['use_exact_weld_off_when_strict_watertight'] else None,
+            direct_coacd_extra=policy['direct_coacd_extra'] if policy['use_exact_weld_off_when_strict_watertight'] else None,
+            policy_tag=hifi_tag,
+        )
+        hifi_bloat = measure_convex_union_bloat(raw_v, raw_f, hifi_paths)
+        # Never regress: accept high-fidelity tier strictly if exterior bloat decreased.
+        if float(hifi_bloat['max_bloat_m']) < float(def_bloat['max_bloat_m']):
+            selected_tier = 'high_fidelity'
+            chosen_paths, chosen_meta, chosen_folder = hifi_paths, hifi_meta, hifi_folder
+
+    # Clean up rejected temporary directory AND any local .coacd_cache pointer targeting it.
+    for other_dir, other_meta in ((def_folder, def_meta), (hifi_folder, hifi_meta)):
+        if other_dir is not None and other_dir != chosen_folder and other_dir.exists():
+            shutil.rmtree(other_dir, ignore_errors=True)
+            if isinstance(other_meta, dict) and other_meta.get('cache_key'):
+                ptr = inputs.run_root / '.coacd_cache' / f"{other_meta['cache_key']}.json"
+                if ptr.is_file():
+                    try:
+                        rec_ptr = read_json(ptr)
+                        rec_path = Path(rec_ptr.get('path', '')).resolve() if isinstance(rec_ptr, dict) and rec_ptr.get('path') else None
+                        if rec_path is None or not rec_path.exists():
+                            ptr.unlink(missing_ok=True)
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        ptr.unlink(missing_ok=True)
+
+    # Record decision cache atomically for future warm runs.
+    decision_record = {
+        'schema': policy['schema'],
+        'decision_key': decision_key,
+        'selected_tier': selected_tier,
+        'bloat_budget_m': bloat_budget,
+        'bloat_budget_basis': policy['bloat_budget_basis'],
+        'default_max_bloat_m': float(def_bloat['max_bloat_m']),
+        'default_p99_bloat_m': float(def_bloat['p99_bloat_m']),
+        'default_part_count': int(def_meta['part_count']),
+        'escalated_attempted': escalated_attempted,
+        'high_fidelity_max_bloat_m': None if hifi_bloat is None else float(hifi_bloat['max_bloat_m']),
+        'high_fidelity_p99_bloat_m': None if hifi_bloat is None else float(hifi_bloat['p99_bloat_m']),
+        'high_fidelity_part_count': None if hifi_meta is None else int(hifi_meta['part_count']),
+        'selected_cache_key': chosen_meta['cache_key'],
+        'decision_cache_hit': False,
+    }
+    try:
+        decision_cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.fdec-', dir=decision_cache_dir) as work:
+            tmp_f = Path(work) / 'decision.json'
+            dump(tmp_f, decision_record)
+            tmp_f.replace(decision_file)
+    except OSError:
+        pass
+
+    chosen_meta['fidelity_escalation'] = decision_record
+    return chosen_paths, chosen_meta
 
 
 def prepare_collision_parts(inputs, products, jobs, *, max_workers=None):
@@ -1980,19 +2245,38 @@ def prepare_collision_parts(inputs, products, jobs, *, max_workers=None):
 
     workers = resolve_coacd_workers(max_workers)
     from . import coacd_worker
+    from .collision_fidelity import resolve_fidelity_escalation_policy
     schema = coacd_worker.SCHEMA
     module_root = inputs.resolve(config['module_root'])
     parameters = copy.deepcopy(config.get('parameters', {}))
     shared_dir = resolve_collision_cache_root(inputs)
+    fid_policy = resolve_fidelity_escalation_policy(config, document=inputs.document)
+    official = module_root / 'retargeting/pipeline/decompose_mesh.py'
+    official_sha = sha(official) if official.is_file() else None
+    _, def_params_sha = _effective_coacd_parameters(module_root, parameters)
+    coacd_ver = _resolve_coacd_version(config, base=inputs.base)
+    decision_cache_dir = (
+        (shared_dir / '_fidelity_decisions') if shared_dir is not None else (inputs.run_root / '.coacd_cache' / '_fidelity_decisions')
+    )
 
     cold_leaders = []
     deferred_indices = []
     seen_cold_keys = set()
     for idx, ((_, asset, folder), visual) in enumerate(zip(jobs, visuals, strict=True)):
-        cache_key = _coacd_cache_key(config, asset, module_root, parameters, schema, coacd_worker.__file__, base=inputs.base)
-        cache_path = inputs.run_root / '.coacd_cache' / (cache_key + '.json')
-        shared_entry = shared_dir / cache_key if shared_dir is not None else None
-        is_warm = cache_path.is_file() or (shared_entry is not None and shared_entry.is_dir())
+        if fid_policy is not None:
+            cache_key = _canonical_json_sha256(dict(
+                mesh_sha=asset['sha256'],
+                official_sha=official_sha,
+                default_params_sha=def_params_sha,
+                coacd_version=coacd_ver,
+                fidelity_policy_sha=fid_policy['policy_sha256'],
+            ))
+            is_warm = (decision_cache_dir / f'{cache_key}.json').is_file()
+        else:
+            cache_key = _coacd_cache_key(config, asset, module_root, parameters, schema, coacd_worker.__file__, base=inputs.base)
+            cache_path = inputs.run_root / '.coacd_cache' / (cache_key + '.json')
+            shared_entry = shared_dir / cache_key if shared_dir is not None else None
+            is_warm = cache_path.is_file() or (shared_entry is not None and shared_entry.is_dir())
         if is_warm or cache_key in seen_cold_keys:
             deferred_indices.append(idx)
             continue
@@ -2553,6 +2837,9 @@ def add_entities(inputs, products, tree, folder, *, support_entity=None, coacd_w
             require(math.isfinite(mass) and mass > 0, 'Positive nominal mass required')
             from .parts import part_mass
             element_mass = (0. if patch is None else len(patch['bases_m']) * patch['mass_per_element_kg']) + part_mass(asset.get('parts',[]))
+            if mass_meta.get('mass_source') in ('default_volume_density', 'default_mass_kg') and element_mass > 0.:
+                # Carrier-only defaults measure/specify the rigid carrier alone; total assembly mass includes child parts.
+                mass = float(mass + element_mass)
             carrier_mass = mass - element_mass
             require(carrier_mass > 0., 'Passive elements must leave positive mass for their rigid carrier')
             ET.SubElement(body, 'freejoint', name='rgb_free_' + entity)
@@ -2831,6 +3118,11 @@ def compile_scene_model(inputs, products, output):
         if mapping[entity]['kind']=='robot':
             side=entity.removeprefix('hand_');driver=tree.find(".//body[@name='%s']" % records[side]['wrist_driver'])
             driver.set('pos',fmt(pose[:3,3]));driver.set('quat',fmt(quat))
+    from .passive_equilibrium import calibrate_passive_joint_equilibrium_xml
+    eq_audit = calibrate_passive_joint_equilibrium_xml(tree, folder, document, products, mapping)
+    if eq_audit.get('joints'):
+        dump(folder / 'PASSIVE_EQUILIBRIUM_AUDIT.json', eq_audit)
+        dynamics['_passive_joint_equilibrium'] = eq_audit
     model_path=folder/'scene.xml';ET.indent(tree);ET.ElementTree(tree).write(model_path,encoding='unicode')
     model=mujoco.MjModel.from_xml_path(str(model_path))
     return model, model_path, records, mapping, dynamics, collisions
@@ -2866,6 +3158,13 @@ def _geometry_cache_key(document, products=None):
         mesh_edits=spec['mesh_edits'],
         physics_contact_profile=contact_profile,
     )
+    from .collision_fidelity import resolve_fidelity_escalation_policy
+    from .passive_equilibrium import resolve_passive_equilibrium_config
+    fid_policy = resolve_fidelity_escalation_policy(document.get('collision'), document=document)
+    if fid_policy is not None:
+        payload['collision_fidelity_policy_sha256'] = fid_policy['policy_sha256']
+    eq_cfg = resolve_passive_equilibrium_config(document)
+    payload['passive_equilibrium_config'] = eq_cfg.to_dict()
     if contact_profile == 'sharpa_se_pyrua_r49.v1':
         from hardware.profile_loader import hardware_profile_sha256
         payload['hardware_profile_sha256'] = hardware_profile_sha256(contact_profile)
@@ -3469,6 +3768,14 @@ def authored_reset_inputs(model, document, products, mapping, records):
             jid=model.joint(joint).id;aid=model.actuator(actuator).id
             opening = hand['q'][0,column]
             data.qpos[model.jnt_qposadr[jid]]=opening;data.ctrl[aid]=opening
+    p_names = products.get('passive_joint_names') or ()
+    p_pos = products.get('passive_joint_positions')
+    if p_names and p_pos is not None:
+        for pj_col, pj_name in enumerate(p_names):
+            pj_id = model.joint(str(pj_name)).id
+            q0 = float(p_pos[0, pj_col])
+            require(math.isfinite(q0), f'Non-finite initial passive joint coordinate for {pj_name!r}')
+            data.qpos[model.jnt_qposadr[pj_id]] = q0
     mujoco.mj_forward(model,data)
     calibration=copy.deepcopy(document['initial_calibration'])
     calibration['hand_body_names']=[records[side]['root_body'] for side in document['hands']]
@@ -3607,6 +3914,52 @@ def convert(manifest, output, base=None, *, model_cache=None, stage3_mode: str =
         audit['native_sweep'] = NativeScene(model, document, products, mapping, records).penetration_sweep()
         dump(output/'GEOMETRY_CALIBRATION.json', audit)
         raise ReferenceGateError(str(error)) from error
+
+    # Post-compile articulated mechanism verification gate (mj_kinematics sweep + jnt_range + mobility).
+    p_names_gate = list(products.get('passive_joint_names') or ())
+    p_pos_gate = products.get('passive_joint_positions')
+    if p_names_gate and p_pos_gate is not None:
+        from .auto_mechanism_discovery import verify_compiled_articulated_mechanisms
+
+        gate_records = []
+        q_ref_map = {}
+        for entity_id, mrow in mapping.items():
+            for part_id, pbind in (mrow.get('parts') or {}).items():
+                jname = pbind.get('joint_name')
+                if not jname or jname not in p_names_gate:
+                    continue
+                col_idx = p_names_gate.index(jname)
+                q_col = np.asarray(p_pos_gate[:, col_idx], dtype=np.float64)
+                obs_rng = pbind.get('observed_range') or [float(np.min(q_col)), float(np.max(q_col))]
+                mech_spec = pbind.get('mechanism') or {}
+                gate_records.append({
+                    'joint_name': jname,
+                    'parent_id': entity_id,
+                    'parent_body_name': mrow['body_name'],
+                    'body_name': pbind['body_name'],
+                    'joint_type': str(mech_spec.get('joint_type', 'hinge')),
+                    'observed_range': [float(obs_rng[0]), float(obs_rng[1])],
+                    'expected_T_object_part': pbind.get('T_object_part'),
+                    'expected_axis_child': mech_spec.get('axis'),
+                    'expected_pivot_child': mech_spec.get('pos'),
+                    'fit_report': mech_spec.get('fit_report'),
+                })
+                q_ref_map[jname] = q_col
+        if gate_records:
+            comp_verify = verify_compiled_articulated_mechanisms(
+                model,
+                mechanism_records=gate_records,
+                q_ref_by_joint=q_ref_map,
+                initial_data=data,
+                run_mobility_check=True,
+                run_settle_check=True,
+            )
+            audit['articulated_compile_verification'] = comp_verify
+            if not comp_verify['passed']:
+                dump(output/'GEOMETRY_CALIBRATION.json', audit)
+                raise ReferenceGateError(
+                    f"Post-compile articulated mechanism verification failed: {comp_verify['failures']}"
+                )
 
     # Detect whether formal calibration altered any object pose frames; if so (and always for
     # final export consistency), compute synced human inputs ONCE directly from immutable raw

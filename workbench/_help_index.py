@@ -343,7 +343,7 @@ def _render_root(catalog: _HelpCatalog, caps: Mapping[str, Any]) -> str:
     dir_descs = {
         'core': 'Core primitives: row, eval, state, intent, diagnose, vision, workspace'
         + (', lab_submit' if caps['research_mode'] else ', goal, commit'),
-        'edit': 'Immutable Candidate edits (edit_window, blend_window, translate, rotate, add_joints, set_joints) & ctx.math',
+        'edit': 'Immutable Candidate edits (edit_window, blend_window, with_dense) & ctx.math',
         'kin': f'White-box kinematics on ctx.kin ({len(caps["kin_sigs"])} live members)',
         'troubleshoot': 'Common API errors, sandbox rules, and quick fixes',
     }
@@ -448,7 +448,7 @@ def _render_kin_legacy(catalog: _HelpCatalog, caps: Mapping[str, Any]) -> str:
     lines.extend([
         '  Example (inspect clearance + preload sweep):',
         '    print(ctx.kin.clearance_map(obj_name, side="left", t=t_fail, ref=row))',
-        '    outs = [ctx.kin.align_and_preload(c0, obj_name, active_chains, (t_a, t_b), preload_n=f) for f in (1.5, 3.0, 5.0)]',
+        '    k = ctx.kin.sample_keyframe(c0, side, t_touch); fit = ctx.kin.fit_contact_keyframe(side, obj_name, o_pose, k, gaps={gid: 0.0})',
         '    br = ctx.eval_native(outs, window_s=(t0, t1), stop_on_failure=True)',
     ])
     return '\n'.join(lines)

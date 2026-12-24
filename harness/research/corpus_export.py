@@ -92,9 +92,12 @@ def _sanitize_controls_npz(src_npz: str | Path, dst_npz: Path) -> dict[str, Any]
         if "control_valid" in z.files:
             clean["control_valid"] = np.ascontiguousarray(z["control_valid"], dtype=np.bool_)
     _atomic_savez_compressed(dst_npz, clean)
+    ref_t = clean["reference_time_s"]
+    dur_s = round(float(ref_t[-1] - ref_t[0]), 6) if ref_t.size >= 2 else 0.0
     return {
         "file": dst_npz.name,
         "n_steps": int(clean["actuator_target"].shape[0]),
+        "duration_s": dur_s,
         "controls_digest": canonical_controls_digest(clean),
         "file_sha256": _sha256_file(dst_npz),
     }
@@ -408,7 +411,87 @@ def export_physical_corpus_entry(
     }
     entry_json = assert_path_within(entry_dir, "CORPUS_ENTRY.json")
     _atomic_write_text(entry_json, json.dumps(entry_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    write_corpus_index(c_root)
     return entry_doc
+
+
+CORPUS_INDEX_SCHEMA = "trajectory.physical_corpus_index.v1"
+
+
+def write_corpus_index(corpus_dir: str | Path) -> dict[str, Any]:
+    """Build and atomically write ``CORPUS_INDEX.json`` summarizing all entries under ``corpus_dir``.
+
+    Pure read-only discovery index (no prescribed experience representation): lets autonomous
+    researchers inspect datasets, objects, hands, control durations, and available ``physics_fields``
+    array keys/shapes across all entries in one read.
+    """
+    c_raw = Path(corpus_dir)
+    if c_raw.is_symlink():
+        raise PermissionError(f"Symlink forbidden for corpus_dir: {c_raw}")
+    c_root = c_raw.resolve()
+    c_root.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    for ep, doc in _iter_corpus_entries_strict(c_root):
+        eid = str(doc.get("entry_id") or ep.parent.name)
+        ctrls_summary: dict[str, Any] = {}
+        raw_ctrls = doc.get("controls") if isinstance(doc.get("controls"), Mapping) else {}
+        for label, meta in sorted(raw_ctrls.items()):
+            if isinstance(meta, Mapping):
+                ctrls_summary[str(label)] = {
+                    "file": meta.get("file"),
+                    "n_steps": meta.get("n_steps"),
+                    "duration_s": meta.get("duration_s"),
+                }
+        pf_summary: dict[str, Any] = {}
+        raw_pf = doc.get("physics_fields") if isinstance(doc.get("physics_fields"), Mapping) else {}
+        for label, meta in sorted(raw_pf.items()):
+            if isinstance(meta, Mapping):
+                pf_file = meta.get("file")
+                arr_shapes: dict[str, list[int]] = {}
+                if isinstance(pf_file, str) and pf_file:
+                    if Path(pf_file).is_absolute():
+                        raise PermissionError(f"Absolute path forbidden in corpus physics_fields file: {pf_file!r}")
+                    pf_p = assert_path_within(ep.parent, pf_file)
+                    if pf_p.is_symlink():
+                        raise PermissionError(f"Symlink forbidden in corpus physics_fields file: {pf_p}")
+                    if pf_p.is_file():
+                        with np.load(pf_p, allow_pickle=False) as z:
+                            for k in sorted(z.files):
+                                arr_shapes[str(k)] = [int(x) for x in z[k].shape]
+                n_obs = meta.get("n_obs_steps") if meta.get("n_obs_steps") is not None else meta.get("n_steps")
+                n_con = meta.get("n_contacts_recorded") if meta.get("n_contacts_recorded") is not None else meta.get("n_contacts")
+                pf_summary[str(label)] = {
+                    "file": pf_file,
+                    "n_obs_steps": n_obs,
+                    "n_contacts_recorded": n_con,
+                    "n_steps": n_obs,
+                    "n_contacts": n_con,
+                    "peak_wrist_force_n": meta.get("peak_wrist_force_n"),
+                    "peak_wrist_torque_nm": meta.get("peak_wrist_torque_nm"),
+                    "array_shapes": arr_shapes,
+                }
+        rows.append({
+            "entry_id": eid,
+            "rel_dir": ep.parent.relative_to(c_root).as_posix(),
+            "source_dataset": doc.get("source_dataset"),
+            "hands": list(doc.get("hands") or ()),
+            "objects": list(doc.get("objects") or ()),
+            "objective_passed": doc.get("objective_passed"),
+            "controls": ctrls_summary,
+            "physics_fields": pf_summary,
+        })
+    rows.sort(key=lambda r: (str(r.get("entry_id") or ""), str(r.get("rel_dir") or "")))
+    index_doc = {
+        "schema": CORPUS_INDEX_SCHEMA,
+        "n_entries": len(rows),
+        "entries": rows,
+    }
+    idx_p = assert_path_within(c_root, "CORPUS_INDEX.json")
+    _atomic_write_text(idx_p, json.dumps(index_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    from .corpus_view import build_anonymized_corpus_panorama
+
+    build_anonymized_corpus_panorama(c_root)
+    return index_doc
 
 
 def _iter_corpus_entries_strict(corpus_dir: str | Path | None) -> list[tuple[Path, dict[str, Any]]]:
@@ -485,9 +568,11 @@ def collect_corpus_mesh_digests(corpus_dir: str | Path | None) -> dict[str, list
 
 __all__ = [
     "CORPUS_ENTRY_SCHEMA",
+    "CORPUS_INDEX_SCHEMA",
     "collect_corpus_control_array_digests",
     "collect_corpus_controls_digests",
     "collect_corpus_mesh_digests",
     "export_physical_corpus_entry",
     "replay_export_physics_fields",
+    "write_corpus_index",
 ]

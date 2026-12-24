@@ -18,6 +18,10 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy.spatial.transform import Rotation
 
 from core.review._video_stream import SequentialVideoFrameReader
+from core.sim.passive_joints import (
+    apply_reference_passive_joints,
+    resolve_staged_passive_joint_tracks,
+)
 from .bimanual import Scene
 from .common import arrays, load_clip, read_json, sha256, write_json
 from .model import set_free
@@ -574,6 +578,15 @@ def _compute_workspace_free_camera(
                         for b in o['body_ids']:
                             pts.append(d.xpos[b].copy())
         n_ref = len(scene.t)
+        _, cam_pj_pos, cam_pj_qadrs = resolve_staged_passive_joint_tracks(
+            m,
+            source,
+            expected_names=getattr(scene.b, 'monitored', None),
+            controlled_joint_ids=set(int(j) for j in getattr(scene.b, 'jids', ())),
+            scene_t=scene.t,
+            coupling_contract=getattr(scene, 'coupling_contract', None),
+            coupling_arrays=getattr(scene, 'coupling_arrays', None),
+        )
         for idx in np.unique(np.linspace(0, max(0, n_ref - 1), min(8, max(1, n_ref)), dtype=int)):
             for hi, h in enumerate(scene.b.hands):
                 h_pose = ref['root_pose'][idx, hi]
@@ -599,6 +612,8 @@ def _compute_workspace_free_camera(
                     if o['free_id'] is not None:
                         set_free(m, d, o['free_id'], pose_mat)
                     valid_obj_bodies.update(int(b) for b in o['body_ids'])
+            if cam_pj_qadrs:
+                apply_reference_passive_joints(m, d, cam_pj_qadrs, cam_pj_pos[idx])
             mujoco.mj_kinematics(m, d)
             for b in hand_bodies | valid_obj_bodies:
                 pts.append(d.xpos[b].copy())
@@ -1016,6 +1031,15 @@ def generate_review_triptych(
     rm = scene.m
     original_alpha = rm.geom_rgba[:, 3].copy()
     object_geoms = {str(o['id']): np.isin(rm.geom_bodyid, list(o['body_ids'])) for o in scene.b.objects}
+    _, staged_pj_pos, staged_pj_qadrs = resolve_staged_passive_joint_tracks(
+        rm,
+        source,
+        expected_names=getattr(scene.b, 'monitored', None),
+        controlled_joint_ids=set(int(j) for j in getattr(scene.b, 'jids', ())),
+        scene_t=scene.t,
+        coupling_contract=getattr(scene, 'coupling_contract', None),
+        coupling_arrays=getattr(scene, 'coupling_arrays', None),
+    )
     try:
         rm.vis.global_.offwidth = max(int(rm.vis.global_.offwidth), PANEL_W)
         rm.vis.global_.offheight = max(int(rm.vis.global_.offheight), PANEL_H)
@@ -1119,6 +1143,8 @@ def generate_review_triptych(
                             rm.geom_rgba[object_geoms[oid], 3] = original_alpha[object_geoms[oid]]
                             if o['free_id'] is not None:
                                 set_free(rm, rd_staged, o['free_id'], pose_mat)
+                    if staged_pj_qadrs:
+                        apply_reference_passive_joints(rm, rd_staged, staged_pj_qadrs, staged_pj_pos[ref_idx])
                     _pose_visual_kinematics(rm, rd_staged)
                     staged_tile = _render_mujoco_panel(
                         mj_renderer, rd_staged, opt, PANEL_W, PANEL_H,

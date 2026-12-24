@@ -147,6 +147,37 @@ def build_candidate_step_series(
 
     objects_poses = _extract_object_poses_from_rows(rows, tracked_list)
 
+    passive_names_set: set[str] = set()
+    passive_types: dict[str, str] = {}
+    for r in rows:
+        obs = (r.get('observation') or {}) if isinstance(r, Mapping) else {}
+        pj = obs.get('passive_joints')
+        if isinstance(pj, Mapping):
+            for jn, jrec in pj.items():
+                jns = str(jn)
+                passive_names_set.add(jns)
+                if isinstance(jrec, Mapping) and jrec.get('joint_type'):
+                    passive_types[jns] = str(jrec['joint_type'])
+    passive_joints_out: dict[str, dict[str, Any]] = {}
+    for jn in sorted(passive_names_set):
+        qp = np.full((T,), np.nan, dtype=np.float64)
+        qv = np.full((T,), np.nan, dtype=np.float64)
+        for ti, r in enumerate(rows):
+            obs = (r.get('observation') or {}) if isinstance(r, Mapping) else {}
+            jrec = (obs.get('passive_joints') or {}).get(jn)
+            if isinstance(jrec, Mapping):
+                p_v = _finite_float(jrec.get('qpos'))
+                v_v = _finite_float(jrec.get('qvel'))
+                if p_v is not None:
+                    qp[ti] = p_v
+                if v_v is not None:
+                    qv[ti] = v_v
+        passive_joints_out[jn] = {
+            'qpos': qp,
+            'qvel': qv,
+            'joint_type': passive_types.get(jn, 'unknown'),
+        }
+
     step_offsets = np.zeros((T + 1,), dtype=np.int32)
     step_self_pen_mm = np.full((T,), np.nan, dtype=np.float64)
     step_obj_table_pen_mm = np.full((T,), np.nan, dtype=np.float64)
@@ -276,6 +307,8 @@ def build_candidate_step_series(
         out_doc['state_integration'] = np.asarray(state_integration, dtype=np.float64)
     if state_ctrl is not None:
         out_doc['state_ctrl'] = np.asarray(state_ctrl, dtype=np.float64)
+    if passive_joints_out:
+        out_doc['passive_joints'] = passive_joints_out
     return out_doc
 
 
@@ -317,6 +350,15 @@ def save_step_series_npz(step_series: Mapping[str, Any], directory: str | Path) 
                 ak = f'obj_{idx_e}_{k}'
                 arrays[ak] = v
                 array_index[ak] = ['obj', str(eid), str(k)]
+    passive_meta: dict[str, str] = {}
+    for idx_p, (jn, pd) in enumerate((step_series.get('passive_joints') or {}).items()):
+        if isinstance(pd, Mapping):
+            passive_meta[str(jn)] = str(pd.get('joint_type') or 'unknown')
+            for k, v in pd.items():
+                if isinstance(v, np.ndarray):
+                    ak = f'pj_{idx_p}_{k}'
+                    arrays[ak] = v
+                    array_index[ak] = ['pj', str(jn), str(k)]
 
     ct = step_series.get('contact_table') or {}
     for k in (
@@ -337,6 +379,8 @@ def save_step_series_npz(step_series: Mapping[str, Any], directory: str | Path) 
 
     npz_path = out_dir / 'STEP_SERIES.npz'
     meta_path = out_dir / 'STEP_SERIES_META.json'
+    if out_dir.is_symlink() or npz_path.is_symlink() or meta_path.is_symlink():
+        raise PermissionError(f'Symlink forbidden for step_series write target under: {out_dir}')
     tmp_npz = out_dir / f'.STEP_SERIES.{os.getpid()}.{threading.get_ident()}.npz.tmp'
     with open(tmp_npz, 'wb') as fh:
         np.savez(fh, **arrays)
@@ -376,17 +420,26 @@ def save_step_series_npz(step_series: Mapping[str, Any], directory: str | Path) 
             obj_entity=list(ct.get('obj_entity') or ()),
             obj_subgeom=list(ct.get('obj_subgeom') or ()),
         ),
+        passive_joint_types=passive_meta,
         array_index=array_index,
     )
-    meta_path.write_text(json.dumps(meta_doc, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n', encoding='utf-8')
+    tmp_meta = out_dir / f'.STEP_SERIES_META.{os.getpid()}.{threading.get_ident()}.json.tmp'
+    tmp_meta.write_text(json.dumps(meta_doc, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n', encoding='utf-8')
+    os.replace(tmp_meta, meta_path)
     return dict(step_series_npz=str(npz_path), step_series_meta=str(meta_path))
 
 
 def load_step_series(directory: str | Path) -> dict[str, Any]:
-    """Load persisted compact ``STEP_SERIES.npz`` + ``STEP_SERIES_META.json``."""
+    """Load persisted compact ``STEP_SERIES.npz`` + ``STEP_SERIES_META.json`` (rejecting any symlinks)."""
     in_dir = Path(directory)
+    if in_dir.is_symlink():
+        raise PermissionError(f'Symlink forbidden for step_series directory: {in_dir}')
     npz_path = in_dir / 'STEP_SERIES.npz'
     meta_path = in_dir / 'STEP_SERIES_META.json'
+    if npz_path.is_symlink():
+        raise PermissionError(f'Symlink forbidden for STEP_SERIES.npz: {npz_path}')
+    if meta_path.is_symlink():
+        raise PermissionError(f'Symlink forbidden for STEP_SERIES_META.json: {meta_path}')
     meta_doc = json.loads(meta_path.read_text(encoding='utf-8'))
     with np.load(npz_path, allow_pickle=False) as z:
         arrs = {k: np.array(z[k], copy=True) for k in z.files}
@@ -394,6 +447,10 @@ def load_step_series(directory: str | Path) -> dict[str, Any]:
     wk: dict[str, dict[str, Any]] = {}
     p1: dict[str, dict[str, Any]] = {h: dict(m) for h, m in (meta_doc.get('pass1_meta') or {}).items()}
     objs: dict[str, dict[str, Any]] = {}
+    pjs: dict[str, dict[str, Any]] = {
+        str(jn): {'joint_type': str(jt)}
+        for jn, jt in (meta_doc.get('passive_joint_types') or {}).items()
+    }
     ct: dict[str, Any] = dict(meta_doc.get('contact_strings') or {})
     arr_index = meta_doc.get('array_index') or {}
 
@@ -407,6 +464,8 @@ def load_step_series(directory: str | Path) -> dict[str, Any]:
                 p1.setdefault(owner, {})[sub] = val
             elif grp == 'obj':
                 objs.setdefault(owner, {})[sub] = val
+            elif grp == 'pj':
+                pjs.setdefault(owner, {})[sub] = val
             elif grp == 'ct':
                 ct[sub] = val
         elif key.startswith('wk__'):
@@ -458,6 +517,8 @@ def load_step_series(directory: str | Path) -> dict[str, Any]:
         out['state_integration'] = arrs['state_integration']
     if 'state_ctrl' in arrs:
         out['state_ctrl'] = arrs['state_ctrl']
+    if pjs:
+        out['passive_joints'] = pjs
     return out
 
 
@@ -661,6 +722,17 @@ def _slice_step_series_by_indices(step_series: Mapping[str, Any], indices: np.nd
         out['window_s'] = []
     out['wrist_kinematics_steps'] = wk_out
     out['objects_poses'] = objs_out
+    pj_in = step_series.get('passive_joints')
+    if isinstance(pj_in, Mapping) and pj_in:
+        pj_out: dict[str, dict[str, Any]] = {}
+        for jn, pdict in pj_in.items():
+            if not isinstance(pdict, Mapping):
+                continue
+            pj_out[str(jn)] = {
+                k: _slice_array_or_seq_by_indices(v, idx, n_avail)
+                for k, v in pdict.items()
+            }
+        out['passive_joints'] = pj_out
     out['contact_table'] = ct_out
     for opt_k in ('step_max_self_pen_mm', 'step_max_obj_table_pen_mm', 'state_integration', 'state_ctrl'):
         v = step_series.get(opt_k)
@@ -748,8 +820,16 @@ def _step_series_to_trace_rows(step_series: Mapping[str, Any], end_idx: int) -> 
                 if jc_row.size > 0 and bool(np.any(np.isfinite(jc_row))):
                     he['q_command'] = jc_row
             wfn = hkin.get('wrist_force_norm_n')
-            if isinstance(wfn, np.ndarray) and ti < len(wfn) and math.isfinite(float(wfn[ti])):
-                he['weld_wrench'] = dict(status='known', force_norm_n=float(wfn[ti]))
+            wtn = hkin.get('wrist_torque_norm_nm')
+            has_wf = isinstance(wfn, np.ndarray) and ti < len(wfn) and math.isfinite(float(wfn[ti]))
+            has_wt = isinstance(wtn, np.ndarray) and ti < len(wtn) and math.isfinite(float(wtn[ti]))
+            if has_wf or has_wt:
+                ww_rec: dict[str, Any] = dict(status='known')
+                if has_wf:
+                    ww_rec['force_norm_n'] = float(wfn[ti])
+                if has_wt:
+                    ww_rec['torque_norm_nm'] = float(wtn[ti])
+                he['weld_wrench'] = ww_rec
             hands_obs[h_side] = he
 
         cmd_hands: dict[str, Any] = {}

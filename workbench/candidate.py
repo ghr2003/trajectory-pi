@@ -94,39 +94,6 @@ def _validate_edit_args(frame_source: Any, ramp_s: Any, t_range: Any, window_s: 
     return fs, float(ramp_s), tr
 
 
-def _coerce_target_poses(target_poses: Any) -> tuple[np.ndarray, np.ndarray]:
-    if isinstance(target_poses, Pose):
-        p = np.asarray(target_poses.pos, dtype=np.float64).reshape(1, 3).copy()
-        q = np.asarray(target_poses.quat, dtype=np.float64).reshape(1, 4).copy()
-    elif isinstance(target_poses, Sequence) and not isinstance(target_poses, (str, bytes, np.ndarray)):
-        if len(target_poses) == 0:
-            raise ValueError('target_poses must not be empty')
-        ps, qs = [], []
-        for item in target_poses:
-            pi, qi = _coerce_target_poses(item)
-            if len(pi) != 1:
-                raise ValueError('Sequence entries for target_poses must each represent a single pose')
-            ps.append(pi[0])
-            qs.append(qi[0])
-        return np.stack(ps, axis=0), np.stack(qs, axis=0)
-    else:
-        arr = np.asarray(target_poses, dtype=np.float64)
-        if arr.shape == (7,):
-            p, q = arr[:3].reshape(1, 3).copy(), arr[3:].reshape(1, 4).copy()
-        elif arr.shape == (4, 4):
-            p, q = arr[:3, 3].reshape(1, 3).copy(), mat3_to_quat_wxyz(arr[:3, :3]).reshape(1, 4)
-        elif arr.ndim == 2 and arr.shape[1] == 7 and len(arr) >= 1:
-            p, q = arr[:, :3].copy(), arr[:, 3:].copy()
-        elif arr.ndim == 3 and arr.shape[1:] == (4, 4) and len(arr) >= 1:
-            p = arr[:, :3, 3].copy()
-            q = np.stack([mat3_to_quat_wxyz(arr[i, :3, :3]) for i in range(len(arr))], axis=0)
-        else:
-            raise ValueError(f'Unsupported target_poses shape {arr.shape}; expected Pose, (7,), (4,4), (M,7), or (M,4,4)')
-    if not (np.isfinite(p).all() and np.isfinite(q).all()):
-        raise ValueError('target_poses contains non-finite values')
-    return p, quat_normalize_wxyz(q)
-
-
 def _copy_mutable_dense(dense: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in dense.items():
@@ -156,9 +123,19 @@ def apply_tail_policy(
     raw_ref_t = dense.get('reference_time_s')
     if raw_ref_t is None:
         raw_ref_t = dense.get('reference_times_s')
-    ref_t = np.asarray(_as_iterable(raw_ref_t), dtype=np.float64).reshape(-1)
-    if ref_t.size == 0:
+    if raw_ref_t is None:
         return dense
+    from .native_eval import _has_nonreal_clock_dtype
+
+    if _has_nonreal_clock_dtype(raw_ref_t):
+        return dense
+    try:
+        ref_arr = np.asarray(raw_ref_t, dtype=np.float64)
+    except (TypeError, ValueError):
+        return dense
+    if ref_arr.ndim != 1 or ref_arr.size == 0:
+        return dense
+    ref_t = ref_arr
     pos = dense.get('wrist_position_world_m')
     ctrl = dense.get('actuator_target')
     n_cmd = len(pos) if isinstance(pos, np.ndarray) and len(pos) else (len(ctrl) if isinstance(ctrl, np.ndarray) else len(ref_t))
@@ -406,96 +383,6 @@ class Candidate:
         merged_prov.setdefault('source', 'as_dense')
         return self.with_dense(self.dense_commands, provenance=merged_prov)
 
-    def translate(
-        self, entity: str, delta_xyz: Sequence[float] | np.ndarray, *,
-        t_range=None, frame: str = 'world', frame_source: str = 'ref', ramp_s: float = 0.05,
-    ) -> Candidate:
-        fs, r_s, tr = _validate_edit_args(frame_source, ramp_s, t_range, self.window_s)
-        delta = np.asarray(delta_xyz, dtype=np.float64).reshape(3)
-        if not np.isfinite(delta).all():
-            raise ValueError(f'delta_xyz must be finite, got {delta_xyz!r}')
-        dense = _copy_mutable_dense(self.dense_commands)
-        pos = dense.get('wrist_position_world_m')
-        if not isinstance(pos, np.ndarray) or pos.ndim != 3:
-            raise ValueError('Candidate dense_commands has no 3D wrist_position_world_m')
-        slot = self._resolve_mocap_slot(entity, dense)
-        times_s = self._command_times(dense)
-        w = _window_ramp_weights(times_s, tr, r_s)
-        _, rots = self._resolve_frame(frame, fs, times_s)
-        pos[:, slot, :] += w[:, None] * np.einsum('tij,j->ti', rots, delta)
-        rec = dict(op='translate', entity=str(entity), delta_xyz=[round(float(x), 6) for x in delta], frame=str(frame), frame_source=fs, t_range=[round(tr[0], 6), round(tr[1], 6)], ramp_s=round(r_s, 6))
-        self._emit_log(f"[edit] translate({entity}, delta={[round(float(x), 4) for x in delta]}, t=[{tr[0]:.3f},{tr[1]:.3f}]s)")
-        return self.with_dense(dense, edit_record=rec)
-
-    def rotate(
-        self, entity: str, rotvec: Sequence[float] | np.ndarray, *,
-        pivot=None, t_range=None, frame: str = 'world', frame_source: str = 'ref', ramp_s: float = 0.05,
-    ) -> Candidate:
-        fs, r_s, tr = _validate_edit_args(frame_source, ramp_s, t_range, self.window_s)
-        rv = np.asarray(rotvec, dtype=np.float64).reshape(3)
-        if not np.isfinite(rv).all():
-            raise ValueError(f'rotvec must be finite, got {rotvec!r}')
-        piv = np.asarray(pivot, dtype=np.float64).reshape(3) if pivot is not None else None
-        if piv is not None and not np.isfinite(piv).all():
-            raise ValueError(f'pivot must be finite, got {pivot!r}')
-        dense = _copy_mutable_dense(self.dense_commands)
-        quat, pos = dense.get('wrist_quaternion_wxyz'), dense.get('wrist_position_world_m')
-        if not isinstance(quat, np.ndarray) or quat.ndim != 3:
-            raise ValueError('Candidate dense_commands has no 3D wrist_quaternion_wxyz')
-        slot = self._resolve_mocap_slot(entity, dense)
-        times_s = self._command_times(dense)
-        w = _window_ramp_weights(times_s, tr, r_s)
-        origins, rots = self._resolve_frame(frame, fs, times_s)
-        rv_w = np.einsum('tij,j->ti', rots, rv) * w[:, None]
-        dq = rotvec_to_quat_wxyz(rv_w)
-        quat[:, slot, :] = quat_mul_wxyz(dq, quat[:, slot, :])
-        if piv is not None and isinstance(pos, np.ndarray) and pos.ndim == 3:
-            piv_w = origins + np.einsum('tij,j->ti', rots, piv)
-            pos[:, slot, :] = piv_w + np.einsum('tij,tj->ti', quat_wxyz_to_mat3(dq), pos[:, slot, :] - piv_w)
-        rec = dict(op='rotate', entity=str(entity), rotvec=[round(float(x), 6) for x in rv], pivot=[round(float(x), 6) for x in piv] if piv is not None else None, frame=str(frame), frame_source=fs, t_range=[round(tr[0], 6), round(tr[1], 6)], ramp_s=round(r_s, 6))
-        self._emit_log(f"[edit] rotate({entity}, rotvec={[round(float(x), 4) for x in rv]}, t=[{tr[0]:.3f},{tr[1]:.3f}]s)")
-        return self.with_dense(dense, edit_record=rec)
-
-    def set_pose(
-        self, entity: str, target_poses: Any, *,
-        t_range=None, frame: str = 'world', frame_source: str = 'ref', ramp_s: float = 0.05,
-    ) -> Candidate:
-        fs, r_s, tr = _validate_edit_args(frame_source, ramp_s, t_range, self.window_s)
-        tgt_p_in, tgt_q_in = _coerce_target_poses(target_poses)
-        dense = _copy_mutable_dense(self.dense_commands)
-        pos, quat = dense.get('wrist_position_world_m'), dense.get('wrist_quaternion_wxyz')
-        if not isinstance(pos, np.ndarray) or pos.ndim != 3 or not isinstance(quat, np.ndarray) or quat.ndim != 3:
-            raise ValueError('Candidate dense_commands missing wrist arrays')
-        slot = self._resolve_mocap_slot(entity, dense)
-        times_s = self._command_times(dense)
-        T, M = len(times_s), len(tgt_p_in)
-        w = _window_ramp_weights(times_s, tr, r_s)
-        in_range_idx = np.flatnonzero((times_s >= tr[0] - 1e-12) & (times_s <= tr[1] + 1e-12))
-
-        if M == 1:
-            tgt_p_local, tgt_q_local = np.broadcast_to(tgt_p_in, (T, 3)).copy(), np.broadcast_to(tgt_q_in, (T, 4)).copy()
-        elif M == T:
-            tgt_p_local, tgt_q_local = tgt_p_in.copy(), tgt_q_in.copy()
-        elif M == len(in_range_idx):
-            tgt_p_local = np.zeros((T, 3), dtype=np.float64)
-            tgt_q_local = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (T, 1))
-            tgt_p_local[in_range_idx], tgt_q_local[in_range_idx] = tgt_p_in, tgt_q_in
-        else:
-            raise ValueError(f'target_poses length ({M}) must be 1, {T}, or {len(in_range_idx)}')
-
-        if str(frame).strip().lower() == 'world':
-            tgt_p_w, tgt_q_w = tgt_p_local, tgt_q_local
-        else:
-            origins, rots = self._resolve_frame(frame, fs, times_s)
-            tgt_p_w = origins + np.einsum('tij,tj->ti', rots, tgt_p_local)
-            tgt_q_w = quat_mul_wxyz(np.stack([mat3_to_quat_wxyz(rots[i]) for i in range(T)], axis=0), tgt_q_local) if T > 0 else tgt_q_local
-
-        pos[:, slot, :] = (1.0 - w[:, None]) * pos[:, slot, :] + w[:, None] * tgt_p_w
-        quat[:, slot, :] = quat_slerp_wxyz(quat[:, slot, :], tgt_q_w, w)
-        rec = dict(op='set_pose', entity=str(entity), n_poses=int(M), frame=str(frame), frame_source=fs, t_range=[round(tr[0], 6), round(tr[1], 6)], ramp_s=round(r_s, 6))
-        self._emit_log(f"[edit] set_pose({entity}, n_poses={M}, t=[{tr[0]:.3f},{tr[1]:.3f}]s)")
-        return self.with_dense(dense, edit_record=rec)
-
     def _resolve_actuator_indices_fallback(self, target: Any, dense: Mapping[str, Any]) -> tuple[list[int], list[str]]:
         if self._runtime_hook is not None and callable(getattr(self._runtime_hook, 'resolve_actuator_indices', None)):
             return self._runtime_hook.resolve_actuator_indices(target, dense)
@@ -530,30 +417,6 @@ class Candidate:
                         lbls.append(slbl)
             return aids, lbls
         raise TypeError(f'Unsupported joint target type {type(target).__name__}')
-
-    def _edit_joints(self, op: str, target: Any, values: Any, *, t_range=None, ramp_s: float = 0.05) -> Candidate:
-        _, r_s, tr = _validate_edit_args('ref', ramp_s, t_range, self.window_s)
-        dense = _copy_mutable_dense(self.dense_commands)
-        act_ids, labels = self._resolve_actuator_indices_fallback(target, dense)
-        val_arr = np.asarray(values, dtype=np.float64)
-        vec = np.full((len(act_ids),), float(val_arr), dtype=np.float64) if val_arr.ndim == 0 else val_arr.reshape(-1)
-        if len(vec) != len(act_ids) or not np.isfinite(vec).all():
-            raise ValueError(f'{op} values must be finite and length 1 or {len(act_ids)}')
-        w = _window_ramp_weights(self._command_times(dense), tr, r_s)
-        ctrl = dense['actuator_target']
-        if op == 'add_joints':
-            ctrl[:, act_ids] = ctrl[:, act_ids] + w[:, None] * vec[None, :]
-        else:
-            ctrl[:, act_ids] = (1.0 - w[:, None]) * ctrl[:, act_ids] + w[:, None] * vec[None, :]
-        rec = dict(op=op, target=str(target) if isinstance(target, str) else list(labels), actuator_count=len(act_ids), t_range=[round(tr[0], 6), round(tr[1], 6)], ramp_s=round(r_s, 6))
-        self._emit_log(f"[edit] {op}({target!r}, n={len(act_ids)}, t=[{tr[0]:.3f},{tr[1]:.3f}]s)")
-        return self.with_dense(dense, edit_record=rec)
-
-    def add_joints(self, target: Any, delta_rad: float | Sequence[float] | np.ndarray, *, t_range=None, ramp_s: float = 0.05) -> Candidate:
-        return self._edit_joints('add_joints', target, delta_rad, t_range=t_range, ramp_s=ramp_s)
-
-    def set_joints(self, target: Any, values_rad: float | Sequence[float] | np.ndarray, *, t_range=None, ramp_s: float = 0.05) -> Candidate:
-        return self._edit_joints('set_joints', target, values_rad, t_range=t_range, ramp_s=ramp_s)
 
     def edit_window(
         self,

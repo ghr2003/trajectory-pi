@@ -19,8 +19,12 @@ import inspect
 import io
 import json
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
+from ._deliverable_audit import (
+    AUDITED_NON_CODE_TEXT_SUFFIXES,
+    audit_deliverable_bundle_non_code,
+)
 from workbench.research_ext import (
     ExtensionRegistryProxy,
     bind_research_extension_bundle,
@@ -38,6 +42,7 @@ _ALLOWED_CARD_TOP_KEYS: frozenset[str] = frozenset({
     "assets",
     "notes",
 })
+ALLOWED_CARD_TOP_KEYS: frozenset[str] = _ALLOWED_CARD_TOP_KEYS
 _ALLOWED_METHOD_KEYS: frozenset[str] = frozenset({
     "symbol",
     "when",
@@ -49,6 +54,7 @@ _ALLOWED_METHOD_KEYS: frozenset[str] = frozenset({
     "smoke_kwargs",
     "expected_return_keys",
 })
+ALLOWED_METHOD_KEYS: frozenset[str] = _ALLOWED_METHOD_KEYS
 
 
 def _strip_ext_prefix(symbol: str) -> str:
@@ -83,6 +89,14 @@ def validate_machine_card_doc(
         errs.append(f"A1_CARD.json contains unsupported top-level keys: {extra_top}")
     if "summary" in card_doc and not isinstance(card_doc["summary"], str):
         errs.append("A1_CARD.json 'summary' must be a string")
+    if "notes" in card_doc:
+        notes_v = card_doc["notes"]
+        if not isinstance(notes_v, list) or not all(isinstance(n, str) for n in notes_v):
+            errs.append("A1_CARD.json 'notes' must be a list of strings")
+    if "assets" in card_doc:
+        assets_v = card_doc["assets"]
+        if not isinstance(assets_v, (list, Mapping)):
+            errs.append("A1_CARD.json 'assets' must be a list or object")
 
     raw_bytes = len(json.dumps(card_doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if max_card_bytes > 0 and raw_bytes > int(max_card_bytes):
@@ -138,6 +152,7 @@ def build_compact_opening_card(
     *,
     max_card_bytes: int = DEFAULT_MAX_INJECTED_CARD_BYTES,
     enforce_ast_audit: bool = True,
+    forbidden_tokens: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Build a bounded machine-readable opening card for ``bundle_dir`` inside sandboxed builtins."""
     digest, manifest = compute_extension_bundle_digest(bundle_dir)
@@ -165,6 +180,12 @@ def build_compact_opening_card(
     card_errors: list[str] = []
     if help_doc.get("card_error"):
         card_errors.append(str(help_doc["card_error"]))
+    nc_audit = audit_deliverable_bundle_non_code(
+        bundle_root,
+        forbidden_case_tokens=frozenset(forbidden_tokens or ()),
+    )
+    if not nc_audit["ok"]:
+        card_errors.extend(nc_audit["violations"])
     if explicit_card is not None:
         card_errors.extend(validate_machine_card_doc(explicit_card, max_card_bytes=budget or DEFAULT_MAX_INJECTED_CARD_BYTES))
         for m in explicit_card.get("methods") or ():
@@ -204,9 +225,13 @@ def build_compact_opening_card(
             "schema": MACHINE_CARD_SCHEMA,
             "source": "explicit_A1_CARD.json",
             "bundle_digest": digest,
-            "summary": str(explicit_card.get("summary") or "")[:300],
+            "summary": str(explicit_card.get("summary") or "")[:600],
             "methods": all_methods_list,
         }
+        if isinstance(explicit_card.get("notes"), list) and explicit_card["notes"]:
+            card_out["notes"] = [str(n)[:320] for n in explicit_card["notes"][:12]]
+        if explicit_card.get("assets"):
+            card_out["assets"] = explicit_card["assets"]
     else:
         all_methods_list = [
             {
@@ -225,6 +250,7 @@ def build_compact_opening_card(
         }
 
     # Enforce strict hard byte budget on serialized card_out (never exceeds max_card_bytes!)
+    # Preserve summary, methods, notes, and assets greedily so valid near-limit non-code cards keep their content!
     encoded = json.dumps(card_out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     truncated = False
     if budget > 0 and len(encoded) > budget:
@@ -238,16 +264,38 @@ def build_compact_opening_card(
             "truncated": True,
             "total_methods": len(all_methods_list),
         }
+
+        def _fits(doc_obj: Mapping[str, Any]) -> bool:
+            return len(json.dumps(doc_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= budget
+
         if card_out.get("summary"):
-            base_doc["summary"] = str(card_out["summary"])[:120]
+            raw_sum = str(card_out["summary"])
+            for cap_len in (len(raw_sum), 300, 160, 120):
+                base_doc["summary"] = raw_sum[:cap_len]
+                if _fits(base_doc):
+                    break
+            else:
+                base_doc.pop("summary", None)
         for m in all_methods_list:
             cand_m = {"symbol": m["symbol"], "signature": m["signature"]}
             kept.append(cand_m)
-            if len(json.dumps(base_doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > budget:
+            if not _fits(base_doc):
                 kept.pop()
                 break
-        if len(json.dumps(base_doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > budget:
-            base_doc.pop("summary", None)
+        if isinstance(card_out.get("notes"), list) and card_out["notes"]:
+            kept_notes: list[str] = []
+            base_doc["notes"] = kept_notes
+            for note_s in card_out["notes"]:
+                kept_notes.append(str(note_s))
+                if not _fits(base_doc):
+                    kept_notes.pop()
+                    break
+            if not kept_notes:
+                base_doc.pop("notes", None)
+        if card_out.get("assets"):
+            base_doc["assets"] = card_out["assets"]
+            if not _fits(base_doc):
+                base_doc.pop("assets", None)
         card_out = base_doc
         encoded = json.dumps(card_out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
@@ -258,6 +306,7 @@ def build_compact_opening_card(
         "serialized_bytes": len(encoded),
         "max_card_bytes": int(max_card_bytes),
         "truncated": truncated,
+        "non_code_audit_ok": bool(nc_audit["ok"]),
         "validation_errors": card_errors,
         "available_symbols": [f"ctx.ext.{k}" for k in sorted(methods_info.keys())],
         "manifest_files": sorted(manifest.keys()),
@@ -269,30 +318,74 @@ def format_opening_ext_card_text(
     *,
     max_card_bytes: int = DEFAULT_MAX_INJECTED_CARD_BYTES,
     enforce_ast_audit: bool = True,
+    forbidden_tokens: Iterable[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Render a compact, zero-turn-discovery text block for the Solver opening prompt (strictly <= max_card_bytes)."""
+    """Render a compact, zero-turn-discovery text block for the Solver opening prompt (strictly <= max_card_bytes).
+
+    Supports BOTH Python ``ctx.ext`` extension bundles AND pure non-code experience/prior bundles
+    (``A1_CARD.json`` with ``methods: []``, ``notes``, ``assets``, and/or ``desk/*.md|*.json|*.npz``).
+    Non-code deliverables that fail Red-Line #1 / case-ID / prompt-injection audit are never injected.
+    """
     info = build_compact_opening_card(
         bundle_dir,
         max_card_bytes=max_card_bytes,
         enforce_ast_audit=enforce_ast_audit,
+        forbidden_tokens=forbidden_tokens,
     )
     all_methods = info.get("all_methods") or []
-    if not all_methods:
+    card_doc = info.get("card") if isinstance(info.get("card"), Mapping) else {}
+    # SSOT fail-closed gate (R2-P1-3): trust authoritative boolean from audit_deliverable_bundle_non_code!
+    if not bool(info.get("non_code_audit_ok", True)):
+        return "", info
+    manifest_files = [str(f) for f in (info.get("manifest_files") or ())]
+    non_code_assets = [
+        f for f in manifest_files
+        if f != "A1_CARD.json"
+        and not f.endswith(".py")
+        and not Path(f).name.startswith((".", "_"))
+    ]
+    explicit_summary = str(card_doc.get("summary") or "").strip()
+    explicit_notes = [str(n).strip() for n in (card_doc.get("notes") or ()) if str(n).strip()]
+    explicit_assets = card_doc.get("assets")
+    has_non_code_surface = bool(explicit_summary) or bool(explicit_notes) or bool(explicit_assets) or bool(non_code_assets)
+    if not all_methods and not has_non_code_surface:
         return "", info
 
     budget = int(max_card_bytes) if int(max_card_bytes) > 0 else DEFAULT_MAX_INJECTED_CARD_BYTES
-    header = (
-        f"[Available ctx.ext methods | bundle={info['bundle_digest'][:12]} | "
-        f"inspect anytime via ctx.ext.help()]\n"
-    )
+    if all_methods:
+        header = (
+            f"[Available ctx.ext methods & advisory priors | bundle={info['bundle_digest'][:12]} | "
+            f"optional researcher artifacts; frozen contract remains authoritative; inspect via ctx.ext.help()]\n"
+        )
+    else:
+        header = (
+            f"[Advisory Experience & Prior Card | bundle={info['bundle_digest'][:12]} | "
+            f"optional researcher artifacts in desk/; frozen contract remains authoritative]\n"
+        )
     if len(header.encode("utf-8")) > budget:
-        compact_hdr = f"[ctx.ext {info['bundle_digest'][:12]}: call ctx.ext.help()]\n"
+        compact_hdr = (
+            f"[ctx.ext {info['bundle_digest'][:12]}: call ctx.ext.help()]\n"
+            if all_methods
+            else f"[Advisory priors {info['bundle_digest'][:12]}: see desk/]\n"
+        )
         return compact_hdr.encode("utf-8")[:budget].decode("utf-8", errors="ignore"), info
 
     lines: list[str] = [header]
     used = len(header.encode("utf-8"))
     omitted = 0
     footer_reserve = 72
+
+    def _try_append(line_s: str, *, reserve: int = 0) -> bool:
+        nonlocal used
+        lb = len(line_s.encode("utf-8"))
+        if used + lb <= budget - reserve:
+            lines.append(line_s)
+            used += lb
+            return True
+        return False
+
+    if explicit_summary:
+        _try_append(f"Summary: {explicit_summary}\n", reserve=footer_reserve if all_methods else 0)
 
     for idx_m, m in enumerate(all_methods):
         parts = [f"- {m['symbol']}{m.get('signature', '(...)')}"]
@@ -303,31 +396,38 @@ def format_opening_ext_card_text(
         if m.get("doc") and not m.get("when"):
             parts.append(f"— {m['doc']}")
         line = " | ".join(parts) + "\n"
-        lb = len(line.encode("utf-8"))
         remaining_after = len(all_methods) - idx_m - 1
         reserve = footer_reserve if remaining_after > 0 else 0
-        if used + lb > budget - reserve:
-            # Try minimal symbol+signature line before omitting
+        if not _try_append(line, reserve=reserve):
             short_line = f"- {m['symbol']}{m.get('signature', '(...)')}\n"
-            slb = len(short_line.encode("utf-8"))
-            if used + slb <= budget - reserve:
-                lines.append(short_line)
-                used += slb
-            else:
+            if not _try_append(short_line, reserve=reserve):
                 omitted += len(all_methods) - idx_m
                 break
-        else:
-            lines.append(line)
-            used += lb
+
+    if explicit_notes:
+        for note in explicit_notes:
+            if not _try_append(f"Note: {note}\n", reserve=footer_reserve if omitted > 0 else 0):
+                break
+
+    if explicit_assets:
+        assets_txt = (
+            json.dumps(explicit_assets, ensure_ascii=False, separators=(",", ":"))
+            if isinstance(explicit_assets, Mapping)
+            else ", ".join(str(x) for x in explicit_assets)
+        )
+        _try_append(f"Assets: {assets_txt[:600]}\n", reserve=footer_reserve if omitted > 0 else 0)
+    elif non_code_assets:
+        asset_hints = [
+            f"desk/{f} ({'files.read_npz' if f.endswith('.npz') else 'files.read'})"
+            for f in non_code_assets[:8]
+        ]
+        _try_append(f"Desk files: {', '.join(asset_hints)}\n", reserve=footer_reserve if omitted > 0 else 0)
 
     if omitted > 0:
         notice = f"... ({omitted} more methods; call ctx.ext.help() for full index)\n"
-        if used + len(notice.encode("utf-8")) <= budget:
-            lines.append(notice)
-        else:
+        if not _try_append(notice):
             short_notice = f"... (+{omitted}; ctx.ext.help())\n"
-            if used + len(short_notice.encode("utf-8")) <= budget:
-                lines.append(short_notice)
+            _try_append(short_notice)
 
     text_out = "".join(lines)
     if len(text_out.encode("utf-8")) > budget:
@@ -341,6 +441,7 @@ def run_extension_l0_smoke(
     ctx: Any = None,
     max_card_bytes: int = DEFAULT_MAX_INJECTED_CARD_BYTES,
     enforce_ast_audit: bool = True,
+    forbidden_tokens: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Method-specific zero-LLM L0 smoke validation inside sandboxed builtins (parity with _worker.py & service.py)."""
     violations: list[str] = []
@@ -401,6 +502,14 @@ def run_extension_l0_smoke(
             inspect.signature(bound_fn)
         except Exception as exc:
             violations.append(f"uninspectable_signature:{short_sym}:{exc}")
+
+    # Audit all non-code textual deliverables (A1_CARD.json, *.md, *.json, *.txt, etc.) for Red-Line #1 & anti-cheat
+    nc_smoke_aud = audit_deliverable_bundle_non_code(
+        bundle_dir,
+        forbidden_case_tokens=frozenset(forbidden_tokens or ()),
+    )
+    if not nc_smoke_aud["ok"]:
+        violations.extend(nc_smoke_aud["violations"])
 
     # Validate explicit A1_CARD.json if present
     card_path = Path(bundle_dir).resolve() / "A1_CARD.json"
@@ -472,6 +581,8 @@ def run_extension_l0_smoke(
 
 
 __all__ = [
+    "ALLOWED_CARD_TOP_KEYS",
+    "ALLOWED_METHOD_KEYS",
     "DEFAULT_MAX_INJECTED_CARD_BYTES",
     "MACHINE_CARD_SCHEMA",
     "build_compact_opening_card",

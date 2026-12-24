@@ -508,6 +508,9 @@ const DEFAULT_ONLINE_VERIFIER_LOCAL_HEADROOM_MS =
 export const DEFAULT_ONLINE_VISUAL_VERIFIER_POLICY = Object.freeze({
   online_visual_verifier: true,
   max_online_verifier_attempts: 2,
+  // Publicly audited cumulative cap across rewinds: 2 * max_online_verifier_attempts + 1 = 5
+  // (covers 2 full per-prefix retry cycles plus 1 final verification while hard-stopping runaway rewind loops).
+  max_online_verifier_total_attempts: 5,
   output_subdir: 'online_finish_review',
   timeout_ms:
     (DEFAULT_REMOTE_REPLAY_SSH_TIMEOUT_S +
@@ -566,6 +569,33 @@ export function normalizeOnlineVisualVerifierPolicy(config = {}) {
   if (!Number.isInteger(maxAttempts) || maxAttempts < 0) {
     throw new RangeError(`max_online_verifier_attempts must be a non-negative integer, got ${JSON.stringify(rawMax)}`);
   }
+  const hasExplicitTotal =
+    (config?.max_online_verifier_total_attempts !== undefined && config?.max_online_verifier_total_attempts !== null) ||
+    (config?.repair?.max_online_verifier_total_attempts !== undefined &&
+      config?.repair?.max_online_verifier_total_attempts !== null);
+  // Principled cumulative cap across rewind cycles when not explicitly overridden:
+  // 0 when per-prefix cap is 0, else (2 * maxAttempts + 1) — covers 2 full per-prefix retry cycles
+  // plus 1 final repaired verification (e.g. 5 when maxAttempts=2) while hard-stopping runaway rewind loops.
+  const rawMaxTotal =
+    config?.max_online_verifier_total_attempts !== undefined && config?.max_online_verifier_total_attempts !== null
+      ? config.max_online_verifier_total_attempts
+      : config?.repair?.max_online_verifier_total_attempts !== undefined &&
+          config?.repair?.max_online_verifier_total_attempts !== null
+        ? config.repair.max_online_verifier_total_attempts
+        : maxAttempts === 0
+          ? 0
+          : maxAttempts === DEFAULT_ONLINE_VISUAL_VERIFIER_POLICY.max_online_verifier_attempts
+            ? DEFAULT_ONLINE_VISUAL_VERIFIER_POLICY.max_online_verifier_total_attempts
+            : 2 * maxAttempts + 1;
+  const maxTotalAttempts = parseStrictNumericInput(
+    rawMaxTotal,
+    'max_online_verifier_total_attempts must be a non-negative integer'
+  );
+  if (!Number.isInteger(maxTotalAttempts) || maxTotalAttempts < 0) {
+    throw new RangeError(
+      `max_online_verifier_total_attempts must be a non-negative integer, got ${JSON.stringify(rawMaxTotal)}`
+    );
+  }
   const rawTimeout =
     config?.online_visual_verifier_timeout_ms !== undefined && config?.online_visual_verifier_timeout_ms !== null
       ? config.online_visual_verifier_timeout_ms
@@ -579,6 +609,8 @@ export function normalizeOnlineVisualVerifierPolicy(config = {}) {
   return {
     enabled: Boolean(rawEnabled),
     maxAttempts,
+    maxTotalAttempts,
+    hasExplicitTotalCap: hasExplicitTotal,
     outputSubdir: String(config?.online_visual_verifier_subdir || DEFAULT_ONLINE_VISUAL_VERIFIER_POLICY.output_subdir),
     python: String(config?.online_visual_verifier_python || config?.python || 'python3'),
     command: Array.isArray(config?.online_visual_verifier_command) ? config.online_visual_verifier_command.map(String) : null,
@@ -879,18 +911,20 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
   const prevAttempts = preflightSig ? (samePrefixChain ? prevState.attempts : 0) : prevState.attempts;
   const prevTotalAttempts = prevState.total_attempts ?? prevState.attempts;
 
-  // Hard short-circuit BEFORE invoking expensive verifier when maxAttempts === 0 OR cap already reached on unchanged prefix.
-  if (
+  // Hard short-circuit BEFORE invoking expensive verifier when per-prefix cap OR cumulative total cap is reached.
+  const totalCapReached =
+    policy.maxTotalAttempts === 0 ||
+    (prevTotalAttempts >= policy.maxTotalAttempts && !(samePrefixChain && prevState.last_status === 'PASS'));
+  const prefixCapReached =
     policy.maxAttempts === 0 ||
-    (
-      samePrefixChain &&
-      prevAttempts >= policy.maxAttempts &&
-      prevState.last_status !== 'PASS'
-    )
-  ) {
-    const reasonMsg = policy.maxAttempts === 0
-      ? 'Online visual verifier max_online_verifier_attempts is 0 (fail-closed: 0 verifier calls made).'
-      : `Online visual verifier attempt cap (${policy.maxAttempts}) already reached on unchanged prefix chain (0 additional verifier calls). Rewind to fix defects or stop cleanly (STOP_REASON: blocked_needs_human).`;
+    (samePrefixChain && prevAttempts >= policy.maxAttempts && prevState.last_status !== 'PASS');
+  if (totalCapReached || prefixCapReached) {
+    const reasonMsg =
+      policy.maxAttempts === 0 || policy.maxTotalAttempts === 0
+        ? 'Online visual verifier attempt cap is 0 (fail-closed: 0 verifier calls made).'
+        : totalCapReached
+          ? `Online visual verifier cumulative cap (${policy.maxTotalAttempts} total failed/non-pass calls across rewinds) reached (0 additional verifier calls). Stop cleanly with STOP_REASON: blocked_needs_human and summarize the remaining visual/physics blockers.`
+          : `Online visual verifier attempt cap (${policy.maxAttempts}) already reached on unchanged prefix chain (0 additional verifier calls). Rewind to fix defects or stop cleanly (STOP_REASON: blocked_needs_human).`;
     return {
       isError: true,
       content: [
@@ -900,12 +934,14 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
             {
               gate: 'online_visual_verifier',
               overall_status: prevState.last_status || 'UNKNOWN',
-              triage_status: prevState.last_triage_status || 'attempt_cap_exceeded',
+              triage_status: totalCapReached ? 'total_attempt_cap_exceeded' : prevState.last_triage_status || 'attempt_cap_exceeded',
               attempts: prevAttempts,
               attempt: prevAttempts,
               total_attempts: prevTotalAttempts,
               max_attempts: policy.maxAttempts,
+              max_total_attempts: policy.maxTotalAttempts,
               attempt_cap_exceeded: true,
+              total_attempt_cap_exceeded: totalCapReached,
               short_circuited_before_verifier: true,
               action_required: reasonMsg,
             },
@@ -921,10 +957,12 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
         attempt: prevAttempts,
         total_attempts: prevTotalAttempts,
         max_attempts: policy.maxAttempts,
+        max_total_attempts: policy.maxTotalAttempts,
         attempt_cap_exceeded: true,
+        total_attempt_cap_exceeded: totalCapReached,
         short_circuited_before_verifier: true,
         overall_status: prevState.last_status || 'UNKNOWN',
-        triage_status: prevState.last_triage_status || 'attempt_cap_exceeded',
+        triage_status: totalCapReached ? 'total_attempt_cap_exceeded' : prevState.last_triage_status || 'attempt_cap_exceeded',
       },
     };
   }
@@ -937,13 +975,18 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
   } catch (error) {
     const nextAttempts = prevAttempts + 1;
     const nextTotal = prevTotalAttempts + 1;
-    const capExceeded = policy.maxAttempts === 0 || nextAttempts > policy.maxAttempts;
+    const totalCapExhausted = policy.maxTotalAttempts === 0 || nextTotal >= policy.maxTotalAttempts;
+    const totalCapExceeded = policy.maxTotalAttempts === 0 || nextTotal > policy.maxTotalAttempts;
+    const capExceeded = policy.maxAttempts === 0 || nextAttempts > policy.maxAttempts || totalCapExceeded;
     const cleanErr = sanitizeBlindText(String(error?.message || error));
     await writeOnlineVerifierState(statePath, {
       attempts: nextAttempts,
       total_attempts: nextTotal,
       max_attempts: policy.maxAttempts,
+      max_total_attempts: policy.maxTotalAttempts,
       attempt_cap_exceeded: capExceeded,
+      total_attempt_cap_exceeded: totalCapExceeded,
+      total_attempt_cap_reached: totalCapExhausted,
       last_status: 'ERROR',
       last_error: cleanErr,
       last_prefix_chain_digest: preflightSig?.prefix_chain_digest ?? null,
@@ -961,8 +1004,16 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
               attempt: nextAttempts,
               total_attempts: nextTotal,
               max_attempts: policy.maxAttempts,
+              max_total_attempts: policy.maxTotalAttempts,
               attempt_cap_exceeded: capExceeded,
+              total_attempt_cap_exceeded: totalCapExceeded,
+              total_attempt_cap_reached: totalCapExhausted,
               message: `Online visual verifier failed before finish (fail-closed): ${cleanErr}`,
+              ...(totalCapExhausted
+                ? {
+                    action_required: `Online visual verifier cumulative cap (${nextTotal}/${policy.maxTotalAttempts}) reached on ERROR (fail-closed: further finish calls will be short-circuited). Stop cleanly with STOP_REASON: blocked_needs_human.`,
+                  }
+                : {}),
             },
             null,
             2
@@ -977,7 +1028,10 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
         attempt: nextAttempts,
         total_attempts: nextTotal,
         max_attempts: policy.maxAttempts,
+        max_total_attempts: policy.maxTotalAttempts,
         attempt_cap_exceeded: capExceeded,
+        total_attempt_cap_exceeded: totalCapExceeded,
+        total_attempt_cap_reached: totalCapExhausted,
       },
     };
   }
@@ -1019,7 +1073,9 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
       attempts: prevAttempts,
       total_attempts: prevTotalAttempts,
       max_attempts: policy.maxAttempts,
+      max_total_attempts: policy.maxTotalAttempts,
       attempt_cap_exceeded: false,
+      total_attempt_cap_exceeded: false,
       last_status: 'PASS',
       last_triage_status: 'passed',
       last_prefix_chain_digest: preflightSig?.prefix_chain_digest ?? null,
@@ -1033,14 +1089,21 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
     : hasBlocking
       ? 'needs_motion_revision'
       : 'blocked_unknown';
-  const nextAttempts = cacheHit ? prevAttempts : prevAttempts + 1;
-  const nextTotal = cacheHit ? prevTotalAttempts : prevTotalAttempts + 1;
-  const capExceeded = policy.maxAttempts === 0 || nextAttempts > policy.maxAttempts;
+  // Count every non-pass finish gate invocation against both per-prefix and cumulative caps
+  // (even when cache_hit=true) so an unchanged failing prefix can never spin replay_review indefinitely.
+  const nextAttempts = prevAttempts + 1;
+  const nextTotal = prevTotalAttempts + 1;
+  const totalCapExhausted = policy.maxTotalAttempts === 0 || nextTotal >= policy.maxTotalAttempts;
+  const totalCapExceeded = policy.maxTotalAttempts === 0 || nextTotal > policy.maxTotalAttempts;
+  const capExceeded = policy.maxAttempts === 0 || nextAttempts > policy.maxAttempts || totalCapExceeded;
   await writeOnlineVerifierState(statePath, {
     attempts: nextAttempts,
     total_attempts: nextTotal,
     max_attempts: policy.maxAttempts,
+    max_total_attempts: policy.maxTotalAttempts,
     attempt_cap_exceeded: capExceeded,
+    total_attempt_cap_exceeded: totalCapExceeded,
+    total_attempt_cap_reached: totalCapExhausted,
     last_status: effectiveStatus,
     last_triage_status: triageStatus,
     blocking_count: sanitized.blocking_findings.length,
@@ -1062,17 +1125,23 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
     cache_hit: cacheHit,
     attempts: nextAttempts,
     attempt: nextAttempts,
+    total_attempts: nextTotal,
     max_attempts: policy.maxAttempts,
+    max_total_attempts: policy.maxTotalAttempts,
     attempt_cap_exceeded: capExceeded,
+    total_attempt_cap_exceeded: totalCapExceeded,
+    total_attempt_cap_reached: totalCapExhausted,
     blocking_findings: sanitized.blocking_findings,
     ...(effectiveStatus === 'UNKNOWN' && sanitized.unknown_findings.length > 0 ? { unknown_findings: sanitized.unknown_findings } : {}),
-    action_required: capExceeded
-      ? `Online visual verifier attempt cap (${policy.maxAttempts}) exceeded with ${effectiveStatus} (fail-closed: finish remains blocked). Rewind and resolve all BLOCKING findings or stop cleanly (STOP_REASON: blocked_needs_human).`
-      : hasBlocking
-        ? `Rewind before reference time ${earliestT !== null ? earliestT.toFixed(6) : '0.000000'}s, resolve every BLOCKING discrepancy (check drift_by_hand, smoothness/jerk, seam continuity, and ctx.show 3-way alignment), re-commit, and call finish again.`
-        : isOcclusionUnknown
-          ? `Online visual verifier returned UNKNOWN with 0 BLOCKING motion defects (triage: needs_human_review_occlusion, fail-closed). Do NOT blindly rewind or re-solve the trajectory. Inspect adjacent unoccluded real frames or an alternative real camera view if available; otherwise stop cleanly for human visual review (STOP_REASON: blocked_needs_human).`
-          : `Online visual verifier returned ${effectiveStatus} (expected PASS with 0 BLOCKING findings; fail-closed). Inspect committed prefix and visual alignment before calling finish again.`,
+    action_required: totalCapExhausted
+      ? `Online visual verifier cumulative cap (${nextTotal}/${policy.maxTotalAttempts} total failed/non-pass calls) reached with ${effectiveStatus} (fail-closed: further finish calls will be short-circuited even after rewind). Do NOT spend another rewind cycle; stop cleanly with STOP_REASON: blocked_needs_human and report the remaining visual/physics blockers.`
+      : capExceeded
+        ? `Online visual verifier per-prefix attempt cap (${policy.maxAttempts}) exceeded with ${effectiveStatus} (fail-closed: finish remains blocked). Rewind and resolve all BLOCKING findings or stop cleanly (STOP_REASON: blocked_needs_human).`
+        : hasBlocking
+          ? `Rewind before reference time ${earliestT !== null ? earliestT.toFixed(6) : '0.000000'}s, resolve every BLOCKING discrepancy (check drift_by_hand, smoothness/jerk, seam continuity, and ctx.show 3-way alignment), re-commit, and call finish again.`
+          : isOcclusionUnknown
+            ? `Online visual verifier returned UNKNOWN with 0 BLOCKING motion defects (triage: needs_human_review_occlusion, fail-closed). Do NOT blindly rewind or re-solve the trajectory. Inspect adjacent unoccluded real frames or an alternative real camera view if available; otherwise stop cleanly for human visual review (STOP_REASON: blocked_needs_human).`
+            : `Online visual verifier returned ${effectiveStatus} (expected PASS with 0 BLOCKING findings; fail-closed). Inspect committed prefix and visual alignment before calling finish again.`,
   };
   return {
     isError: true,
@@ -1082,8 +1151,12 @@ async function runOnlineVisualVerifierPreFinishGate(config, configPath, signal, 
       blocked: true,
       attempts: nextAttempts,
       attempt: nextAttempts,
+      total_attempts: nextTotal,
       max_attempts: policy.maxAttempts,
+      max_total_attempts: policy.maxTotalAttempts,
       attempt_cap_exceeded: capExceeded,
+      total_attempt_cap_exceeded: totalCapExceeded,
+      total_attempt_cap_reached: totalCapExhausted,
       overall_status: effectiveStatus,
       triage_status: triageStatus,
       cache_hit: cacheHit,

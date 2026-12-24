@@ -504,6 +504,24 @@ def export_reference(*, model, data, document, products, model_path, mapping, ro
     passive_names = [model.joint(joint).name for joint in range(model.njnt)
                      if int(model.jnt_type[joint]) in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
                      and model.joint(joint).name not in {name for group in names.values() for name in group}]
+    prod_pnames = list(products.get('passive_joint_names') or ())
+    prod_ppos = products.get('passive_joint_positions')
+    if prod_pnames or prod_ppos is not None:
+        require(
+            prod_ppos is not None
+            and len(prod_pnames) > 0
+            and set(prod_pnames) <= set(passive_names),
+            'Authored passive joint references must name compiled non-controlled scalar joints',
+        )
+        ppos_arr = np.asarray(prod_ppos, dtype=np.float64)
+        require(
+            ppos_arr.shape == (count, len(prod_pnames)) and np.isfinite(ppos_arr).all(),
+            'Passive joint reference track differs from shared frame clock',
+        )
+        ordered_pnames = [jn for jn in passive_names if jn in prod_pnames]
+        col_order = [prod_pnames.index(jn) for jn in ordered_pnames]
+        clip_arrays['passive_joint_names'] = np.asarray(ordered_pnames, dtype=str)
+        clip_arrays['passive_joint_positions'] = np.ascontiguousarray(ppos_arr[:, col_order], dtype=np.float64)
     clip = save_clip(output/'clip', meta, clip_arrays)
     config = copy.deepcopy(document['reference_config'])
     hand_records = [hand_config(model, side, document['robots_by_hand'][side], robot_records[side], names[side], embodiment)
@@ -521,12 +539,20 @@ def export_reference(*, model, data, document, products, model_path, mapping, ro
         asset_hashes[str(path)] = sha(path)
     support_geoms = [geom for entry in mapping.values() if entry['kind'] == 'static'
                      for geom in entry['collision_geoms']]
+    eq_audit_path = Path(model_path).parent / 'PASSIVE_EQUILIBRIUM_AUDIT.json'
+    pj_prov = None
+    if eq_audit_path.is_file():
+        eq_doc = read(eq_audit_path)
+        if isinstance(eq_doc, dict) and isinstance(eq_doc.get('provenance'), dict) and eq_doc['provenance']:
+            pj_prov = copy.deepcopy(eq_doc['provenance'])
     config['model'].update(scene=str(model_path), version='reference_bundle.v1', reset_rotation_conversion='mujoco',
         hands=hand_records, objects=object_specs, observed_static_entities=static,
         passive_joint_names=passive_names,
         initial_joint_positions={name: float(data.qpos[model.jnt_qposadr[model.joint(name).id]]) for name in passive_names},
         support_geoms=support_geoms, expected_compiled_scene_sha256=model_hash,
         source_scene_sha256=sha(model_path), source_asset_sha256=asset_hashes)
+    if pj_prov is not None:
+        config['model']['passive_joint_dynamics_provenance'] = pj_prov
     config['formal_reset'] = copy.deepcopy(formal_reset)
     reset = read(checked(formal_reset))
     require(reset['compiled_model_sha256'] == model_hash, 'Calibrated state belongs to a different compiled scene')

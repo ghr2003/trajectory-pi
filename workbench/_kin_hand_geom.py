@@ -1,4 +1,4 @@
-"""White-box batch command-pose hand kinematics, signed surface gaps, and damped landmark fitting.
+"""White-box batch command-pose hand kinematics, signed surface gaps, and exact force-to-control mapping.
 
 All routines run strictly on private ``mujoco.MjData(model)`` instances: they never step
 physics, never write ``ctx.data``, and never hardcode hardware morphology or joint counts.
@@ -10,10 +10,10 @@ from typing import Any, Callable, Mapping, Sequence
 
 import mujoco
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 
 from ._mesh_witness import is_inconsistent_mesh_witness, recover_convex_mesh_pair_witness
+from .kinematics_math import quat_wxyz_to_mat3
 
 # Upper search radius (m) passed to mj_geomDistance; well above any tabletop manipulation span.
 _GAP_DISTMAX_M = 100.0
@@ -23,8 +23,6 @@ _GRAD_DIST_FLOOR_M = 1e-8
 _GRAD_UNIT_TOL = 1e-3
 # Surface SDF tie tolerance (m) when disambiguating MuJoCo 3.3.7 fromto endpoint ordering.
 _SDF_ORDER_TIE_TOL_M = 1e-9
-# Minimum interior clearance margin (rad) when clamping hinge targets inside actuator limits.
-_JOINT_BOUND_MARGIN_RAD = 1e-6
 
 
 def _contains_bool_element(val: Any) -> bool:
@@ -43,30 +41,26 @@ def _contains_bool_element(val: Any) -> bool:
 
 
 def _as_float_array(name: str, val: Any) -> np.ndarray:
-    """Convert ``val`` to float64 ndarray while rejecting bool/np.bool_ scalars, mixed bool lists, and boolean arrays."""
+    """Convert ``val`` to float64 ndarray while rejecting bool, complex, string/bytes, and non-real arrays."""
     if _contains_bool_element(val):
         raise ValueError(f'{name} must be numeric, not bool')
+    if isinstance(val, (complex, np.complexfloating, str, bytes, bytearray, memoryview)):
+        raise ValueError(f'{name} must be real numeric, not {type(val).__name__}')
     raw = np.asarray(val)
     if raw.dtype == np.bool_ or raw.dtype.kind == 'b':
         raise ValueError(f'{name} must be numeric, not boolean array')
-    if raw.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in raw.flat):
-        raise ValueError(f'{name} must be numeric, not bool')
+    if raw.dtype.kind == 'c' or np.iscomplexobj(raw):
+        raise ValueError(f'{name} must be real numeric, not complex')
+    if raw.dtype.kind not in ('i', 'u', 'f', 'O'):
+        raise ValueError(f'{name} must be real numeric, not dtype {raw.dtype}')
+    if raw.dtype == object:
+        for x in raw.flat:
+            if isinstance(x, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(x, (int, float, np.integer, np.floating)):
+                raise ValueError(f'{name} must contain real numbers, not {type(x).__name__}')
     try:
         return np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError) as exc:
         raise ValueError(f'{name} must be numeric: {exc}') from exc
-
-
-def _extract_candidate_dense(cand: Any) -> tuple[Any, Mapping[str, Any]]:
-    """Resolve ``Candidate``, ``EditOutcome``, or ``RolloutResult`` to ``(Candidate, dense_commands)``."""
-    from ._primitives import unwrap_candidate
-
-    base = unwrap_candidate(cand)
-    if not hasattr(base, 'as_dense') and hasattr(base, 'as_candidate'):
-        base = base.as_candidate()
-    if not hasattr(base, 'as_dense'):
-        raise TypeError(f'Expected Candidate, EditOutcome, or RolloutResult, got {type(cand).__name__}')
-    return base, base.as_dense().dense_commands
 
 
 def _resolve_hand_kinematics(
@@ -86,6 +80,12 @@ def _resolve_hand_kinematics(
         raise ValueError(f'Hand root body {root} on side {side!r} must have a free joint')
 
     allowed = list(dict.fromkeys(int(g) for c in sub for g in c['geom_ids']))
+    root_col = [
+        int(g)
+        for g in range(int(model.body_geomadr[root]), int(model.body_geomadr[root]) + int(model.body_geomnum[root]))
+        if int(model.geom_contype[g]) != 0 or int(model.geom_conaffinity[g]) != 0
+    ]
+    allowed_explicit = set(allowed) | set(root_col)
     if geom_ids is None:
         gs = np.asarray(allowed, dtype=np.int64)
     else:
@@ -95,8 +95,8 @@ def _resolve_hand_kinematics(
         gs = raw_gs.astype(np.int64, copy=True)
         if len(set(gs.tolist())) != len(gs):
             raise ValueError('Duplicate geom_ids are not allowed')
-        if not set(gs.tolist()) <= set(allowed):
-            raise ValueError(f'geom_ids must be a subset of chain collision geoms on side {side!r}')
+        if not set(gs.tolist()) <= allowed_explicit:
+            raise ValueError(f'geom_ids must be a subset of hand collision geoms on side {side!r}')
     if gs.size == 0:
         raise ValueError(f'No collision geom IDs discovered on side {side!r}')
 
@@ -170,6 +170,279 @@ def _validate_obj_pose_batch(obj_pose: Any, n: int) -> np.ndarray:
     return obj
 
 
+def resolve_affine_position_servo_map(
+    model: mujoco.MjModel,
+    aids: np.ndarray,
+    joints: np.ndarray,
+    side: str,
+) -> dict[str, np.ndarray]:
+    """Resolve exact stateless MuJoCo affine position-servo mapping ``q_eq(u) = dq_du * u + q_offset``.
+
+    Matches ``_primitives._position_servo_params`` (SSOT) so positive/negative/non-unit ``actuator_gear``,
+    ``biasprm[0]``, and ``biasprm[1]`` are honored consistently across FK, gaps, preload, IK, and polish.
+    """
+    from ._primitives import _position_servo_params
+
+    n_act = int(aids.size)
+    kp = np.empty(n_act, dtype=np.float64)
+    b0 = np.empty(n_act, dtype=np.float64)
+    b1 = np.empty(n_act, dtype=np.float64)
+    gear = np.empty(n_act, dtype=np.float64)
+    for j, ai in enumerate(aids.tolist()):
+        is_pos, kp_i, b0_i, b1_i, g_i = _position_servo_params(model, int(ai))
+        if not is_pos:
+            raise ValueError(
+                f'Actuator {int(ai)} on side {side!r} is not a stateless finite affine position servo '
+                '(requires mjDYN_NONE, mjGAIN_FIXED with kp>0, mjBIAS_AFFINE with b1<0, gear!=0)'
+            )
+        kp[j] = kp_i
+        b0[j] = b0_i
+        b1[j] = b1_i
+        gear[j] = g_i
+
+    denom = b1 * gear
+    dq_du = -kp / denom
+    q_offset = -b0 / denom
+
+    c_lim = np.asarray(model.actuator_ctrllimited[aids], dtype=bool)
+    ctrl_lo = np.where(c_lim, np.asarray(model.actuator_ctrlrange[aids, 0], dtype=np.float64), -np.inf)
+    ctrl_hi = np.where(c_lim, np.asarray(model.actuator_ctrlrange[aids, 1], dtype=np.float64), np.inf)
+    j_lim = np.asarray(model.jnt_limited[joints], dtype=bool)
+    eff_lo = ctrl_lo.copy()
+    eff_hi = ctrl_hi.copy()
+    for j in range(n_act):
+        if bool(j_lim[j]):
+            jlo = float(model.jnt_range[joints[j], 0])
+            jhi = float(model.jnt_range[joints[j], 1])
+            if math.isfinite(jlo) and math.isfinite(jhi):
+                u_a = (jlo - float(q_offset[j])) / float(dq_du[j])
+                u_b = (jhi - float(q_offset[j])) / float(dq_du[j])
+                u_min, u_max = (u_a, u_b) if u_a <= u_b else (u_b, u_a)
+                eff_lo[j] = max(float(eff_lo[j]), u_min)
+                eff_hi[j] = min(float(eff_hi[j]), u_max)
+    return {
+        'kp': kp,
+        'b0': b0,
+        'b1': b1,
+        'gear': gear,
+        'dq_du': dq_du,
+        'q_offset': q_offset,
+        'ctrl_limited': c_lim,
+        'ctrl_lo': ctrl_lo,
+        'ctrl_hi': ctrl_hi,
+        'eff_lo': eff_lo,
+        'eff_hi': eff_hi,
+    }
+
+
+def _raw_geom_pair_distance(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    g_a: int,
+    g_b: int,
+    distmax: float,
+    seg: np.ndarray,
+) -> tuple[float, np.ndarray, np.ndarray, bool] | None:
+    """Raw C++ ``mj_geomDistance`` in canonical ``geom_type[a] <= geom_type[b]`` order plus witness repair.
+
+    Calling ``mj_geomDistance`` with ``geom_type[first] <= geom_type[second]`` matches MuJoCo's
+    upper-triangular collision dispatch table and avoids MuJoCo 3.3.7's swapped ``fromto`` output
+    on mixed geom types before exact surface-membership orientation.
+    """
+    dmax = float(distmax)
+    if math.isnan(dmax):
+        return None
+    seg.fill(0.0)
+    if int(model.geom_type[g_a]) <= int(model.geom_type[g_b]):
+        dist = float(mujoco.mj_geomDistance(model, data, g_a, g_b, dmax, seg))
+        pt_a, pt_b = seg[:3].copy(), seg[3:].copy()
+    else:
+        dist = float(mujoco.mj_geomDistance(model, data, g_b, g_a, dmax, seg))
+        pt_a, pt_b = seg[3:].copy(), seg[:3].copy()
+    repaired_flag = False
+    if is_inconsistent_mesh_witness(model, data, g_a, g_b, dist, pt_a, pt_b, dmax):
+        repaired = recover_convex_mesh_pair_witness(model, data, g_a, g_b)
+        if repaired is None:
+            return None
+        dist = float(repaired[0])
+        pt_a = np.asarray(repaired[1], dtype=np.float64).copy()
+        pt_b = np.asarray(repaired[2], dtype=np.float64).copy()
+        repaired_flag = True
+    if not math.isfinite(dist) or not (dist < dmax):
+        return None
+    return dist, pt_a, pt_b, repaired_flag
+
+
+def _fast_geom_surface_residual(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    gid: int,
+    p_world: np.ndarray,
+    hull_cache: dict[int, Any],
+    sdf_normal_fn: Callable[[mujoco.MjModel, mujoco.MjData, int, np.ndarray, dict[int, Any]], tuple[float, np.ndarray, np.ndarray]],
+    mesh_hull_fn: Callable[[mujoco.MjModel, int], dict[str, Any]],
+) -> float | None:
+    """Fast O(F) exact convex-hull boundary residual for ``mjGEOM_MESH`` and O(1) closed-form SDF for primitives.
+
+    For a convex collision mesh ``H = {x : A x + b <= 0}`` with unit outward face normals ``A``,
+    ``max(A p_loc + b) == 0`` iff ``p_loc`` lies on ``dH``, strictly ``< 0`` inside, and strictly
+    ``> 0`` outside. Avoids expensive full point-to-triangle Voronoi scans during endpoint disambiguation.
+    """
+    if int(model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_MESH):
+        mid = int(model.geom_dataid[gid])
+        entry = hull_cache.get(mid)
+        if entry is None:
+            entry = mesh_hull_fn(model, mid)
+            hull_cache[mid] = entry
+        eqs = entry.get('equations')
+        if eqs is not None and len(eqs) > 0:
+            gpos = np.asarray(data.geom_xpos[gid], dtype=np.float64)
+            gmat = np.asarray(data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+            p_loc = gmat.T @ (p_world - gpos)
+            return abs(float(np.max(eqs[:, :3] @ p_loc + eqs[:, 3])))
+        return None
+    return abs(float(sdf_normal_fn(model, data, gid, p_world, hull_cache)[0]))
+
+
+def _orient_pair_witness(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    g_a: int,
+    g_b: int,
+    dist: float,
+    pt_a: np.ndarray,
+    pt_b: np.ndarray,
+    repaired_flag: bool,
+    *,
+    sdf_normal_fn: Callable[[mujoco.MjModel, mujoco.MjData, int, np.ndarray, dict[int, Any]], tuple[float, np.ndarray, np.ndarray]] | None = None,
+    hull_cache: dict[int, Any] | None = None,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Orient raw witness endpoints ``(pt_a, pt_b)`` onto ``(g_a, g_b)`` and compute outward unit normal."""
+    from .kin_api import _geom_local_surface_sdf_and_normal, _mesh_hull_cache_entry
+
+    eff_sdf = _geom_local_surface_sdf_and_normal if sdf_normal_fn is None else sdf_normal_fn
+    cache = hull_cache if hull_cache is not None else {}
+    if not repaired_flag:
+        oriented = False
+        mesh_t = int(mujoco.mjtGeom.mjGEOM_MESH)
+        has_mesh = int(model.geom_type[g_a]) == mesh_t or int(model.geom_type[g_b]) == mesh_t
+        if has_mesh and eff_sdf is _geom_local_surface_sdf_and_normal:
+            try:
+                r_aa = _fast_geom_surface_residual(model, data, g_a, pt_a, cache, eff_sdf, _mesh_hull_cache_entry)
+                r_bb = _fast_geom_surface_residual(model, data, g_b, pt_b, cache, eff_sdf, _mesh_hull_cache_entry)
+                r_ab = _fast_geom_surface_residual(model, data, g_a, pt_b, cache, eff_sdf, _mesh_hull_cache_entry)
+                r_ba = _fast_geom_surface_residual(model, data, g_b, pt_a, cache, eff_sdf, _mesh_hull_cache_entry)
+                if r_aa is not None and r_bb is not None and r_ab is not None and r_ba is not None:
+                    err_keep = r_aa + r_bb
+                    err_swap = r_ab + r_ba
+                    if (
+                        math.isfinite(err_keep)
+                        and math.isfinite(err_swap)
+                        and min(err_keep, err_swap) <= _SDF_ORDER_TIE_TOL_M
+                        and abs(err_keep - err_swap) > _SDF_ORDER_TIE_TOL_M
+                    ):
+                        if err_swap < err_keep:
+                            pt_a, pt_b = pt_b, pt_a
+                        oriented = True
+            except Exception:
+                oriented = False
+        if not oriented and eff_sdf is not None:
+            try:
+                d_aa = abs(float(eff_sdf(model, data, g_a, pt_a, cache)[0]))
+                d_bb = abs(float(eff_sdf(model, data, g_b, pt_b, cache)[0]))
+                d_ab = abs(float(eff_sdf(model, data, g_a, pt_b, cache)[0]))
+                d_ba = abs(float(eff_sdf(model, data, g_b, pt_a, cache)[0]))
+                err_keep = d_aa + d_bb
+                err_swap = d_ab + d_ba
+                if math.isfinite(err_keep) and math.isfinite(err_swap) and abs(err_keep - err_swap) > _SDF_ORDER_TIE_TOL_M:
+                    if err_swap < err_keep:
+                        pt_a, pt_b = pt_b, pt_a
+                    oriented = True
+            except Exception:
+                oriented = False
+        if not oriented:
+            plane_type = int(mujoco.mjtGeom.mjGEOM_PLANE)
+            if int(model.geom_type[g_b]) == plane_type:
+                ref_dir = np.asarray(data.geom_xmat[g_b], dtype=np.float64).reshape(3, 3)[:, 2]
+            elif int(model.geom_type[g_a]) == plane_type:
+                ref_dir = -np.asarray(data.geom_xmat[g_a], dtype=np.float64).reshape(3, 3)[:, 2]
+            else:
+                ref_dir = np.asarray(data.geom_xpos[g_a] - data.geom_xpos[g_b], dtype=np.float64)
+            if float(np.dot(pt_a - pt_b, ref_dir)) * dist < 0.0:
+                pt_a, pt_b = pt_b, pt_a
+
+    normal: np.ndarray | None = None
+    if abs(dist) >= _GRAD_DIST_FLOOR_M:
+        cand_n = (pt_a - pt_b) / dist
+        if abs(float(np.linalg.norm(cand_n)) - 1.0) <= _GRAD_UNIT_TOL:
+            normal = cand_n
+    elif eff_sdf is not None:
+        # Exact surface contact (|dist| < 1e-8 m): recover analytical outward unit normal
+        # pointing g_b -> g_a so d(dist)/d(p_a) = +normal stays exact instead of 0/0 NaN.
+        # Prefer C1-smooth geometries (sphere/capsule/ellipsoid/plane) whose boundary normal
+        # is unique everywhere over piecewise-planar edges/vertices (box/mesh/cylinder).
+        smooth_types = (
+            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+            int(mujoco.mjtGeom.mjGEOM_CAPSULE),
+            int(mujoco.mjtGeom.mjGEOM_ELLIPSOID),
+            int(mujoco.mjtGeom.mjGEOM_PLANE),
+        )
+        a_smooth = int(model.geom_type[g_a]) in smooth_types
+        b_smooth = int(model.geom_type[g_b]) in smooth_types
+        probe_order = (
+            ((g_a, pt_a, -1.0), (g_b, pt_b, 1.0))
+            if (a_smooth and not b_smooth)
+            else ((g_b, pt_b, 1.0), (g_a, pt_a, -1.0))
+        )
+        for g_src, pt_src, sign_n in probe_order:
+            _sd, _center_w, n_sdf = eff_sdf(model, data, g_src, pt_src, cache)
+            n_arr = np.asarray(n_sdf, dtype=np.float64).reshape(3)
+            n_mag = float(np.linalg.norm(n_arr))
+            if math.isfinite(n_mag) and n_mag > 1e-9:
+                cand_n = sign_n * (n_arr / n_mag)
+                if abs(float(np.linalg.norm(cand_n)) - 1.0) <= _GRAD_UNIT_TOL:
+                    normal = cand_n
+                    break
+    return dist, pt_a, pt_b, normal
+
+
+def orient_geom_pair_distance(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    ga: int,
+    gb: int,
+    distmax: float,
+    *,
+    sdf_normal_fn: Callable[[mujoco.MjModel, mujoco.MjData, int, np.ndarray, dict[int, Any]], tuple[float, np.ndarray, np.ndarray]] | None = None,
+    hull_cache: dict[int, Any] | None = None,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray | None] | None:
+    """SSOT oriented geom-pair signed distance returning ``(dist, pt_on_ga, pt_on_gb, unit_normal_gb_to_ga)``.
+
+    Repairs degenerate MuJoCo 3.3.7 convex mesh witnesses and disambiguates MuJoCo 3.3.7's
+    swapped ``fromto`` endpoints via canonical geom-type order + exact surface membership,
+    guaranteeing ``pt_on_ga`` lies on ``ga``, ``pt_on_gb`` lies on ``gb``, and ``normal`` ALWAYS points
+    in the direction increasing ``dist`` (``d(dist)/d(p_a) = +normal``) for both separated and penetrating pairs.
+    """
+    g_a, g_b = int(ga), int(gb)
+    seg = np.zeros(6, dtype=np.float64)
+    raw = _raw_geom_pair_distance(model, data, g_a, g_b, float(distmax), seg)
+    if raw is None:
+        return None
+    dist, pt_a, pt_b, repaired_flag = raw
+    return _orient_pair_witness(
+        model,
+        data,
+        g_a,
+        g_b,
+        dist,
+        pt_a,
+        pt_b,
+        repaired_flag,
+        sdf_normal_fn=sdf_normal_fn,
+        hull_cache=hull_cache,
+    )
+
+
 def compute_hand_fk(
     model: mujoco.MjModel,
     chains: Sequence[Mapping[str, Any]],
@@ -184,6 +457,9 @@ def compute_hand_fk(
     """Batch command-pose FK of hand collision geom centers and frames on private ``MjData``."""
     _, root_jnt, gs, aids, joints = _resolve_hand_kinematics(model, chains, side, geom_ids)
     p, q, u = _validate_hand_batch(model, pos, quat, ctrl)
+    servo = resolve_affine_position_servo_map(model, aids, joints, side)
+    dq_du = servo['dq_du']
+    q_off = servo['q_offset']
 
     n = int(p.shape[0])
     ng = int(gs.shape[0])
@@ -207,7 +483,7 @@ def compute_hand_fk(
     for i in range(n):
         data.qpos[k : k + 3] = p[i]
         data.qpos[k + 3 : k + 7] = q[i]
-        data.qpos[addr] = u[i, aids]
+        data.qpos[addr] = u[i, aids] * dq_du + q_off
         mujoco.mj_kinematics(model, data)
         xyz[i] = data.geom_xpos[gs]
         rot[i] = data.geom_xmat[gs].reshape(ng, 3, 3)
@@ -216,7 +492,7 @@ def compute_hand_fk(
             d_mat[i, :, :, 3:6] = np.cross(axes, (xyz[i] - p[i])[:, None, :]).swapaxes(1, 2)
             for h in range(ng):
                 mujoco.mj_jac(model, data, j_buf, None, xyz[i, h], int(bodies[h]))
-                d_mat[i, h, :, 6:] = j_buf[:, dof]
+                d_mat[i, h, :, 6:] = j_buf[:, dof] * dq_du[None, :]
     return out
 
 
@@ -238,12 +514,26 @@ def compute_hand_gaps(
     """Batch signed geom-to-object gaps (m), surface witnesses, and local analytic gradients."""
     root, root_jnt, gs, aids, joints = _resolve_hand_kinematics(model, chains, side, geom_ids)
     p, q, u = _validate_hand_batch(model, pos, quat, ctrl)
+    servo = resolve_affine_position_servo_map(model, aids, joints, side)
+    dq_du = servo['dq_du']
+    q_off = servo['q_offset']
 
     obj_b = int(obj_body_id)
     og = np.asarray(list(dict.fromkeys(int(g) for g in obj_geom_ids)), dtype=np.int64)
-    obj_jnt = int(model.body_jntadr[obj_b]) if 0 <= obj_b < int(model.nbody) else -1
-    if og.size == 0 or obj_jnt < 0 or int(model.jnt_type[obj_jnt]) != int(mujoco.mjtJoint.mjJNT_FREE) or obj_b == root:
-        raise ValueError('Need a distinct free object body with collision geometry')
+    if og.size == 0 or not (0 < obj_b < int(model.nbody)) or obj_b == root:
+        raise ValueError('Need a distinct non-world object body with collision geometry')
+    obj_jnt = int(model.body_jntadr[obj_b]) if int(model.body_jntnum[obj_b]) > 0 else -1
+    has_free = obj_jnt >= 0 and int(model.jnt_type[obj_jnt]) == int(mujoco.mjtJoint.mjJNT_FREE)
+    has_dynamic_dof = has_free
+    if not has_dynamic_dof:
+        cur_b = obj_b
+        while cur_b > 0:
+            if int(model.body_jntnum[cur_b]) > 0:
+                has_dynamic_dof = True
+                break
+            cur_b = int(model.body_parentid[cur_b])
+    if not has_dynamic_dof:
+        raise ValueError(f'Object body {obj_b} is static (no free or articulated joint in its kinematic chain)')
 
     n = int(p.shape[0])
     ng = int(gs.shape[0])
@@ -254,13 +544,23 @@ def compute_hand_gaps(
         raise ValueError('Need bounded collision geometry (geom_rbound > 0)')
 
     k = int(model.jnt_qposadr[root_jnt])
-    obj_qadr = int(model.jnt_qposadr[obj_jnt])
+    obj_qadr = int(model.jnt_qposadr[obj_jnt]) if has_free else -1
     addr = np.asarray(model.jnt_qposadr[joints], dtype=np.int64)
     dof = np.asarray(model.jnt_dofadr[joints], dtype=np.int64)
     hand_bodies = np.asarray(model.geom_bodyid[gs], dtype=np.int64)
     radii = model.geom_rbound[gs, None] + model.geom_rbound[og][None, :]
 
     data = mujoco.MjData(model)
+    # For fixed-base or articulated child links (no mjJNT_FREE on obj_b), cache each
+    # collision geom's rigid transform relative to obj_b once so obj[i] places og exactly.
+    og_local_pos: np.ndarray | None = None
+    og_local_rot: np.ndarray | None = None
+    if not has_free:
+        mujoco.mj_kinematics(model, data)
+        b_pos0 = np.asarray(data.xpos[obj_b], dtype=np.float64).copy()
+        b_rot0 = np.asarray(data.xmat[obj_b], dtype=np.float64).reshape(3, 3).copy()
+        og_local_pos = np.einsum('ji,gj->gi', b_rot0, np.asarray(data.geom_xpos[og], dtype=np.float64) - b_pos0[None, :])
+        og_local_rot = np.einsum('ji,gjk->gik', b_rot0, np.asarray(data.geom_xmat[og], dtype=np.float64).reshape(-1, 3, 3))
     j_buf = np.empty((3, int(model.nv)), dtype=np.float64)
     seg = np.zeros(6, dtype=np.float64)
     cache = hull_cache if hull_cache is not None else {}
@@ -274,10 +574,20 @@ def compute_hand_gaps(
     for i in range(n):
         data.qpos[k : k + 3] = p[i]
         data.qpos[k + 3 : k + 7] = q[i]
-        data.qpos[addr] = u[i, aids]
-        data.qpos[obj_qadr : obj_qadr + 7] = obj[i]
+        data.qpos[addr] = u[i, aids] * dq_du + q_off
+        if has_free:
+            data.qpos[obj_qadr : obj_qadr + 7] = obj[i]
         mujoco.mj_kinematics(model, data)
         mujoco.mj_comPos(model, data)
+        if not has_free and og_local_pos is not None and og_local_rot is not None:
+            o_pos_w = obj[i, :3]
+            o_rot_w = quat_wxyz_to_mat3(obj[i, 3:7])
+            data.xpos[obj_b] = o_pos_w
+            data.xmat[obj_b] = o_rot_w.reshape(9)
+            g_pos_w = o_pos_w[None, :] + np.einsum('ij,gj->gi', o_rot_w, og_local_pos)
+            g_rot_w = np.einsum('ij,gjk->gik', o_rot_w, og_local_rot)
+            data.geom_xpos[og] = g_pos_w
+            data.geom_xmat[og] = g_rot_w.reshape(-1, 9)
 
         delta = data.geom_xpos[gs, None] - data.geom_xpos[og][None, :]
         lower = np.linalg.norm(delta, axis=-1) - radii
@@ -286,9 +596,8 @@ def compute_hand_gaps(
             g = int(gs[h])
             best = math.inf
             best_o = -1
-            best_r = -1
-            best_x: np.ndarray | None = None
-            best_y: np.ndarray | None = None
+            best_raw_a: np.ndarray | None = None
+            best_raw_b: np.ndarray | None = None
             best_repaired = False
 
             for r_idx in order:
@@ -296,64 +605,45 @@ def compute_hand_gaps(
                 if float(lower[h, r]) > best + 1e-7:
                     break
                 o = int(og[r])
-                seg.fill(0.0)
-                dist = float(mujoco.mj_geomDistance(model, data, g, o, _GAP_DISTMAX_M, seg))
-                x_cand, y_cand = seg[:3].copy(), seg[3:].copy()
-                repaired_flag = False
-                # Detect & repair poisoned mesh witnesses BEFORE comparing against `best` (matches surface_alignment SSOT).
-                if is_inconsistent_mesh_witness(model, data, g, o, dist, x_cand, y_cand, _GAP_DISTMAX_M):
-                    repaired = recover_convex_mesh_pair_witness(model, data, g, o)
-                    if repaired is None:
-                        continue
-                    dist = float(repaired[0])
-                    x_cand = np.asarray(repaired[1], dtype=np.float64).copy()
-                    y_cand = np.asarray(repaired[2], dtype=np.float64).copy()
-                    repaired_flag = True
-                if not math.isfinite(dist) or dist >= best or dist >= _GAP_DISTMAX_M:
+                raw_pair = _raw_geom_pair_distance(model, data, g, o, _GAP_DISTMAX_M, seg)
+                if raw_pair is None:
+                    continue
+                dist, raw_a, raw_b, repaired_flag = raw_pair
+                if dist >= best:
                     continue
                 best = dist
                 best_o = o
-                best_r = r
-                best_x = x_cand
-                best_y = y_cand
+                best_raw_a = raw_a
+                best_raw_b = raw_b
                 best_repaired = repaired_flag
 
-            if best_x is None or best_y is None or best_o < 0 or not math.isfinite(best):
+            if best_raw_a is None or best_raw_b is None or best_o < 0 or not math.isfinite(best):
                 continue
 
-            x_pt, y_pt = best_x, best_y
-            if not best_repaired:
-                # MuJoCo 3.3.7 can return swapped fromto endpoints when geom_type[g] > geom_type[o].
-                # Disambiguate strictly by surface SDF membership (same SSOT as surface_alignment).
-                oriented = False
-                if sdf_normal_fn is not None:
-                    d_x_g = abs(float(sdf_normal_fn(model, data, g, x_pt, cache)[0]))
-                    d_y_o = abs(float(sdf_normal_fn(model, data, best_o, y_pt, cache)[0]))
-                    d_y_g = abs(float(sdf_normal_fn(model, data, g, y_pt, cache)[0]))
-                    d_x_o = abs(float(sdf_normal_fn(model, data, best_o, x_pt, cache)[0]))
-                    err_keep = d_x_g + d_y_o
-                    err_swap = d_y_g + d_x_o
-                    if abs(err_keep - err_swap) > _SDF_ORDER_TIE_TOL_M:
-                        if err_swap < err_keep:
-                            x_pt, y_pt = y_pt, x_pt
-                        oriented = True
-                if not oriented and float(np.dot(x_pt - y_pt, delta[h, best_r])) * best < 0.0:
-                    x_pt, y_pt = y_pt, x_pt
+            best, best_x, best_y, best_nrm = _orient_pair_witness(
+                model,
+                data,
+                g,
+                best_o,
+                best,
+                best_raw_a,
+                best_raw_b,
+                best_repaired,
+                sdf_normal_fn=sdf_normal_fn,
+                hull_cache=cache,
+            )
 
             hit[i, h] = best_o
             gap[i, h] = best
-            point[i, h] = x_pt
-            other[i, h] = y_pt
+            point[i, h] = best_x
+            other[i, h] = best_y
 
-            if abs(best) < _GRAD_DIST_FLOOR_M:
+            if best_nrm is None:
                 continue
-            direction = (x_pt - y_pt) / best
-            if abs(float(np.linalg.norm(direction)) - 1.0) > _GRAD_UNIT_TOL:
-                continue
-            mujoco.mj_jac(model, data, j_buf, None, x_pt, int(hand_bodies[h]))
-            grad[i, h, :3] = direction
-            grad[i, h, 3:6] = np.cross(x_pt - p[i], direction)
-            grad[i, h, 6:] = direction @ j_buf[:, dof]
+            mujoco.mj_jac(model, data, j_buf, None, best_x, int(hand_bodies[h]))
+            grad[i, h, :3] = best_nrm
+            grad[i, h, 3:6] = np.cross(best_x - p[i], best_nrm)
+            grad[i, h, 6:] = (best_nrm @ j_buf[:, dof]) * dq_du
 
     return dict(
         geom_ids=gs.copy(),
@@ -363,252 +653,6 @@ def compute_hand_gaps(
         point=point,
         other=other,
         obj_geom=hit,
-    )
-
-
-def _sample_candidate_hand_window(
-    ctx: Any,
-    kin_api: Any,
-    cand: Any,
-    side: str,
-    geom_ids: Sequence[int] | np.ndarray | None,
-    t_range: Sequence[float],
-) -> dict[str, Any]:
-    """Sample command-pose FK of ``cand`` on reference interval ``t_range``."""
-    _, dense = _extract_candidate_dense(cand)
-    hand_order = list(dense['hand_order'])
-    if side not in hand_order:
-        raise ValueError(f'Unknown hand side {side!r}; available: {hand_order}')
-    h_idx = hand_order.index(side)
-
-    if len(t_range) != 2:
-        raise ValueError('t_range must be a 2-element (t0, t1) interval')
-    t_arr = _as_float_array('t_range', t_range).reshape(-1)
-    if t_arr.size != 2:
-        raise ValueError('t_range must be a 2-element (t0, t1) interval')
-    t0, t1 = float(t_arr[0]), float(t_arr[1])
-    if not (math.isfinite(t0) and math.isfinite(t1)) or t1 < t0:
-        raise ValueError(f'Invalid t_range {t_range!r}')
-
-    ts = np.asarray(dense['reference_time_s'][:-1], dtype=np.float64)
-    ix = np.flatnonzero((ts >= t0 - 1e-9) & (ts <= t1 + 1e-9))
-    if ix.size == 0:
-        raise ValueError(f'No commands in reference interval [{t0}, {t1}]')
-
-    p = np.asarray(dense['wrist_position_world_m'][ix, h_idx], dtype=np.float64)
-    q = np.asarray(dense['wrist_quaternion_wxyz'][ix, h_idx], dtype=np.float64)
-    u = np.asarray(dense['actuator_target'][ix], dtype=np.float64)
-    fk = kin_api.hand_fk(side, p, q, u, geom_ids)
-    return dict(fk, t=ts[ix], ix=ix, h=h_idx, p=p, q=q, u=u, dense=dense)
-
-
-def scan_hand_gaps_along_reference(
-    ctx: Any,
-    kin_api: Any,
-    cand: Any,
-    side: str,
-    obj_id: Any,
-    times_s: Sequence[float] | np.ndarray,
-    geom_ids: Sequence[int] | np.ndarray | None = None,
-) -> dict[str, Any]:
-    """Evaluate command-pose signed gaps against ``obj_id``'s reference track at ``times_s``."""
-    _, dense = _extract_candidate_dense(cand)
-    hand_order = list(dense['hand_order'])
-    if side not in hand_order:
-        raise ValueError(f'Unknown hand side {side!r}; available: {hand_order}')
-    h_idx = hand_order.index(side)
-
-    ref_full = np.asarray(dense['reference_time_s'], dtype=np.float64)
-    if ref_full.size < 2:
-        raise ValueError('Candidate has no control commands')
-    ts = ref_full[:-1]
-    req_t = _as_float_array('times_s', times_s).reshape(-1)
-    if (
-        req_t.size == 0
-        or not bool(np.isfinite(req_t).all())
-        or float(req_t.min()) < float(ts[0]) - 1e-8
-        or float(req_t.max()) > float(ref_full[-1]) + 1e-8
-    ):
-        raise ValueError('Expected finite times_s inside candidate reference range')
-
-    ix = np.asarray([int(np.argmin(np.abs(ts - tv))) for tv in req_t], dtype=np.int64)
-    t_sel = ts[ix]
-
-    tr = kin_api.object_reference_track(obj_id)
-    ot = np.asarray(tr['times_s'], dtype=np.float64)
-    if (
-        ot.size < 2
-        or not bool(np.isfinite(ot).all())
-        or bool(np.any(np.diff(ot) <= 0.0))
-        or float(t_sel.min()) < float(ot[0]) - 1e-7
-        or float(t_sel.max()) > float(ot[-1]) + 1e-7
-    ):
-        raise ValueError('Object reference track must strictly advance and cover requested times')
-
-    obj_pos_track = np.asarray(tr['pos_world_m'], dtype=np.float64)
-    obj_quat_track = np.asarray(tr['quat_wxyz'], dtype=np.float64).copy()
-    obj_quat_track[1:] *= np.cumprod(
-        np.where((obj_quat_track[:-1] * obj_quat_track[1:]).sum(axis=1) < 0.0, -1.0, 1.0)
-    )[:, None]
-
-    p_obj = np.stack([np.interp(t_sel, ot, col) for col in obj_pos_track.T], axis=1)
-    q_obj = np.stack([np.interp(t_sel, ot, col) for col in obj_quat_track.T], axis=1)
-    q_norms = np.linalg.norm(q_obj, axis=1, keepdims=True)
-    if bool((q_norms < 1e-8).any()) or not bool(np.isfinite(q_norms).all()):
-        raise ValueError('Degenerate interpolated object orientation')
-    q_obj = q_obj / q_norms
-    obj_pose = np.concatenate((p_obj, q_obj), axis=1)
-
-    res = kin_api.hand_gaps(
-        side,
-        dense['wrist_position_world_m'][ix, h_idx],
-        dense['wrist_quaternion_wxyz'][ix, h_idx],
-        dense['actuator_target'][ix],
-        obj_id,
-        obj_pose,
-        geom_ids,
-    )
-    rot_obj = Rotation.from_quat(q_obj[:, [1, 2, 3, 0]]).as_matrix()
-    local_pts = (res['other'] - p_obj[:, None, :]) @ rot_obj
-    dir_local = res['gradient'][..., :3] @ rot_obj
-    return dict(
-        res,
-        t=t_sel,
-        ix=ix,
-        obj_pose=obj_pose,
-        local=local_pts,
-        direction_local=dir_local,
-    )
-
-
-def fit_hand_landmarks(
-    ctx: Any,
-    kin_api: Any,
-    cand: Any,
-    side: str,
-    geom_ids: Sequence[int] | np.ndarray,
-    t_range: Sequence[float],
-    goal_world_m: Any,
-    *,
-    weight: Any = 1.0,
-    sigma_m: float = 0.001,
-    pos_m: Any = 0.004,
-    rot_rad: Any = 0.035,
-    joint_rad: Any = 0.12,
-    iters: int = 6,
-    smooth_s: float = 0.025,
-    ramp_s: float = 0.1,
-) -> tuple[Any, dict[str, Any]]:
-    """Damped Gauss-Newton IK fitting selected collision-geom centers toward ``goal_world_m``."""
-    if isinstance(iters, bool) or not isinstance(iters, (int, np.integer)) or int(iters) < 1:
-        raise ValueError(f'iters must be an integer >= 1, got {iters!r}')
-    if isinstance(sigma_m, bool) or not math.isfinite(float(sigma_m)) or float(sigma_m) <= 0.0:
-        raise ValueError(f'sigma_m must be finite and > 0, got {sigma_m!r}')
-    if isinstance(smooth_s, bool) or not math.isfinite(float(smooth_s)) or float(smooth_s) < 0.0:
-        raise ValueError(f'smooth_s must be finite and >= 0, got {smooth_s!r}')
-    if isinstance(ramp_s, bool) or not math.isfinite(float(ramp_s)) or float(ramp_s) < 0.0:
-        raise ValueError(f'ramp_s must be finite and >= 0, got {ramp_s!r}')
-
-    samp = _sample_candidate_hand_window(ctx, kin_api, cand, side, geom_ids, t_range)
-    p, q, u, t, ix, h_idx, ids, dense = (
-        samp['p'],
-        samp['q'],
-        samp['u'],
-        samp['t'],
-        samp['ix'],
-        samp['h'],
-        samp['actuator_ids'],
-        samp['dense'],
-    )
-    n = int(len(ix))
-    ng = int(samp['xyz'].shape[1])
-    m_dim = int(len(ids)) + 6
-
-    goal = np.broadcast_to(_as_float_array('goal_world_m', goal_world_m), samp['xyz'].shape).copy()
-    w_raw = _as_float_array('weight', weight)
-    if w_raw.ndim == 1 and w_raw.shape == (ng,) and ng != 3:
-        w_raw = w_raw[None, :, None]
-    elif w_raw.ndim == 2 and w_raw.shape == (n, ng):
-        w_raw = w_raw[:, :, None]
-    w = np.broadcast_to(w_raw, goal.shape) / float(sigma_m)
-    if not bool(np.isfinite(goal).all()) or not bool(np.isfinite(w).all()) or bool(np.any(w < 0.0)):
-        raise ValueError('Need finite goal_world_m and finite nonnegative weight')
-
-    scales = np.concatenate((
-        np.broadcast_to(_as_float_array('pos_m', pos_m), (3,)),
-        np.broadcast_to(_as_float_array('rot_rad', rot_rad), (3,)),
-        np.broadcast_to(_as_float_array('joint_rad', joint_rad), (len(ids),)),
-    ))
-    if not bool(np.isfinite(scales).all()) or bool(np.any(scales < 0.0)):
-        raise ValueError('pos_m, rot_rad, joint_rad must be finite and >= 0')
-
-    rot_base = Rotation.from_quat(q[:, [1, 2, 3, 0]])
-
-    def _pose_from_delta(x_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        p_new = p + x_vec[:, :3]
-        q_xyzw = (Rotation.from_rotvec(x_vec[:, 3:6]) * rot_base).as_quat()
-        q_wxyz = np.roll(q_xyzw, 1, axis=1)
-        q_wxyz[np.sum(q_wxyz * q, axis=1) < 0.0] *= -1.0
-        u_new = u.copy()
-        u_new[:, ids] += x_vec[:, 6:]
-        return p_new, q_wxyz, u_new
-
-    bounds: dict[int, tuple[float, float]] = {}
-    for ch in kin_api.chains:
-        if str(ch.get('side')) != str(side):
-            continue
-        for aid, lo_v, hi_v in zip(ch['actuator_ids'], ch['lower'], ch['upper']):
-            bounds[int(aid)] = (float(lo_v), float(hi_v))
-    lo_arr = np.asarray([bounds[int(aid)][0] for aid in ids], dtype=np.float64)
-    hi_arr = np.asarray([bounds[int(aid)][1] for aid in ids], dtype=np.float64)
-    margin = np.where((hi_arr - lo_arr) > (2.0 * _JOINT_BOUND_MARGIN_RAD), _JOINT_BOUND_MARGIN_RAD, 0.0)
-    low = np.minimum(0.0, lo_arr + margin - u[:, ids])
-    high = np.maximum(0.0, hi_arr - margin - u[:, ids])
-
-    x = np.zeros((n, m_dim), dtype=np.float64)
-    eye_m = np.eye(m_dim, dtype=np.float64)
-    for _ in range(int(iters)):
-        fk = kin_api.hand_fk(side, *_pose_from_delta(x), geom_ids, jac=True)
-        a_mat = (fk['jac'] * w[..., None]).reshape(n, -1, m_dim)
-        rhs = ((goal - fk['xyz']) * w).reshape(n, -1, 1) + a_mat @ x[..., None]
-        b_mat = a_mat * scales
-        bt = b_mat.swapaxes(1, 2)
-        z = np.linalg.solve(bt @ b_mat + eye_m, bt @ rhs)[..., 0] * scales
-        x += 0.75 * (z - x)
-        x[:, 6:] = np.clip(x[:, 6:], low, high)
-
-    if float(smooth_s) > 0.0 and n > 1:
-        dt_act = float(np.median(np.diff(np.asarray(dense['actual_time_s'], dtype=np.float64)[ix])))
-        if math.isfinite(dt_act) and dt_act > 0.0:
-            x = gaussian_filter1d(x, float(smooth_s) / dt_act, axis=0, mode='nearest')
-
-    t0, t1 = float(t_range[0]), float(t_range[1])
-    if float(ramp_s) > 0.0:
-        r = np.clip(np.minimum(t - t0, t1 - t) / float(ramp_s), 0.0, 1.0)
-        x *= (r**3 * (10.0 + r * (-15.0 + 6.0 * r)))[:, None]
-    x[:, 6:] = np.clip(x[:, 6:], low, high)
-
-    p_out, q_out, u_out = _pose_from_delta(x)
-    out_dense: dict[str, Any] = {
-        k: np.array(dense[k], copy=True)
-        for k in ('wrist_position_world_m', 'wrist_quaternion_wxyz', 'actuator_target', 'actual_time_s', 'reference_time_s')
-    }
-    out_dense['hand_order'] = list(dense['hand_order'])
-    if 'control_valid' in dense and dense['control_valid'] is not None:
-        out_dense['control_valid'] = np.array(dense['control_valid'], copy=True)
-    out_dense['wrist_position_world_m'][ix, h_idx] = p_out
-    turned = np.any(x[:, 3:6] != 0.0, axis=1)
-    out_dense['wrist_quaternion_wxyz'][ix[turned], h_idx] = q_out[turned]
-    out_dense['actuator_target'][ix] = u_out
-    result = ctx.from_dense(out_dense)
-    final_xyz = _sample_candidate_hand_window(ctx, kin_api, result, side, geom_ids, t_range)['xyz']
-    return result, dict(
-        t=t,
-        initial=samp['xyz'],
-        goal=goal,
-        final=final_xyz,
-        delta=x,
-        actuator_ids=ids,
     )
 
 
@@ -787,6 +831,7 @@ def compute_force_to_ctrl_delta(
     ctrl_target = u.copy()
     joint_torque_nm = np.empty((n, n_act), dtype=np.float64)
     clamped_torque_nm = np.empty((n, n_act), dtype=np.float64)
+    per_contact_torque_norm_nm = np.empty((n, nk), dtype=np.float64)
     force_saturated = np.zeros((n, n_act), dtype=bool)
     ctrl_saturated = np.zeros((n, n_act), dtype=bool)
 
@@ -807,7 +852,9 @@ def compute_force_to_ctrl_delta(
         for h in range(nk):
             j_buf.fill(0.0)
             mujoco.mj_jac(model, data, j_buf, None, pts[i, h], int(bids[h]))
-            tau_i += j_buf[:, dof].T @ fcs[i, h]
+            tau_h = j_buf[:, dof].T @ fcs[i, h]
+            per_contact_torque_norm_nm[i, h] = float(np.linalg.norm(tau_h))
+            tau_i += tau_h
         joint_torque_nm[i] = tau_i
 
         f_act_req = tau_i / gear
@@ -852,15 +899,203 @@ def compute_force_to_ctrl_delta(
         ctrl_target=ctrl_target,
         joint_torque_nm=joint_torque_nm,
         clamped_torque_nm=clamped_torque_nm,
+        per_contact_torque_norm_nm=per_contact_torque_norm_nm,
         force_saturated=force_saturated,
         ctrl_saturated=ctrl_saturated,
     )
+
+
+def resolve_wrist_site_actuators(
+    model: mujoco.MjModel,
+    body_id: int,
+    hand_meta: Mapping[str, Any] | None = None,
+) -> list[int]:
+    """Return the 6 site+refsite wrist compliance actuator IDs for ``body_id`` if present, else ``[]``."""
+    body = int(body_id)
+    raw_ids = (hand_meta or {}).get('wrist_actuator_ids') if isinstance(hand_meta, Mapping) else None
+    if isinstance(raw_ids, Sequence) and not isinstance(raw_ids, (str, bytes)) and len(raw_ids) == 6:
+        cand_ids = [int(a) for a in raw_ids]
+    else:
+        cand_ids = []
+        trn_site = int(mujoco.mjtTrn.mjTRN_SITE)
+        for aid in range(int(model.nu)):
+            if int(model.actuator_trntype[aid]) != trn_site:
+                continue
+            sid = int(model.actuator_trnid[aid, 0])
+            rid = int(model.actuator_trnid[aid, 1]) if model.actuator_trnid.shape[1] > 1 else -1
+            if sid < 0 or rid < 0:
+                continue
+            if int(model.site_bodyid[sid]) != body:
+                continue
+            ref_body = int(model.site_bodyid[rid])
+            if int(model.body_mocapid[ref_body]) < 0:
+                continue
+            cand_ids.append(int(aid))
+
+    if len(cand_ids) != 6 or len(set(cand_ids)) != 6:
+        return []
+
+    trn_site = int(mujoco.mjtTrn.mjTRN_SITE)
+    dyn_none = int(mujoco.mjtDyn.mjDYN_NONE)
+    bias_aff = int(mujoco.mjtBias.mjBIAS_AFFINE)
+    for aid in cand_ids:
+        if not (0 <= aid < int(model.nu)):
+            return []
+        if int(model.actuator_trntype[aid]) != trn_site:
+            return []
+        if int(model.actuator_dyntype[aid]) != dyn_none:
+            return []
+        if int(model.actuator_biastype[aid]) != bias_aff:
+            return []
+        if float(model.actuator_biasprm[aid, 1]) >= 0.0 or not math.isfinite(float(model.actuator_biasprm[aid, 1])):
+            return []
+        sid = int(model.actuator_trnid[aid, 0])
+        rid = int(model.actuator_trnid[aid, 1]) if model.actuator_trnid.shape[1] > 1 else -1
+        if sid < 0 or rid < 0:
+            return []
+        if int(model.site_bodyid[sid]) != body:
+            return []
+        ref_body = int(model.site_bodyid[rid])
+        if int(model.body_mocapid[ref_body]) < 0:
+            return []
+    return cand_ids
+
+
+def compute_wrist_compliance_feedforward(
+    model: mujoco.MjModel,
+    root_body_id: int,
+    root_jnt_id: int,
+    p_hand: np.ndarray,
+    q_hand: np.ndarray,
+    wrench_world_6: np.ndarray,
+    *,
+    hand_meta: Mapping[str, Any] | None = None,
+    max_pos_m: float = 0.03,
+    max_rot_rad: float = 0.25,
+) -> dict[str, Any]:
+    """Compute exact 6-DoF ``mjTRN_SITE`` wrist compliance feedforward and hardware-clamped achieved wrench."""
+    zero3 = np.zeros((3,), dtype=np.float64)
+    zero6 = np.zeros((6,), dtype=np.float64)
+    w_req = np.asarray(wrench_world_6, dtype=np.float64).reshape(6)
+    wrist_aids = resolve_wrist_site_actuators(model, int(root_body_id), hand_meta)
+    if len(wrist_aids) != 6:
+        return {
+            'applied': False,
+            'wrist_aids': [],
+            'dp_m': zero3,
+            'dr_rad': zero3,
+            'achieved_wrench_world': zero6,
+            'realization_ratio': 0.0,
+            'force_saturated': False,
+            'stroke_clamped': False,
+        }
+
+    d = mujoco.MjData(model)
+    qadr = int(model.jnt_qposadr[int(root_jnt_id)])
+    d.qpos[qadr : qadr + 3] = p_hand
+    d.qpos[qadr + 3 : qadr + 7] = q_hand
+    for aid in wrist_aids:
+        rid = int(model.actuator_trnid[int(aid), 1])
+        ref_body = int(model.site_bodyid[rid])
+        mid = int(model.body_mocapid[ref_body])
+        d.mocap_pos[mid] = p_hand
+        d.mocap_quat[mid] = q_hand
+    mujoco.mj_kinematics(model, d)
+
+    h_mat = np.zeros((6, 6), dtype=np.float64)
+    k_vec = np.zeros((6,), dtype=np.float64)
+    for col, aid in enumerate(wrist_aids):
+        a = int(aid)
+        sid = int(model.actuator_trnid[a, 0])
+        rid = int(model.actuator_trnid[a, 1])
+        rot_ref = np.asarray(d.site_xmat[rid], dtype=np.float64).reshape(3, 3)
+        r_site = np.asarray(d.site_xpos[sid], dtype=np.float64) - p_hand
+        gear = np.asarray(model.actuator_gear[a], dtype=np.float64)
+        g_f = rot_ref @ gear[:3]
+        g_t = rot_ref @ gear[3:] + np.cross(r_site, g_f)
+        h_mat[:3, col] = g_f
+        h_mat[3:, col] = g_t
+        k_vec[col] = -float(model.actuator_biasprm[a, 1])
+    k_world = (h_mat * k_vec[None, :]) @ h_mat.T
+    if not bool(np.isfinite(k_world).all()):
+        return {
+            'applied': False,
+            'wrist_aids': wrist_aids,
+            'dp_m': zero3,
+            'dr_rad': zero3,
+            'achieved_wrench_world': zero6,
+            'realization_ratio': 0.0,
+            'force_saturated': False,
+            'stroke_clamped': False,
+        }
+
+    try:
+        cond = float(np.linalg.cond(k_world))
+        delta_6 = np.linalg.solve(k_world, w_req) if (math.isfinite(cond) and cond < 1e10) else (np.linalg.pinv(k_world) @ w_req)
+    except np.linalg.LinAlgError:
+        delta_6 = np.linalg.pinv(k_world) @ w_req
+    if not bool(np.isfinite(delta_6).all()):
+        return {
+            'applied': False,
+            'wrist_aids': wrist_aids,
+            'dp_m': zero3,
+            'dr_rad': zero3,
+            'achieved_wrench_world': zero6,
+            'realization_ratio': 0.0,
+            'force_saturated': False,
+            'stroke_clamped': False,
+        }
+
+    f_req_unclamped = k_vec * (h_mat.T @ delta_6)
+    dp = delta_6[:3].copy()
+    dr = delta_6[3:].copy()
+    stroke_clamped = False
+    dp_n = float(np.linalg.norm(dp))
+    if dp_n > float(max_pos_m) and dp_n > 1e-12:
+        dp *= float(max_pos_m) / dp_n
+        stroke_clamped = True
+    dr_n = float(np.linalg.norm(dr))
+    if dr_n > float(max_rot_rad) and dr_n > 1e-12:
+        dr *= float(max_rot_rad) / dr_n
+        stroke_clamped = True
+
+    delta_clamped = np.concatenate([dp, dr])
+    f_after_stroke = k_vec * (h_mat.T @ delta_clamped)
+    f_ach = f_after_stroke.copy()
+    w_sat = False
+    for col, aid in enumerate(wrist_aids):
+        a = int(aid)
+        if bool(model.actuator_forcelimited[a]):
+            lo_f = float(model.actuator_forcerange[a, 0])
+            hi_f = float(model.actuator_forcerange[a, 1])
+            if f_req_unclamped[col] < lo_f - 1e-9 or f_req_unclamped[col] > hi_f + 1e-9:
+                w_sat = True
+            f_ach[col] = float(np.clip(f_after_stroke[col], lo_f, hi_f))
+
+    w_ach = h_mat @ f_ach
+    ratios: list[float] = []
+    for col in range(6):
+        if abs(float(f_req_unclamped[col])) > 1e-9:
+            ratios.append(max(0.0, min(1.0, float(f_ach[col]) / float(f_req_unclamped[col]))))
+    realization_ratio = min(ratios) if ratios else 1.0
+    return {
+        'applied': True,
+        'wrist_aids': wrist_aids,
+        'dp_m': dp,
+        'dr_rad': dr,
+        'achieved_wrench_world': w_ach,
+        'realization_ratio': float(realization_ratio),
+        'force_saturated': bool(w_sat),
+        'stroke_clamped': bool(stroke_clamped),
+    }
 
 
 __all__ = [
     'compute_force_to_ctrl_delta',
     'compute_hand_fk',
     'compute_hand_gaps',
-    'fit_hand_landmarks',
-    'scan_hand_gaps_along_reference',
+    'compute_wrist_compliance_feedforward',
+    'orient_geom_pair_distance',
+    'resolve_affine_position_servo_map',
+    'resolve_wrist_site_actuators',
 ]

@@ -211,6 +211,7 @@ def _build_incremental_failure_checker(
     spec: Mapping[str, Any],
     scene: Any,
     contact_bindings: Sequence[Mapping[str, Any]],
+    start_state: np.ndarray | None = None,
 ) -> Any:
     """Build a per-step predicate returning ``True`` on the first guaranteed hard contract failure."""
     from core.frozen.phase_interactions import (
@@ -293,6 +294,33 @@ def _build_incremental_failure_checker(
             airborne_spans.append((f"{ename}:{sp_idx}:{role}:{hand}", ei, hand, h_idx, float(c_lo), float(c_hi), grp_indices))
 
     enforced_bindings = [(bi, rel) for bi, rel in enumerate(contact_bindings) if rel.get("enforce")]
+    enforced_passive = [
+        (pb, int(pb["slot"]), float(pb["tolerance"]))
+        for pb in (spec.get("passive_joint_bindings") or ())
+        if pb.get("enforce", True)
+    ]
+    passive_prev_q: dict[str, float | None] = {str(pb["name"]): None for pb, _, _ in enforced_passive}
+    if enforced_passive and scene is not None and getattr(scene, "m", None) is not None:
+        import mujoco as _mj
+
+        d_init = _mj.MjData(scene.m)
+        if start_state is not None:
+            _mj.mj_setState(scene.m, d_init, np.asarray(start_state, dtype=np.float64), _mj.mjtState.mjSTATE_INTEGRATION)
+        elif getattr(scene, "reset", None) is not None:
+            _mj.mj_setState(scene.m, d_init, np.asarray(scene.reset, dtype=np.float64), _mj.mjtState.mjSTATE_INTEGRATION)
+        else:
+            _mj.mj_resetData(scene.m, d_init)
+        for pb, _, _ in enforced_passive:
+            qadr = pb.get("qposadr")
+            if qadr is not None and 0 <= int(qadr) < int(scene.m.nq):
+                q0_v = float(d_init.qpos[int(qadr)])
+                if math.isfinite(q0_v):
+                    passive_prev_q[str(pb["name"])] = q0_v
+    ref_passive_qpos = (
+        np.asarray(reference["reference_passive_qpos"], dtype=np.float64)
+        if enforced_passive and "reference_passive_qpos" in reference
+        else None
+    )
     geom_entity = contract.get("geom_entity") or ()
     geom_hand = contract.get("geom_hand") or ()
     geom_region = contract.get("geom_region") or ()
@@ -317,8 +345,17 @@ def _build_incremental_failure_checker(
         return p, q
 
     def _check_step(ti: int, row: Mapping[str, Any]) -> bool:
-        del ti
         obs = row.get("observation") or {}
+        if ti == 0:
+            if enforced_passive:
+                from core.sim.passive_joints import extract_passive_joint_state
+
+                for pb, _, _ in enforced_passive:
+                    jname = str(pb["name"])
+                    q0_obs, _ = extract_passive_joint_state(obs, pb, prev_q=passive_prev_q.get(jname))
+                    if math.isfinite(q0_obs):
+                        passive_prev_q[jname] = q0_obs
+            return False
         ref_t = float(row.get("reference_time_s", 0.0))
         act_t = float(obs.get("time_s", 0.0))
         if not (math.isfinite(ref_t) and math.isfinite(act_t)):
@@ -349,6 +386,19 @@ def _build_incremental_failure_checker(
             r_lim = stat_r if is_stat else dyn_r
             if (not math.isfinite(p_err)) or (not math.isfinite(r_err)) or p_err > p_lim or r_err > r_lim:
                 return True
+
+        if enforced_passive and ref_passive_qpos is not None:
+            from core.sim.passive_joints import extract_passive_joint_state
+
+            for pb, pslot, ptol in enforced_passive:
+                jname = str(pb["name"])
+                q_act_v, _ = extract_passive_joint_state(obs, pb, prev_q=passive_prev_q.get(jname))
+                if not math.isfinite(q_act_v):
+                    return True
+                passive_prev_q[jname] = q_act_v
+                q_ref_v = float(np.interp(ref_t, ref_times, ref_passive_qpos[:, pslot]))
+                if abs(q_act_v - q_ref_v) > ptol:
+                    return True
 
         contacts = obs.get("contacts")
         if contacts is None:
@@ -542,6 +592,7 @@ class NativeContractEvaluator:
                         spec=spec_pre,
                         scene=eff_scene,
                         contact_bindings=spec_pre.get("contact_bindings") or (),
+                        start_state=eff_state,
                     )
                 except Exception:
                     step_check_fn = None
@@ -560,6 +611,12 @@ class NativeContractEvaluator:
                 )
         except Exception as exc:
             fail_t = float(ref_t[0]) if ref_t.size > 0 else float(eff_win[0])
+            exc_msg = str(exc)
+            cond_id = "actuator_bounds"
+            if exc_msg.startswith("invalid_command:"):
+                parts = exc_msg.split(":", 2)
+                if len(parts) >= 2 and parts[1].strip():
+                    cond_id = parts[1].strip()
             return {
                 "trace_rows": [],
                 "qualified": False,
@@ -567,7 +624,7 @@ class NativeContractEvaluator:
                 "max_valid_time_s": fail_t,
                 "first_failure": {
                     "status": "invalid_command",
-                    "condition_id": "actuator_bounds",
+                    "condition_id": cond_id,
                     "reason": f"{type(exc).__name__}: {exc}",
                     "reference_time_s": round(fail_t, 6),
                 },
@@ -618,15 +675,34 @@ class NativeContractEvaluator:
             ref_times = [[float(s["reference_time_s"]) for s in trace_rows]]
             act_times = torch.as_tensor([[float(s["observation"]["time_s"]) for s in trace_rows]], device=dev, dtype=torch.float64)
             coupling_obs = native_observation(trace_rows, spec)
+            passive_bindings = spec.get("passive_joint_bindings") or []
+            eval_kwargs: dict[str, Any] = dict(
+                device=dev,
+                coupling_observation=coupling_obs,
+                actual_times=act_times,
+            )
+            if passive_bindings:
+                from core.sim.passive_joints import extract_passive_joint_state
+
+                prev_qs: list[float | None] = [None] * len(passive_bindings)
+                p_rows = []
+                for s in trace_rows:
+                    obs_s = s.get("observation")
+                    row_vals = []
+                    for bi, pb in enumerate(passive_bindings):
+                        qv, _ = extract_passive_joint_state(obs_s, pb, prev_q=prev_qs[bi])
+                        if math.isfinite(qv):
+                            prev_qs[bi] = qv
+                        row_vals.append(qv)
+                    p_rows.append(row_vals)
+                eval_kwargs["passive_joint_actual"] = torch.as_tensor([p_rows], device=dev, dtype=torch.float64)
 
             summaries, arrays = eval_tracking_contract(
                 poses,
                 spec,
                 ref_times,
                 loads,
-                device=dev,
-                coupling_observation=coupling_obs,
-                actual_times=act_times,
+                **eval_kwargs,
             )
             summary = summaries[0]
             raw_metrics = dict(summary.get("metrics") or {})

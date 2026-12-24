@@ -56,6 +56,14 @@ class NativeScene:
         self.hands = {side: (model.joint(row['free_joint']).id,
                             np.array([model.joint(name).qposadr[0] for name in row['joint_names']]))
                       for side, row in records.items()}
+        p_names = list(products.get('passive_joint_names') or ())
+        p_pos = products.get('passive_joint_positions')
+        if p_names and p_pos is not None:
+            self.passive_joint_qadr = np.array([int(model.jnt_qposadr[model.joint(n).id]) for n in p_names], dtype=int)
+            self.passive_joint_tracks = np.asarray(p_pos, dtype=float)
+        else:
+            self.passive_joint_qadr = np.zeros(0, dtype=int)
+            self.passive_joint_tracks = None
         self.object_joints = {}
         self.owners, self.by_entity = {}, {}
         for name, body in self.bodies.items():
@@ -231,18 +239,28 @@ class NativeScene:
                  for side, hand in self.products['hands'].items()}
         objects = {name: interpolate_pose(self.clock, clock, self.object_tracks[name])
                    for name in self.object_joints}
-        return hands, objects
+        if self.passive_joint_tracks is not None and len(self.passive_joint_qadr):
+            passive = interpolate(self.clock, clock, self.passive_joint_tracks)
+        else:
+            passive = None
+        return hands, objects, passive
 
     def pose(self, index, tracks):
         import mujoco
 
-        hands, objects = tracks
+        if len(tracks) == 3:
+            hands, objects, passive = tracks
+        else:
+            hands, objects = tracks
+            passive = None
         for side, (joint, addresses) in self.hands.items():
             pose, q = hands[side]
             set_free(self.model, self.data, joint, pose[index], native=True)
             self.data.qpos[addresses] = q[index]
         for name, joint in self.object_joints.items():
             set_free(self.model, self.data, joint, objects[name][index], native=True)
+        if passive is not None and len(self.passive_joint_qadr):
+            self.data.qpos[self.passive_joint_qadr] = passive[index]
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_comPos(self.model, self.data)
         mujoco.mj_collision(self.model, self.data)

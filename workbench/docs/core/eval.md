@@ -41,7 +41,7 @@ prev = ctx.load_batch(br.batch_ref)
 base = ctx.base()
 side = ctx.meta["opening_summary"]["hand_chains"][0]["side"]
 cands = [base] + [
-    base.translate(side, [0.0, 0.0, dz], t_range=(t0, t1), ramp_s=0.05)
+    base.edit_window((t0, t1), ramp_s=0.05, wrist_delta={side: [0.0, 0.0, dz]})
     for dz in (-0.008, -0.004, 0.004, 0.008)
 ]
 br = ctx.eval_native(cands, window_s=(t0, t1), stop_on_failure=True)

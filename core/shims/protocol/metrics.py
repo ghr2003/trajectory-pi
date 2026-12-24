@@ -17,6 +17,9 @@ ROWS = {
     ("object", "angular_velocity_world"): (["rad/s"],),
     ("estimated", "angular_velocity_world"): (["rad/s"],),
     ("control", "tracking_error"): (["rad"],),
+    ("joint", "position_error"): (["rad", "m"],),
+    ("joint", "position"): (["rad", "m"],),
+    ("joint", "velocity"): (["rad/s", "m/s"],),
     ("events", "time_gap"): (["actual_s", "reference_s"],),
 }
 

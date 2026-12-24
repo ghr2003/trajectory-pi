@@ -20,6 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   DEFAULT_PILOT_BUDGET,
+  isTransientLlmError,
   normalizeBudget,
   resolvePauseOnIncompleteUsage,
   runComputeCli,
@@ -34,6 +35,14 @@ import {
   computeNormalizedPlanDigest,
   expandPlannedCaseSpecs,
 } from './research_eval_identity.mjs';
+import {
+  DEFAULT_EVAL_CONSECUTIVE_OUTAGE_THRESHOLD,
+  formatEvalAttemptId,
+  isEvalOutageAbortError,
+  isTransientLlmOutageError,
+  resolveResearchLlmRetryPolicy,
+} from './research_retry_policy.mjs';
+import { DEFAULT_SOLVE_VISUAL_CHECK_POLICY, normalizeSolveVisualCheckPolicy } from './research_solve_visual_check.mjs';
 
 function canonicalSha256(obj) {
   const sortObj = v => {
@@ -112,10 +121,90 @@ function defaultLoopState() {
     consumed_event_ids: [],
     active_research_session_id: null,
     research_run_seq: 0,
+    consecutive_gate_rejections: 0,
+    aborted_outage_eval_ids: {},
     in_flight: null,
     last_status: 'init',
     last_updated_at: null,
   };
+}
+
+function normalizeMaxConsecutiveGateRetries(raw) {
+  if (raw === undefined || raw === null) return 1;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0) {
+    throw new Error(`Invalid max_consecutive_gate_retries: expected non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  return raw;
+}
+
+function settleResearchSnapshotGateOutcome({
+  computeCfg,
+  labRoot,
+  sessionId,
+  runSeq,
+  snap,
+  summary = '',
+  executedModelCalls = 0,
+  loopState,
+  maxGateRetries = 1,
+  checkExistingRegistry = false,
+}) {
+  if (executedModelCalls <= 0 || !snap || typeof snap !== 'object') {
+    return { registeredSnapshotId: null, gateFeedbackEmitted: false };
+  }
+  if (snap.gate_passed && snap.freeze_wave_dir && snap.has_method_deliverable) {
+    const sid = formatSnapshotId(sessionId, snap.freeze_wave_tag || `w${runSeq || 1}`);
+    let shouldRegister = true;
+    if (checkExistingRegistry) {
+      const curNow = runComputeCli(computeCfg, ['loop-cursor', '--root', labRoot]);
+      if (curNow?.snapshot_registry?.[sid]) shouldRegister = false;
+    }
+    if (shouldRegister) {
+      runComputeCli(computeCfg, [
+        'loop-register-snapshot',
+        '--root', labRoot,
+        '--snapshot-id', sid,
+        '--freeze-dir', String(snap.freeze_wave_dir),
+        '--summary', String(summary || ''),
+      ]);
+    }
+    loopState.consecutive_gate_rejections = 0;
+    return { registeredSnapshotId: sid, gateFeedbackEmitted: false };
+  }
+  const viols = Array.isArray(snap.gate_violations) ? snap.gate_violations.filter(v => String(v || '').trim()) : [];
+  if (snap.gate_passed === false && snap.freeze_wave_dir && viols.length > 0) {
+    const priorRejects = Math.max(0, Number(loopState.consecutive_gate_rejections || 0));
+    if (priorRejects < maxGateRetries) {
+      const failedSid = formatSnapshotId(sessionId, snap.freeze_wave_tag || `w${runSeq || 1}`);
+      runComputeCli(computeCfg, [
+        'loop-gate-feedback',
+        '--root', labRoot,
+        '--snapshot-id', failedSid,
+        '--freeze-dir', String(snap.freeze_wave_dir),
+      ]);
+      loopState.consecutive_gate_rejections = priorRejects + 1;
+      return { registeredSnapshotId: null, gateFeedbackEmitted: true };
+    }
+    return { registeredSnapshotId: null, gateFeedbackEmitted: false };
+  }
+  loopState.consecutive_gate_rejections = 0;
+  return { registeredSnapshotId: null, gateFeedbackEmitted: false };
+}
+
+function recordAbortedOutageEval(loopState, pairKey, evalId) {
+  const pk = String(pairKey || '').trim();
+  const eid = String(evalId || '').trim();
+  if (!pk || !eid) return;
+  if (!loopState.aborted_outage_eval_ids || typeof loopState.aborted_outage_eval_ids !== 'object') {
+    loopState.aborted_outage_eval_ids = {};
+  }
+  const existing = Array.isArray(loopState.aborted_outage_eval_ids[pk])
+    ? loopState.aborted_outage_eval_ids[pk].map(String)
+    : [];
+  if (!existing.includes(eid)) {
+    existing.push(eid);
+  }
+  loopState.aborted_outage_eval_ids[pk] = existing;
 }
 
 export function sumEvalSummaryCost(evalSummary) {
@@ -454,6 +543,7 @@ function computePairKey({
   solveBudget = null,
   llmConfig = null,
   protocolDigest = '',
+  solveVisualCheck = null,
 }) {
   return computeNormalizedPlanDigest({
     snapshotId,
@@ -465,13 +555,14 @@ function computePairKey({
     solveBudget,
     llmConfig,
     protocolDigest,
+    solveVisualCheck,
   });
 }
 
-function isResearchReadableDevFeedback(ev) {
+function isResearchReadableLoopFeedback(ev) {
   if (!ev || ev.kind !== 'feedback') return false;
   const sc = String(ev.scope || '').trim().toLowerCase();
-  if (sc !== 'dev_handoff' && sc !== 'same_clip_handoff_check') return false;
+  if (sc !== 'dev_handoff' && sc !== 'same_clip_handoff_check' && sc !== 'blind_val_loop') return false;
   return typeof ev.sandbox_feedback_md === 'string' && ev.sandbox_feedback_md.startsWith('feedback/loop_feedback/');
 }
 
@@ -482,11 +573,21 @@ function buildAuditNotesFromEvents(newEvents) {
       const obsPath = ev.sandbox_observation_md ? ` read_file=${ev.sandbox_observation_md}` : '';
       notes.push(`[Loop Observation ${ev.event_id}] ${ev.summary || ''}${obsPath}`);
     } else if (ev.kind === 'feedback') {
-      // Hard P0-2 guard: NEVER leak sealed_formal verdicts, usage stats, or host paths into Researcher prompt!
-      if (!isResearchReadableDevFeedback(ev)) {
+      // Hard P0-2 guard: NEVER leak sealed_formal / unseen_video_transfer verdicts, usage stats, or host paths into Researcher prompt!
+      if (!isResearchReadableLoopFeedback(ev)) {
         continue;
       }
       const us = ev.usage_summary || {};
+      const sc = String(ev.scope || '').trim().toLowerCase();
+      if (sc === 'blind_val_loop') {
+        const agg = ev.blind_aggregate_summary && typeof ev.blind_aggregate_summary === 'object'
+          ? ev.blind_aggregate_summary
+          : {};
+        notes.push(
+          `[Blind Val Aggregate Feedback ${ev.event_id}] snapshot=${ev.snapshot_id} eval_id=${ev.eval_id} scope=blind_val_loop verdict=${ev.verdict} n_blind_cases=${agg.n_blind_cases ?? 'unknown'} n_regressions=${agg.n_regressions ?? ev.n_regressions ?? 0} mean_turns_A=${agg.mean_turns_A ?? 'n/a'} mean_turns_B=${agg.mean_turns_B ?? 'n/a'} turns_delta=${agg.mean_turns_delta ?? 'n/a'} llm_wait_delta_s=${agg.mean_llm_wait_s_delta ?? 'n/a'} read=${us.any_B_read} called=${us.any_B_imported_or_called} benefited=${us.any_B_benefited} arm_B_phys_fails=${JSON.stringify(agg.arm_B_physics_failure_conditions || {})} arm_B_vis=${JSON.stringify(agg.arm_B_visual_verdicts || {})} read_file=${ev.sandbox_feedback_md}`,
+        );
+        continue;
+      }
       const briefs = Array.isArray(ev.per_case_briefs) && ev.per_case_briefs.length > 0
         ? ' cases=' + ev.per_case_briefs
             .map(b => `${b.case_id}:${b.outcome}(A=${b.A_max_valid_time_s}s,B=${b.B_max_valid_time_s}s,read=${b.B_read},called=${b.B_called},errs=${b.B_errors},reason=${b.B_unused_or_call_reason})`)
@@ -572,6 +673,10 @@ export async function stepResearchLoopOnce(
   const remotePausePath = `${labRoot}/loop/PAUSE`;
 
   const loopState = { ...defaultLoopState(), ...readJsonOr(statePath, {}) };
+  const maxGateRetries = normalizeMaxConsecutiveGateRetries(config.max_consecutive_gate_retries);
+  if (!loopState.aborted_outage_eval_ids || typeof loopState.aborted_outage_eval_ids !== 'object') {
+    loopState.aborted_outage_eval_ids = {};
+  }
   const ledger = { ...defaultLedger(), ...readJsonOr(ledgerPath, {}) };
   if (!ledger.settled_task_ids || typeof ledger.settled_task_ids !== 'object') {
     ledger.settled_task_ids = {};
@@ -620,6 +725,51 @@ export async function stepResearchLoopOnce(
         writeJsonAtomic(statePath, loopState);
         return { status: 'reconciled', reconciled_task: inf.task_id, dispatched: null, ledger, loop_state: loopState };
       }
+      const abortPath = `${inf.eval_root}/EVAL_OUTAGE_ABORT.json`;
+      const abortDoc = remoteOrLocalReadJson(computeCfg, abortPath);
+      const abortEvalId = String(abortDoc?.eval_id || '');
+      const abortPairKey = String(abortDoc?.pair_key || '');
+      const abortSnapId = String(abortDoc?.snapshot_id || '');
+      const abortSessionCosts = (
+        abortDoc?.session_costs
+        && typeof abortDoc.session_costs === 'object'
+        && !Array.isArray(abortDoc.session_costs)
+      )
+        ? abortDoc.session_costs
+        : null;
+      const validAbortCellEntries = abortSessionCosts
+        ? Object.values(abortSessionCosts).filter(
+            c => c && typeof c === 'object' && !Array.isArray(c) && Number(c.model_calls || 0) > 0,
+          )
+        : [];
+      const abortIdentityValid = Boolean(
+        abortDoc
+        && abortDoc.schema === 'trajectory.research_eval_outage_abort.v1'
+        && abortEvalId
+        && abortEvalId === String(inf.eval_id || '')
+        && (!inf.pair_key || abortPairKey === String(inf.pair_key))
+        && (!inf.snapshot_id || abortSnapId === String(inf.snapshot_id))
+        && Number.isInteger(abortDoc.consecutive_transient_outages)
+        && abortDoc.consecutive_transient_outages >= DEFAULT_EVAL_CONSECUTIVE_OUTAGE_THRESHOLD
+        && validAbortCellEntries.length >= DEFAULT_EVAL_CONSECUTIVE_OUTAGE_THRESHOLD,
+      );
+      if (abortIdentityValid) {
+        settleLedgerOnce(
+          ledger,
+          `${inf.task_id}__outage_${abortEvalId}`,
+          'eval_aborted_outage',
+          sumEvalSummaryCost(abortDoc),
+        );
+        if (abortPairKey && abortEvalId) {
+          recordAbortedOutageEval(loopState, abortPairKey, abortEvalId);
+        }
+        loopState.in_flight = null;
+        loopState.last_status = 'reconciled_eval_outage';
+        loopState.last_updated_at = new Date().toISOString();
+        writeJsonAtomic(ledgerPath, ledger);
+        writeJsonAtomic(statePath, loopState);
+        return { status: 'reconciled', reconciled_task: inf.task_id, dispatched: null, ledger, loop_state: loopState };
+      }
     } else if (inf.kind === 'research' && inf.session_id) {
       const sumPath = inf.expected_summary_path || `${labRoot}/OPEN_RESEARCH_SUMMARY.json`;
       const resSum = remoteOrLocalReadJson(computeCfg, sumPath);
@@ -631,26 +781,18 @@ export async function stepResearchLoopOnce(
       ) {
         const deltaCost = extractResearchCostDelta(resSum, inf.prev_session_cost || null);
         const snap = resSum.freeze_snapshot;
-        let regSid = null;
-        if (
-          Number(deltaCost.model_calls || 0) > 0
-          && snap
-          && snap.gate_passed
-          && snap.freeze_wave_dir
-          && snap.has_method_deliverable
-        ) {
-          regSid = formatSnapshotId(inf.session_id, snap.freeze_wave_tag || `w${inf.research_run_seq || 1}`);
-          const curNow = runComputeCli(computeCfg, ['loop-cursor', '--root', labRoot]);
-          if (!curNow?.snapshot_registry?.[regSid]) {
-            runComputeCli(computeCfg, [
-              'loop-register-snapshot',
-              '--root', labRoot,
-              '--snapshot-id', regSid,
-              '--freeze-dir', String(snap.freeze_wave_dir),
-              '--summary', String(resSum.research_stop_summary || ''),
-            ]);
-          }
-        }
+        const { registeredSnapshotId: regSid, gateFeedbackEmitted: recGateFb } = settleResearchSnapshotGateOutcome({
+          computeCfg,
+          labRoot,
+          sessionId: inf.session_id,
+          runSeq: inf.research_run_seq || 1,
+          snap,
+          summary: String(resSum.research_stop_summary || ''),
+          executedModelCalls: Number(deltaCost.model_calls || 0),
+          loopState,
+          maxGateRetries,
+          checkExistingRegistry: true,
+        });
         const didWorkRec = Number(deltaCost.model_calls || 0) > 0
           || Number(deltaCost.total_tokens || 0) > 0
           || Number(deltaCost.controlled_steps || 0) > 0;
@@ -672,7 +814,15 @@ export async function stepResearchLoopOnce(
         loopState.last_updated_at = new Date().toISOString();
         writeJsonAtomic(ledgerPath, ledger);
         writeJsonAtomic(statePath, loopState);
-        return { status: 'reconciled', reconciled_task: inf.task_id, dispatched: null, ledger, loop_state: loopState };
+        return {
+          status: 'reconciled',
+          reconciled_task: inf.task_id,
+          dispatched: null,
+          registered_snapshot_id: regSid,
+          gate_feedback_emitted: recGateFb,
+          ledger,
+          loop_state: loopState,
+        };
       }
     }
     // Ambiguous in-flight without verifiable receipt -> pause cleanly, NEVER double-bill!
@@ -688,8 +838,11 @@ export async function stepResearchLoopOnce(
     };
   }
 
-  // 2.5) Fail-fast scope validation AFTER pause & in_flight reconcile, BEFORE any loop-observe side effects or model calls!
-  const evalScope = validatePairReportScope(config.scope || 'same_clip_handoff_check', { allowedRoles: ['dev'] });
+  // 2.5) Fail-fast scope & retry-policy validation AFTER pause & in_flight reconcile, BEFORE any loop-observe side effects or model calls!
+  const rawLoopScope = String(config.scope || 'same_clip_handoff_check').trim();
+  const isBlindValScope = rawLoopScope === 'blind_val_loop';
+  const evalScope = validatePairReportScope(rawLoopScope, { allowedRoles: isBlindValScope ? ['blind_val'] : ['dev'] });
+  resolveResearchLlmRetryPolicy(config.llm);
 
   // 3) Sync new Pass 2 observations (idempotent: duplicate identical observations never re-emit!)
   const runDirs = Array.isArray(config.pass2_run_dirs) ? config.pass2_run_dirs : [];
@@ -728,7 +881,7 @@ export async function stepResearchLoopOnce(
     ? [...new Set(config.eval_case_specs.map(c => String(c.case_id)))]
     : (Array.isArray(config.eval_case_ids) && config.eval_case_ids.length > 0
         ? config.eval_case_ids.map(String)
-        : Object.keys(config.dev_cases || {}));
+        : Object.keys((isBlindValScope ? config.blind_val_cases : config.dev_cases) || {}));
   const evaluatedPairs = cursor.evaluated_pairs || {};
   const snapReg = cursor.snapshot_registry || {};
   let blockedKindReason = null;
@@ -750,9 +903,10 @@ export async function stepResearchLoopOnce(
         : evalCaseIds.map((cid, i) => ({ case_id: cid, seed: Number(config.case_seeds?.[cid] ?? i) }));
       const baseExpandedSpecs = expandPlannedCaseSpecs(rawPlanSpecs);
       const uniqueEvalCaseIds = [...new Set(baseExpandedSpecs.map(c => c.case_id))];
-      // P0-F + P1-2 fix: resolve authorized dev cases & bind contract/state digests BEFORE computing pairKey or writing in_flight!
+      // P0-F + P1-2 fix: resolve authorized cases (blind_val vs dev) & bind contract/state digests BEFORE computing pairKey or writing in_flight!
       if (resolvedPreCasesCache === null) {
-        resolvedPreCasesCache = runComputeCli(computeCfg, ['resolve-dev-cases', '--root', labRoot, '--cases', ...uniqueEvalCaseIds]);
+        const loopResolverCmd = isBlindValScope ? 'resolve-blind-val-cases' : 'resolve-dev-cases';
+        resolvedPreCasesCache = runComputeCli(computeCfg, [loopResolverCmd, '--root', labRoot, '--cases', ...uniqueEvalCaseIds]);
       }
       const preCases = resolvedPreCasesCache;
       const expandedSpecs = baseExpandedSpecs.map(spec => {
@@ -765,6 +919,9 @@ export async function stepResearchLoopOnce(
           evaluation_contract_canonical_sha256: pc.evaluation_contract_canonical_sha256 || null,
         };
       });
+      const normSvcForKey = normalizeSolveVisualCheckPolicy(
+        (isOffline || Boolean(config.skip_visual)) ? false : config.solve_visual_check,
+      );
       const pairKey = computePairKey({
         snapshotId: sid,
         caseSpecs: expandedSpecs,
@@ -774,6 +931,7 @@ export async function stepResearchLoopOnce(
         solveBudget: baseSolveBudget,
         llmConfig: config.llm || null,
         protocolDigest: cursor.protocol_digest || '',
+        solveVisualCheck: normSvcForKey,
       });
       if (evaluatedPairs[pairKey]) {
         continue;
@@ -802,7 +960,10 @@ export async function stepResearchLoopOnce(
         return { status: 'budget_exhausted', reason: 'budget_insufficient_for_eval', dispatched: null, ledger, loop_state: loopState };
       }
 
-      const evalId = `eval_${sid}_${pairKey.slice(0, 10)}`.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 96);
+      const priorOutageAttempts = Array.isArray(loopState.aborted_outage_eval_ids?.[pairKey])
+        ? loopState.aborted_outage_eval_ids[pairKey].length
+        : 0;
+      const evalId = formatEvalAttemptId(sid, pairKey, priorOutageAttempts);
       const taskId = `task_eval_${evalId}`;
       const evalRoot = `${labRoot}/eval/${evalId}`;
       const expectedTx = {};
@@ -830,29 +991,56 @@ export async function stepResearchLoopOnce(
 
       const shouldDeferFeedback = crashHook === 'before_feedback_write';
       const linkedResearchCost = resolveSnapshotResearchCost(ledger, sid);
-      const evalOut = await runResearchOrchestrator(
-        {
-          ...config,
-          local_state_dir: localArtRoot,
-          budget: { ...(config.budget || {}), solve: clampedSolveBudget },
-          snapshot_id: sid,
-          eval_id: evalId,
-          pair_key: pairKey,
-          eval_case_ids: evalCaseIds,
-          scope: evalScope,
-          research_cost: linkedResearchCost,
-          emit_feedback: !shouldDeferFeedback,
-          offline: isOffline,
-        },
-        {
-          mode: 'eval-snapshot',
-          snapshotId: sid,
-          evalId,
-          offline: isOffline,
-          llmFn: evalLlmFn || llmFn,
-          visualLlmFn,
-        },
-      );
+      let evalOut;
+      try {
+        evalOut = await runResearchOrchestrator(
+          {
+            ...config,
+            local_state_dir: localArtRoot,
+            budget: { ...(config.budget || {}), solve: clampedSolveBudget },
+            snapshot_id: sid,
+            eval_id: evalId,
+            pair_key: pairKey,
+            eval_case_ids: evalCaseIds,
+            scope: evalScope,
+            research_cost: linkedResearchCost,
+            emit_feedback: !shouldDeferFeedback,
+            offline: isOffline,
+          },
+          {
+            mode: 'eval-snapshot',
+            snapshotId: sid,
+            evalId,
+            offline: isOffline,
+            llmFn: evalLlmFn || llmFn,
+            visualLlmFn,
+          },
+        );
+      } catch (evalErr) {
+        if (isEvalOutageAbortError(evalErr)) {
+          settleLedgerOnce(
+            ledger,
+            `${taskId}__outage_${evalId}`,
+            'eval_aborted_outage',
+            sumEvalSummaryCost(evalErr.partial_eval_summary),
+          );
+          recordAbortedOutageEval(loopState, pairKey, evalId);
+          loopState.in_flight = null;
+          loopState.last_status = 'paused_infra_outage';
+          loopState.last_updated_at = new Date().toISOString();
+          writeJsonAtomic(ledgerPath, ledger);
+          writeJsonAtomic(statePath, loopState);
+          return {
+            status: 'paused_infra_outage',
+            reason: String(evalErr.message || 'eval_infra_outage'),
+            aborted_eval_id: evalId,
+            dispatched: null,
+            ledger,
+            loop_state: loopState,
+          };
+        }
+        throw evalErr;
+      }
 
       if (crashHook === 'before_feedback_write' || crashHook === 'after_feedback_write') {
         throw new Error(`Simulated crash at hook=${crashHook} for ${taskId}`);
@@ -877,13 +1065,13 @@ export async function stepResearchLoopOnce(
     }
   }
 
-  // 7) Priority 2: Dispatch research session if there are unconsumed dev observation or dev feedback events (NEVER sealed_formal! P0-2)
+  // 7) Priority 2: Dispatch research session if there are unconsumed observation or loop-readable feedback events (NEVER sealed_formal/unseen_video_transfer! P0-2)
   const consumed = new Set(Array.isArray(loopState.consumed_event_ids) ? loopState.consumed_event_ids : []);
   const pendingInputs = [
     ...(cursor.observations || []).map(o => ({ ...o, kind: 'observation' })),
     ...(cursor.feedbacks || [])
       .map(f => ({ ...f, kind: 'feedback' }))
-      .filter(f => isResearchReadableDevFeedback(f)),
+      .filter(f => isResearchReadableLoopFeedback(f)),
   ].filter(ev => ev.event_id && !consumed.has(ev.event_id));
 
   if (pendingInputs.length > 0) {
@@ -935,6 +1123,7 @@ export async function stepResearchLoopOnce(
             max_total_images: Math.max(0, Number(prevCost.images_delivered || 0)) + clampedWaveBudget.max_total_images,
             wall_timeout_s: Number((Math.max(0, Number(prevCost.wall_s || 0)) + clampedWaveBudget.wall_timeout_s).toFixed(3)),
             cpu_timeout_s: Number((Math.max(0, Number(prevCost.cpu_s || 0)) + clampedWaveBudget.cpu_timeout_s).toFixed(3)),
+            allow_sublinear_cpu_budget: true,
           }
         : clampedWaveBudget;
 
@@ -960,24 +1149,56 @@ export async function stepResearchLoopOnce(
       };
       writeJsonAtomic(statePath, loopState);
 
-      const resOut = await runResearchOrchestrator(
-        {
-          ...config,
-          local_state_dir: localArtRoot,
-          budget: { ...(config.budget || {}), research: effectiveResearchBudget },
-          session_id: effSessionId,
-          prior_audit_notes: auditNotes,
-          offline: isOffline,
-        },
-        {
-          mode: 'open-research',
-          resume: shouldResume,
-          waveHandoff: shouldWaveHandoff,
-          offline: isOffline,
-          llmFn,
-          sourceFn,
-        },
-      );
+      let resOut;
+      try {
+        resOut = await runResearchOrchestrator(
+          {
+            ...config,
+            local_state_dir: localArtRoot,
+            budget: { ...(config.budget || {}), research: effectiveResearchBudget },
+            session_id: effSessionId,
+            prior_audit_notes: auditNotes,
+            eval_scope: evalScope,
+            blind_val_count: isBlindValScope ? evalCaseIds.length : 0,
+            offline: isOffline,
+          },
+          {
+            mode: 'open-research',
+            resume: shouldResume,
+            waveHandoff: shouldWaveHandoff,
+            offline: isOffline,
+            llmFn,
+            sourceFn,
+          },
+        );
+      } catch (resErr) {
+        const isTurnZeroTransientOutage = Boolean(
+          isTransientLlmOutageError(resErr, isTransientLlmError)
+          && Number(resErr.wave_cost?.turns_executed ?? -1) === 0,
+        );
+        if (isTurnZeroTransientOutage) {
+          const priorOutageCount = Object.keys(ledger.settled_task_ids)
+            .filter(k => k.startsWith(`${taskId}__outage_`))
+            .length;
+          const outageKey = `${taskId}__outage_${priorOutageCount + 1}`;
+          const deltaOutage = extractResearchCostDelta({ research_wave_cost: resErr.wave_cost }, prevCost);
+          settleLedgerOnce(ledger, outageKey, 'research_aborted_outage', deltaOutage);
+          loopState.in_flight = null;
+          loopState.last_status = 'paused_infra_outage';
+          loopState.last_updated_at = new Date().toISOString();
+          writeJsonAtomic(ledgerPath, ledger);
+          writeJsonAtomic(statePath, loopState);
+          return {
+            status: 'paused_infra_outage',
+            reason: String(resErr.message || 'research_infra_outage'),
+            dispatched: null,
+            consumed_event_ids: [],
+            ledger,
+            loop_state: loopState,
+          };
+        }
+        throw resErr;
+      }
 
       if (crashHook === 'after_research_run') {
         throw new Error(`Simulated crash at hook=after_research_run for ${taskId}`);
@@ -987,17 +1208,18 @@ export async function stepResearchLoopOnce(
       const executedModelCalls = Number(deltaCost.model_calls || 0);
 
       const snap = resOut?.pilot_summary?.freeze_snapshot;
-      let registeredSnapId = null;
-      if (executedModelCalls > 0 && snap && snap.gate_passed && snap.freeze_wave_dir && snap.has_method_deliverable) {
-        registeredSnapId = formatSnapshotId(effSessionId, snap.freeze_wave_tag || `w${nextSeq}`);
-        runComputeCli(computeCfg, [
-          'loop-register-snapshot',
-          '--root', labRoot,
-          '--snapshot-id', registeredSnapId,
-          '--freeze-dir', String(snap.freeze_wave_dir),
-          '--summary', String(resOut?.pilot_summary?.research_stop_summary || ''),
-        ]);
-      }
+      const { registeredSnapshotId: registeredSnapId, gateFeedbackEmitted } = settleResearchSnapshotGateOutcome({
+        computeCfg,
+        labRoot,
+        sessionId: effSessionId,
+        runSeq: nextSeq,
+        snap,
+        summary: String(resOut?.pilot_summary?.research_stop_summary || ''),
+        executedModelCalls,
+        loopState,
+        maxGateRetries,
+        checkExistingRegistry: false,
+      });
 
       const didWork = executedModelCalls > 0 || Number(deltaCost.total_tokens || 0) > 0 || Number(deltaCost.controlled_steps || 0) > 0;
       if (didWork) {
@@ -1029,6 +1251,7 @@ export async function stepResearchLoopOnce(
         session_id: effSessionId,
         session_replaced: sessionReplaced,
         registered_snapshot_id: registeredSnapId,
+        gate_feedback_emitted: gateFeedbackEmitted,
         consumed_event_ids: executedModelCalls > 0 ? inputIds : [],
         audit_notes_passed: auditNotes,
         result: resOut,
@@ -1074,15 +1297,38 @@ async function main() {
     options: {
       config: { type: 'string' },
       'max-ticks': { type: 'string', default: '6' },
+      'solve-visual-check': { type: 'boolean' },
+      'solve-visual-max-checks': { type: 'string' },
       offline: { type: 'boolean', default: false },
     },
     strict: true,
     allowPositionals: false,
   });
   if (!values.config) {
-    throw new Error('Usage: node pi/research_loop.mjs --config <LOOP_CONFIG.json> [--max-ticks <N>] [--offline]');
+    throw new Error(
+      'Usage: node pi/research_loop.mjs --config <LOOP_CONFIG.json> [--max-ticks <N>] [--solve-visual-check] [--solve-visual-max-checks <N>] [--offline]',
+    );
   }
   const cfg = JSON.parse(readFileSync(resolve(String(values.config)), 'utf8'));
+  if (values['solve-visual-check'] !== undefined || values['solve-visual-max-checks'] !== undefined) {
+    const basePol = normalizeSolveVisualCheckPolicy(cfg.solve_visual_check);
+    const hasExplicitMax = values['solve-visual-max-checks'] !== undefined;
+    let maxChk = basePol.max_checks;
+    if (hasExplicitMax) {
+      const rawMaxStr = String(values['solve-visual-max-checks']).trim();
+      if (!rawMaxStr) {
+        throw new Error('Invalid --solve-visual-max-checks: empty value');
+      }
+      maxChk = Number(rawMaxStr);
+    } else if (values['solve-visual-check'] === true && maxChk <= 0) {
+      maxChk = DEFAULT_SOLVE_VISUAL_CHECK_POLICY.max_checks;
+    }
+    cfg.solve_visual_check = normalizeSolveVisualCheckPolicy({
+      ...basePol,
+      enabled: values['solve-visual-check'] !== undefined ? Boolean(values['solve-visual-check']) : true,
+      max_checks: maxChk,
+    });
+  }
   const out = await runResearchLoop(cfg, {
     maxTicks: Number(values['max-ticks'] || 6),
     offline: Boolean(values.offline),

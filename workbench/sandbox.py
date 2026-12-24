@@ -33,28 +33,35 @@ ALLOWED_IMPORTS = frozenset({
     'workbench.kinematics_math',
 })
 
-ALLOWED_EXTENSION_WORKBENCH_IMPORTS = frozenset({
-    'workbench.candidate',
-    'workbench.kinematics_math',
-    'workbench.kin_api',
-    'workbench._kin_comotion',
-    'workbench._kin_hand_geom',
-    'workbench._stability_diag',
-    'workbench._meta_cards',
-    'workbench.contact_diff',
-    'hardware.arm_hand_kinematics',
-})
-
-_ALLOWED_EXTENSION_WB_REL_NAMES = frozenset({
+# Single Source of Truth (SSOT) for pure-kinematics / analysis workbench submodules
+# permitted across sandboxed extensions (`ctx.ext`), research worker (`_worker.py`), and snapshot gates (`snapshot.py`).
+ALLOWED_WORKBENCH_SUBMODULE_NAMES = frozenset({
     'candidate',
     'kinematics_math',
     'kin_api',
     '_kin_comotion',
     '_kin_hand_geom',
+    '_kin_contact_ik',
+    '_kin_contact_bridge',
+    '_kin_span_compiler',
+    '_kin_articulated',
+    '_kin_articulated_core',
+    '_kin_articulated_drive',
+    '_kin_articulated_inspect',
+    '_kin_axial_gait',
+    '_kin_polish',
+    '_kin_ilc',
     '_stability_diag',
     '_meta_cards',
     'contact_diff',
 })
+
+ALLOWED_EXTENSION_WORKBENCH_IMPORTS = frozenset(
+    {f'workbench.{name}' for name in ALLOWED_WORKBENCH_SUBMODULE_NAMES}
+    | {'core.sim.passive_joints', 'hardware.arm_hand_kinematics'}
+)
+
+_ALLOWED_EXTENSION_WB_REL_NAMES = ALLOWED_WORKBENCH_SUBMODULE_NAMES
 
 FORBIDDEN_DUNDERS = frozenset({
     '__subclasses__', '__globals__', '__builtins__', '__class__', '__bases__',
@@ -449,7 +456,9 @@ def validate_code(
                 if node.module == '__future__' and alias.name != 'annotations':
                     raise ValueError(f'Disallowed __future__ import {alias.name!r}; only annotations is allowed')
                 if alias.name == '*':
-                    raise ValueError('Wildcard imports are forbidden in workbench')
+                    raise ValueError(
+                        f"Wildcard imports are forbidden in workbench (use 'import {node.module}' or explicit 'from {node.module} import name')"
+                    )
                 if not allow_pass2_rollout and node.module == 'mujoco' and alias.name == 'rollout':
                     raise ValueError("Disallowed imported symbol 'rollout' from 'mujoco'")
                 contextual_ok = alias.name in _CONTEXTUAL_ALLOWED_MODULE_ATTRS.get(node.module, frozenset())

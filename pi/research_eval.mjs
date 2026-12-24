@@ -9,7 +9,7 @@
  * - Fault-safe per-arm execution: LLM/exec errors record `stop_reason` + spent cost and pass `--session-stop-reason`
  *   to `cli.research judge` so infra/timeout failures become `undecided`, never fake `only_B_passed` wins.
  */
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   aggregateVisualAttempts,
@@ -17,11 +17,21 @@ import {
   canonicalCellSlug,
   expandPlannedCaseSpecs,
 } from './research_eval_identity.mjs';
+import {
+  DEFAULT_EVAL_CONSECUTIVE_OUTAGE_THRESHOLD,
+  DEFAULT_VISUAL_JUDGE_RETRY_POLICY,
+  computeRetryDelayMs,
+  createEvalOutageAbortError,
+  isTransientLlmOutageError,
+  resolveResearchLlmRetryPolicy,
+} from './research_retry_policy.mjs';
+import { normalizeSolveVisualCheckPolicy } from './research_solve_visual_check.mjs';
 
 export const EVAL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 export const VALID_PAIR_REPORT_SCOPES = Object.freeze([
   'dev_handoff',
   'same_clip_handoff_check',
+  'blind_val_loop',
   'sealed_formal',
   'unseen_video_transfer',
 ]);
@@ -36,12 +46,18 @@ export function validatePairReportScope(raw, { allowedRoles = null } = {}) {
   if (Array.isArray(allowedRoles) && allowedRoles.length > 0) {
     const roleSet = new Set(allowedRoles.map(r => String(r || '').trim().toLowerCase()));
     if (s === 'sealed_formal' || s === 'unseen_video_transfer') {
-      if (roleSet.has('dev') || !roleSet.has('sealed')) {
+      if (roleSet.has('dev') || roleSet.has('blind_val') || !roleSet.has('sealed')) {
         throw new Error(
           `Scope '${s}' requires sealed-only allowedRoles (got ${JSON.stringify([...roleSet])})`,
         );
       }
-    } else if (!roleSet.has('dev')) {
+    } else if (s === 'blind_val_loop') {
+      if (roleSet.has('dev') || roleSet.has('sealed') || !roleSet.has('blind_val')) {
+        throw new Error(
+          `Scope '${s}' requires blind_val-only allowedRoles (got ${JSON.stringify([...roleSet])})`,
+        );
+      }
+    } else if (roleSet.has('sealed') || roleSet.has('blind_val') || !roleSet.has('dev')) {
       throw new Error(
         `Non-formal scope ${JSON.stringify(s)} requires 'dev' in allowedRoles (got ${JSON.stringify([...roleSet])})`,
       );
@@ -93,6 +109,7 @@ export async function executePairedSnapshotEvaluation(
     emitFeedback = true,
     researchCost = null,
     pairKey = null,
+    solveVisualCheck = null,
     llmFn,
     visualLlmFn = null,
     llmConfig,
@@ -109,6 +126,10 @@ export async function executePairedSnapshotEvaluation(
     solverSystemPrompt,
   } = deps;
   const normScope = validatePairReportScope(scope, { allowedRoles });
+  const visualRetryPolicy = resolveResearchLlmRetryPolicy(llmConfig, DEFAULT_VISUAL_JUDGE_RETRY_POLICY);
+  const normSolveVisualCheck = normalizeSolveVisualCheckPolicy(
+    (skipVisual || offline || mechanismOnly) ? false : solveVisualCheck,
+  );
 
   if (requireFreshEvalRoot) {
     validateEvalId(evalId);
@@ -166,6 +187,7 @@ export async function executePairedSnapshotEvaluation(
     protocol_digest: String(protocolDigest || ''),
     preflight_mode: String(preflightMode || 'mechanism_only'),
     solve_budget: solveBudget,
+    ...(normSolveVisualCheck.enabled ? { solve_visual_check: normSolveVisualCheck } : {}),
     delivered_a1_tree_sha256: snapshotInfo.a1_tree_sha256 || null,
     expected_workbench_digests: {
       A: snapshotInfo.w0_tree_sha256 || null,
@@ -196,18 +218,19 @@ export async function executePairedSnapshotEvaluation(
   const sessionTranscripts = {};
   const judgeResults = [];
   const effectiveVisLlm = visualLlmFn || llmFn;
+  let consecutiveTransientOutages = 0;
 
-  // V5.1: Render compact bounded opening ctx.ext card ONCE for Arm B when frozen A1 ships Python modules (Arm A untouched!)
+  // V5.2: Render compact bounded opening card ONCE for Arm B when frozen A1 ships Python modules OR non-code priors/cards (Arm A untouched!)
   let armBExtCardText = '';
   let armBExtCardMeta = null;
   const a1Raw = snapshotInfo.a1_files;
   const a1List = Array.isArray(a1Raw)
     ? a1Raw
     : (a1Raw && typeof a1Raw === 'object' ? Object.keys(a1Raw) : null);
-  const hasA1Py = a1List !== null
-    ? a1List.some(f => typeof f === 'string' && f.endsWith('.py') && !f.includes('/') && !f.startsWith('_') && f !== 'build_prior.py')
+  const hasA1Deliverable = a1List !== null
+    ? a1List.some(f => typeof f === 'string' && f.trim().length > 0 && f !== 'build_prior.py' && !f.startsWith('_') && !f.startsWith('.'))
     : Boolean(snapshotInfo.frozen_a1_dir);
-  if (hasA1Py && snapshotInfo.frozen_a1_dir) {
+  if (hasA1Deliverable && snapshotInfo.frozen_a1_dir) {
     const maxCardBytes = 4096;
     const cardArgs = [
       'render-ext-card',
@@ -216,6 +239,9 @@ export async function executePairedSnapshotEvaluation(
     ];
     if (snapshotInfo.frozen_w1_dir) {
       cardArgs.push('--workbench-root', String(snapshotInfo.frozen_w1_dir));
+    }
+    if (labRoot) {
+      cardArgs.push('--lab-root', String(labRoot));
     }
     const cardRes = runComputeCli(computeCfg, cardArgs);
     if (cardRes && typeof cardRes.card_text === 'string' && cardRes.card_text.trim()) {
@@ -281,7 +307,8 @@ export async function executePairedSnapshotEvaluation(
       const solveOpenLines = [
         `Assigned case: ${cid}.`,
         `Budget: max_turns=${solveBudget.max_turns}, max_candidates=${solveBudget.max_candidates}, max_controlled_steps=${solveBudget.max_controlled_steps}.`,
-        `Inspect \`lab.open(${JSON.stringify(cid)})\` and \`files.list('desk')\`, fork \`ctx = lab.fork(${JSON.stringify(cid)})\`, repair the draft controls over the full window, verify with \`ctx.eval_native\`, and call \`lab.submit(best_cand)\` before stopping.`,
+        `Acceptance requires BOTH: (1) full-window frozen physics qualification (\`ctx.eval_native\`), AND (2) Real RGB whole-hand visual fidelity (natural wrist elevation/angle, accurate functional contact placement & timing, and faithful non-contact idle chains).`,
+        `Inspect \`lab.open(${JSON.stringify(cid)})\` and \`files.list('desk')\`, fork \`ctx = lab.fork(${JSON.stringify(cid)})\`, repair the draft controls over the full window, verify physics via \`ctx.eval_native\`, inspect whole-hand posture against Real RGB via \`ctx.kin.review_rollout(...)\` and \`ctx.show(best_row, times_s=[...], compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` across onset, active peak, and release/exit, polish any wrist or idle-chain discrepancy, and call \`lab.submit(best_row)\` as soon as physics and visual posture are clean (do NOT wait for the final turn—early completion in fewer turns is strongly preferred once verified).`,
       ];
       if (grp === 'B' && armBExtCardText) {
         solveOpenLines.push('', armBExtCardText);
@@ -295,6 +322,7 @@ export async function executePairedSnapshotEvaluation(
       // P0-2: Catch per-arm LLM/exec/infra errors cleanly so the paired evaluation records stop_reason
       // and passes --session-stop-reason to judge (marking the side 'undecided' rather than fake failure).
       let sOut;
+      let isTransientArmOutage = false;
       try {
         sOut = await runMultiTurnSession({
           sessionId: sid,
@@ -312,6 +340,7 @@ export async function executePairedSnapshotEvaluation(
             workbench_root: wbRoot,
             parent_version: String(parentCommit || ''),
             desk_dir: deskDir,
+            ext_bundle_dir: grp === 'B' && snapshotInfo.frozen_a1_dir ? String(snapshotInfo.frozen_a1_dir) : null,
             scratch_dir: scratchDir,
             history_dir: effectiveHistoryDir,
             source_dir: srcDir,
@@ -320,9 +349,14 @@ export async function executePairedSnapshotEvaluation(
           transcriptPath: txPath,
           progressPath: progPath,
           pauseOnIncompleteUsage: effectivePauseIncomplete,
+          solveZeroImageSoftReminder: !offline && !mechanismOnly,
+          solveVisualCheck: normSolveVisualCheck,
+          solveVisualCheckOutBase: `${sRoot}/pre_stop_visual_check`,
+          visualLlmFn: effectiveVisLlm,
           llmFn,
           llmConfig,
         });
+        consecutiveTransientOutages = 0;
       } catch (armErr) {
         const fallbackCost = armErr?.cost && typeof armErr.cost === 'object'
           ? { ...armErr.cost }
@@ -340,14 +374,28 @@ export async function executePairedSnapshotEvaluation(
               materialize_steps: 0,
               images_delivered: 0,
               source_calls: 0,
+              turns_completed: 0,
+              solve_visual_checks_run: 0,
             };
+        const armStopReason = String(armErr?.stop_reason || 'infra_error');
         sOut = {
           session_id: sid,
           submission: null,
-          stop_reason: String(armErr?.stop_reason || 'infra_error'),
+          stop_reason: armStopReason,
           error: String(armErr?.message || armErr).slice(0, 500),
           cost: fallbackCost,
         };
+        isTransientArmOutage = isTransientLlmOutageError(
+          {
+            stop_reason: armStopReason,
+            transient_llm_error: armErr?.transient_llm_error,
+            message: armErr?.message,
+            code: armErr?.code,
+            cause: armErr?.cause,
+          },
+          isTransientLlmError,
+        );
+        consecutiveTransientOutages = isTransientArmOutage ? consecutiveTransientOutages + 1 : 0;
       }
       sessionCosts[cellId] = {
         ...sOut.cost,
@@ -360,6 +408,50 @@ export async function executePairedSnapshotEvaluation(
         stop_reason: sOut.stop_reason || 'completed',
         ...(sOut.error ? { error: sOut.error } : {}),
       };
+
+      // Circuit breaker: a sustained transient network/proxy outage (>= 2 consecutive cells exhausting all
+      // retries with transient llm_error) must abort cleanly BEFORE wasting remaining cells or poisoning
+      // PAIR_REPORT.json / evaluated_pairs with an empty unknown_or_incomplete verdict.
+      if (isTransientArmOutage && consecutiveTransientOutages >= DEFAULT_EVAL_CONSECUTIVE_OUTAGE_THRESHOLD) {
+        const abortDoc = {
+          schema: 'trajectory.research_eval_outage_abort.v1',
+          aborted_at: new Date().toISOString(),
+          eval_id: evalId ? String(evalId) : null,
+          pair_key: pairKey ? String(pairKey) : null,
+          snapshot_id: snapshotInfo.snapshot_id ? String(snapshotInfo.snapshot_id) : null,
+          scope: normScope,
+          reason: 'consecutive_transient_llm_outage',
+          aborted_after_cell: cellId,
+          consecutive_transient_outages: consecutiveTransientOutages,
+          last_error: sOut.error || null,
+          session_costs: sessionCosts,
+          judge_results: judgeResults,
+        };
+        const abortPath = `${evalRootPath}/EVAL_OUTAGE_ABORT.json`;
+        const abortTmpPath = `${abortPath}.${process.pid}.tmp`;
+        const abortPayload = JSON.stringify(abortDoc, null, 2) + '\n';
+        if (computeCfg.ssh_host) {
+          runSsh(
+            computeCfg.ssh_host,
+            `cat > ${shQuote(abortTmpPath)} && mv -f -- ${shQuote(abortTmpPath)} ${shQuote(abortPath)}`,
+            { input: abortPayload },
+          );
+        } else {
+          writeFileSync(abortTmpPath, abortPayload, 'utf8');
+          renameSync(abortTmpPath, abortPath);
+        }
+        throw createEvalOutageAbortError(
+          `Eval ${evalId || evalRootPath} aborted after ${consecutiveTransientOutages} consecutive transient LLM failures (last cell ${cellId}: ${sOut.error || 'llm_error'})`,
+          {
+            eval_id: evalId ? String(evalId) : null,
+            eval_root: evalRootPath,
+            pair_key: pairKey ? String(pairKey) : null,
+            aborted_after_cell: cellId,
+            consecutive_transient_outages: consecutiveTransientOutages,
+            partial_eval_summary: { session_costs: sessionCosts, judge_results: judgeResults },
+          },
+        );
+      }
 
       const judgeOutDir = `${judgeBaseDir}/${cellSlug}`;
       const judgeArgs = [
@@ -393,7 +485,24 @@ export async function executePairedSnapshotEvaluation(
       ) {
         let visRes = null;
         const visAttemptLogs = [];
-        for (let vAttempt = 1; vAttempt <= 2; vAttempt += 1) {
+        const visWallBudgetMs = (
+          typeof solveBudget?.wall_timeout_s === 'number'
+          && Number.isFinite(solveBudget.wall_timeout_s)
+          && solveBudget.wall_timeout_s > 0
+        )
+          ? Math.max(1, Math.floor(solveBudget.wall_timeout_s * 1000))
+          : 180_000;
+        const visLoopStartMs = Date.now();
+        let visRetryBackoffMs = 0;
+        for (let vAttempt = 1; vAttempt <= visualRetryPolicy.max_attempts; vAttempt += 1) {
+          const remVisMs = visWallBudgetMs - (Date.now() - visLoopStartMs);
+          if (remVisMs <= 0) {
+            visRes = {
+              text: JSON.stringify({ verdict: 'UNKNOWN', reason: 'Visual judge wall budget exhausted' }),
+              usage_complete: false,
+            };
+            break;
+          }
           const vStartMs = Date.now();
           try {
             const chunkDesc = wireChunks
@@ -408,7 +517,7 @@ export async function executePairedSnapshotEvaluation(
               user_text: `Review anonymized multi-chunk candidate evidence (${wireChunks.length} chunk(s): ${chunkDesc}) for window=${JSON.stringify(jRes.window_duration_s)}s.`,
               images: wireChunks.map(ch => ({ mimeType: ch.mimeType || 'image/jpeg', data: ch.data })),
               max_tokens: 1024,
-              timeout_ms: 180000,
+              timeout_ms: Math.min(180000, remVisMs),
             });
             visAttemptLogs.push({
               attempt: vAttempt,
@@ -442,14 +551,26 @@ export async function executePairedSnapshotEvaluation(
               latency_ms: errLatMs,
               error: String(vErr?.message || vErr).slice(0, 200),
             });
-            if (vAttempt >= 2 || !isTransientLlmError(vErr)) {
+            const remAfterErrMs = visWallBudgetMs - (Date.now() - visLoopStartMs);
+            const rawVDelayMs = computeRetryDelayMs(visualRetryPolicy, vAttempt, Infinity);
+            if (
+              vAttempt >= visualRetryPolicy.max_attempts
+              || !isTransientLlmError(vErr)
+              || remAfterErrMs <= 0
+              || rawVDelayMs >= remAfterErrMs
+            ) {
               visRes = {
                 text: JSON.stringify({ verdict: 'UNKNOWN', reason: `Visual judge call failed: ${String(vErr?.message || vErr).slice(0, 200)}` }),
                 usage_complete: false,
               };
               break;
             }
-            await new Promise(r => setTimeout(r, 1500));
+            const vDelayMs = computeRetryDelayMs(visualRetryPolicy, vAttempt, remAfterErrMs);
+            if (vDelayMs > 0) {
+              const bStartMs = Date.now();
+              await new Promise(r => setTimeout(r, vDelayMs));
+              visRetryBackoffMs += Math.max(0, Date.now() - bStartMs);
+            }
           }
         }
         let vObj = { verdict: 'UNKNOWN', reason: String(visRes.text || '').slice(0, 400) };
@@ -471,7 +592,8 @@ export async function executePairedSnapshotEvaluation(
           observed_input_tokens: aggVis.observed_input_tokens,
           observed_output_tokens: aggVis.observed_output_tokens,
           usage_complete: aggVis.usage_complete,
-          latency_ms: aggVis.latency_ms,
+          latency_ms: Number((aggVis.latency_ms + visRetryBackoffMs).toFixed(3)),
+          retry_backoff_ms: visRetryBackoffMs,
           n_attempts: aggVis.n_attempts,
           attempts: aggVis.attempts,
         };
@@ -489,6 +611,16 @@ export async function executePairedSnapshotEvaluation(
       }
       const { blind_sheet_b64: _dropB64, wire_chunks: _dropChunks, ...jResClean } = jRes;
       judgeResults.push(jResClean);
+    }
+  }
+
+  // Clear any stale EVAL_OUTAGE_ABORT.json when reusing an eval root (e.g., pilot re-run succeeding).
+  if (!requireFreshEvalRoot) {
+    const staleAbortPath = `${evalRootPath}/EVAL_OUTAGE_ABORT.json`;
+    if (computeCfg.ssh_host) {
+      runSsh(computeCfg.ssh_host, `rm -f -- ${shQuote(staleAbortPath)}`);
+    } else {
+      rmSync(staleAbortPath, { force: true });
     }
   }
 
@@ -515,6 +647,7 @@ export async function executePairedSnapshotEvaluation(
         delivered_workbench_files: snapshotInfo.delivered_workbench_files,
       },
       solve_budget: solveBudget,
+      solve_visual_check: normSolveVisualCheck,
       arm_b_ext_card: armBExtCardMeta,
       research_cost: researchCost || null,
       session_costs: sessionCosts,
@@ -545,9 +678,13 @@ export async function executePairedSnapshotEvaluation(
   }
 
   let feedbackOut = null;
-  const isDevFeedbackScope = normScope === 'dev_handoff' || normScope === 'same_clip_handoff_check';
+  const isLoopFeedbackScope = (
+    normScope === 'dev_handoff'
+    || normScope === 'same_clip_handoff_check'
+    || normScope === 'blind_val_loop'
+  );
   // P0-D isolation lock: unseen_video_transfer and sealed_formal MUST NEVER emit handoff feedback!
-  if (isDevFeedbackScope && emitFeedback && writeEvalSummary && report) {
+  if (isLoopFeedbackScope && emitFeedback && writeEvalSummary && report) {
     const fbReq = {
       lab_root: labRoot,
       eval_dir: evalRootPath,

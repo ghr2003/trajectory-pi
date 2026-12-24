@@ -6,6 +6,10 @@ from scipy.optimize import least_squares
 from .common import GateError
 from .model import set_free
 from .reused.scaling import make_scale_factors, apply_scales
+from core.sim.passive_joints import (
+    apply_reference_passive_joints,
+    resolve_reference_passive_joints,
+)
 
 
 def retarget(binding, a, settings, out):
@@ -43,6 +47,14 @@ def retarget(binding, a, settings, out):
     q, errors, self_penetration, object_penetration, solver_ok = [], [], [], [], []
     hand_bodies = set().union(*(h['body_ids'] for h in binding.hands))
     validity = a.get('object_valid')
+    _, pj_pos, pj_qadrs = resolve_reference_passive_joints(
+        m,
+        a,
+        expected_names=getattr(binding, 'monitored', None),
+        controlled_joint_ids={int(j) for j in binding.jids},
+        expected_frames=len(a['timestamps']),
+        strict=True,
+    )
     for frame in range(len(a['timestamps'])):
         for i, h in enumerate(binding.hands):
             set_free(m, d, h['free_id'], roots[frame, i])
@@ -54,6 +66,8 @@ def retarget(binding, a, settings, out):
             observed_bodies.update(o['body_ids'])
             if o['free_id'] is not None:
                 set_free(m, d, o['free_id'], a['object_pose'][frame, o['source_index']])
+        if pj_qadrs:
+            apply_reference_passive_joints(m, d, pj_qadrs, pj_pos[frame])
         def residual(value):
             d.qpos[binding.qadr] = value
             mujoco.mj_forward(m, d)
@@ -103,7 +117,7 @@ def retarget(binding, a, settings, out):
                    acceleration_limit_ratio=float(np.max(np.abs(acceleration)/binding.limits('acceleration'))),
                    solver_failed_frames=int(np.sum(~np.array(solver_ok))), scales=scale_reports,
                    solver='project_dex_retargeting_vector' if mode=='project_vector' else 'scipy_bounded_position_IK', collision_check='all_reference_frames',
-                   articulated_geometry='initial_passive_joint_state_only' if binding.monitored else 'rigid')
+                   articulated_geometry='per_frame_passive_joint_reference' if pj_qadrs else 'rigid')
     if validity is not None:
         metrics['object_observed_frames'] = {o['id']: int(validity[:, o['source_index']].sum()) for o in binding.objects}
         if not validity.all():

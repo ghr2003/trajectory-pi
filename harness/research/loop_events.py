@@ -212,6 +212,8 @@ def _rebuild_loop_cursor_unlocked(root: Path) -> dict[str, Any]:
                 "sandbox_feedback_md": payload.get("sandbox_feedback_md"),
                 "sandbox_feedback_json": payload.get("sandbox_feedback_json"),
                 "per_case_briefs": list(payload.get("per_case_briefs") or ()),
+                "blind_aggregate_summary": payload.get("blind_aggregate_summary"),
+                "n_regressions": payload.get("n_regressions"),
                 "usage_summary": payload.get("usage_summary"),
                 "offline": bool(payload.get("offline")),
             }
@@ -795,7 +797,9 @@ def collect_pass2_observations(
                     if not isinstance(bdoc, Mapping):
                         obs_allowed = False
                     else:
-                        sealed_map = bdoc.get("sealed_cases") if isinstance(bdoc.get("sealed_cases"), Mapping) else {}
+                        sealed_map_raw = bdoc.get("sealed_cases") if isinstance(bdoc.get("sealed_cases"), Mapping) else {}
+                        blind_val_map_raw = bdoc.get("blind_val_cases") if isinstance(bdoc.get("blind_val_cases"), Mapping) else {}
+                        sealed_map = {**sealed_map_raw, **blind_val_map_raw}
                         dev_map = bdoc.get("dev_cases") if isinstance(bdoc.get("dev_cases"), Mapping) else {}
                         sealed_clips: set[str] = set()
                         sealed_seqs: set[str] = set()
@@ -936,13 +940,22 @@ def collect_pass2_observations(
         safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id).strip("._-")[:48] or "run"
         obs_slug = f"obs_{safe_rid}_{obs_core_digest[:10]}"
         # Stage strictly inside researcher-only public/research_feedback/ (NEVER mounted into solve / pilot Arm A!)
-        obs_fb_root = root_l / "public" / "research_feedback"
-        obs_hist_dir = assert_path_within(obs_fb_root, Path("observations") / obs_slug)
+        obs_hist_dir = assert_path_within(root_l, Path("public") / "research_feedback" / "observations" / obs_slug)
         obs_hist_dir.mkdir(parents=True, exist_ok=True)
         obs_json_p = obs_hist_dir / "OBSERVATION.json"
         obs_md_p = obs_hist_dir / "OBSERVATION.md"
         obs_rel_md = f"feedback/observations/{obs_slug}/OBSERVATION.md"
         obs_rel_json = f"feedback/observations/{obs_slug}/OBSERVATION.json"
+
+        from ._turn_traces import write_pass2_turn_traces
+
+        turn_trace_meta = write_pass2_turn_traces(
+            run_p,
+            obs_hist_dir,
+            run_id=run_id,
+        )
+        obs_rel_turn_log_md = f"feedback/observations/{obs_slug}/{turn_trace_meta['turn_log_md']}"
+        obs_rel_turn_trace_jsonl = f"feedback/observations/{obs_slug}/{turn_trace_meta['turn_trace_jsonl']}"
 
         md_obs = [
             f"# Pass 2 Production Observation (`{run_id}`)",
@@ -952,6 +965,8 @@ def collect_pass2_observations(
             f"- **Outcome**: `finish_replay={finish_replay_status}`, `verifier={verifier_status}`, `joint_pass={joint_pass}`",
             f"- **Blocking Windows (s)**: `{blocking_windows_s}`",
             f"- **Python Calls**: `{total_python_calls}` (errors=`{failed_python_calls}`, completed=`{completed_calls}`)",
+            f"- **Turn-by-Turn Workbench Trace**: `extracted_turns={turn_trace_meta['n_turns']}` (`python={turn_trace_meta['python_turns']}`, `errors={turn_trace_meta['error_turn_count']}`, `first_eval_turn={turn_trace_meta['first_eval_turn']}`, `first_commit_turn={turn_trace_meta['first_commit_turn']}`)",
+            f"  - Read full turn log on demand: `{obs_rel_turn_log_md}` (`files.read_lines` / `files.search`) or structured JSONL `{obs_rel_turn_trace_jsonl}`",
             "",
         ]
         if commit_events:
@@ -991,6 +1006,9 @@ def collect_pass2_observations(
 
         obs_payload["sandbox_observation_md"] = obs_rel_md
         obs_payload["sandbox_observation_json"] = obs_rel_json
+        obs_payload["sandbox_turn_log_md"] = obs_rel_turn_log_md
+        obs_payload["sandbox_turn_trace_jsonl"] = obs_rel_turn_trace_jsonl
+        obs_payload["turn_trace_summary"] = turn_trace_meta
         _write_json_atomic(obs_json_p, obs_payload)
         _write_text_atomic(obs_md_p, "\n".join(md_obs) + "\n")
         _write_json_atomic(
@@ -1002,10 +1020,14 @@ def collect_pass2_observations(
                 "source_family_id": f"obs:{run_id}",
                 "observation_md": "OBSERVATION.md",
                 "observation_json": "OBSERVATION.json",
+                "turn_log_md": turn_trace_meta["turn_log_md"],
+                "turn_trace_jsonl": turn_trace_meta["turn_trace_jsonl"],
             },
         )
         out["sandbox_observation_md"] = obs_rel_md
         out["sandbox_observation_json"] = obs_rel_json
+        out["sandbox_turn_log_md"] = obs_rel_turn_log_md
+        out["sandbox_turn_trace_jsonl"] = obs_rel_turn_trace_jsonl
 
         idem = _canonical_sha256({"kind": "observation", "run_id": run_id, "payload_digest": obs_core_digest})
         out["emitted"] = emit_loop_event(
@@ -1110,6 +1132,10 @@ def _aggregate_session_usage_trace(
     cands_eval = 0
     submitted = False
     saw_trace = False
+    turn_idx = 0
+    first_eval_turn: int | None = None
+    help_queries: list[str] = []
+    help_query_count = 0
     string_clues: set[str] = set()
 
     a1_norm_set = {_norm_desk_rel(f) for f in delivered_a1_files if str(f).strip()}
@@ -1119,8 +1145,9 @@ def _aggregate_session_usage_trace(
     clue_tokens = (*a1_names, *a1_stems, *wb_syms_set)
 
     def _consume_usage_trace(ut: Mapping[str, Any], code_txt: str | None = None) -> None:
-        nonlocal desk_listed, ext_listed, cands_eval, submitted, saw_trace
+        nonlocal desk_listed, ext_listed, cands_eval, submitted, saw_trace, turn_idx, first_eval_turn, help_query_count
         saw_trace = True
+        turn_idx += 1
         if ut.get("desk_files_listed"):
             desk_listed = True
         if ut.get("ext_listed"):
@@ -1135,7 +1162,16 @@ def _aggregate_session_usage_trace(
             kin_called.add(str(x))
         for x in (ut.get("ext_methods_called") or ()):
             ext_called.add(str(x))
-        cands_eval += int(ut.get("candidates_evaluated") or 0)
+        raw_hq = list(ut.get("help_queries") or ())
+        for q in raw_hq:
+            help_queries.append(str(q)[:64])
+        raw_hqc = ut.get("help_query_count")
+        turn_hqc = int(raw_hqc) if isinstance(raw_hqc, int) and not isinstance(raw_hqc, bool) and raw_hqc >= 0 else len(raw_hq)
+        help_query_count += max(turn_hqc, len(raw_hq))
+        turn_cands = int(ut.get("candidates_evaluated") or 0)
+        if turn_cands > 0 and first_eval_turn is None:
+            first_eval_turn = turn_idx
+        cands_eval += turn_cands
         if ut.get("candidate_submitted"):
             submitted = True
         if isinstance(code_txt, str) and code_txt:
@@ -1156,13 +1192,17 @@ def _aggregate_session_usage_trace(
             code_txt = row.get("code") if isinstance(row.get("code"), str) else None
             if isinstance(ut, Mapping):
                 _consume_usage_trace(ut, code_txt=code_txt)
-            elif code_txt and row.get("role") in ("assistant", "python_result"):
-                for tok in clue_tokens:
-                    if tok and tok in code_txt:
-                        string_clues.add(tok)
+            else:
+                if row.get("role") == "python_result":
+                    turn_idx += 1
+                if code_txt and row.get("role") in ("assistant", "python_result"):
+                    for tok in clue_tokens:
+                        if tok and tok in code_txt:
+                            string_clues.add(tok)
 
     # Remote SSH / missing transcript fallback: read authoritative TRIALS.jsonl directly!
     if not saw_trace and trials_jsonl_path and Path(trials_jsonl_path).is_file() and session_id_filter:
+        turn_idx = 0
         for ln in Path(trials_jsonl_path).read_text(encoding="utf-8", errors="replace").splitlines():
             ln = ln.strip()
             if not ln:
@@ -1186,6 +1226,8 @@ def _aggregate_session_usage_trace(
                         code_txt = None
             if isinstance(ut, Mapping):
                 _consume_usage_trace(ut, code_txt=code_txt)
+            else:
+                turn_idx += 1
 
     if not saw_trace:
         return {
@@ -1199,6 +1241,9 @@ def _aggregate_session_usage_trace(
             "desk_modules_imported": [],
             "workbench_submodules_imported": [],
             "kin_methods_called": [],
+            "first_eval_turn": None,
+            "help_query_count": 0,
+            "help_queries_called": [],
             "code_string_clues": sorted(string_clues),
         }
 
@@ -1230,6 +1275,9 @@ def _aggregate_session_usage_trace(
         "workbench_submodules_imported": sorted(wb_imported),
         "kin_methods_called": sorted(kin_called),
         "candidates_evaluated": int(cands_eval),
+        "first_eval_turn": first_eval_turn,
+        "help_query_count": int(help_query_count),
+        "help_queries_called": sorted(set(help_queries)),
         "code_string_clues": sorted(string_clues),
     }
 
@@ -1528,7 +1576,14 @@ def build_handoff_feedback(
             "B_unused_or_call_reason": unused_reason,
         })
 
+    from .blind_feedback import (
+        build_blind_val_aggregate_feedback,
+        is_blind_val_feedback_allowed,
+        summarize_blind_feedback_for_event,
+    )
+
     is_dev_scope = _is_dev_only_feedback_allowed(root, scope, case_ids, pair_report)
+    is_blind_val_scope = is_blind_val_feedback_allowed(root, scope, case_ids, pair_report)
     pair_key = (
         str(pair_key).strip()
         if isinstance(pair_key, str) and pair_key.strip()
@@ -1639,27 +1694,62 @@ def build_handoff_feedback(
             f"- Window (s): `{cu.get('reference_window_s')}`",
             f"- Arm A: `first_failure={cu.get('A_first_failure')}`, `visual={cu.get('A_visual')}` ({cu.get('A_visual_reason')}), `errors={cu['A_errors']}`, `cost={cu.get('A_cost')}`",
             f"- Arm B: `first_failure={cu.get('B_first_failure')}`, `visual={cu.get('B_visual')}` ({cu.get('B_visual_reason')}), `errors={cu['B_errors']}`, `cost={cu.get('B_cost')}`",
-            f"- Arm B usage: `desk_read={cu['B_usage'].get('desk_files_read')}`, `desk_imported={cu['B_usage'].get('desk_modules_imported')}`, `kin_called={cu['B_usage'].get('kin_methods_called')}`, `cands={cu['B_usage'].get('candidates_evaluated')}`, `submitted={cu['B_usage'].get('candidate_submitted')}`",
+            f"- Arm A usage: `first_eval_turn={cu['A_usage'].get('first_eval_turn')}`, `help_queries={cu['A_usage'].get('help_query_count', 0)} ({cu['A_usage'].get('help_queries_called', [])})`, `kin_called={cu['A_usage'].get('kin_methods_called')}`, `cands={cu['A_usage'].get('candidates_evaluated')}`",
+            f"- Arm B usage: `first_eval_turn={cu['B_usage'].get('first_eval_turn')}`, `help_queries={cu['B_usage'].get('help_query_count', 0)} ({cu['B_usage'].get('help_queries_called', [])})`, `desk_read={cu['B_usage'].get('desk_files_read')}`, `desk_imported={cu['B_usage'].get('desk_modules_imported')}`, `kin_called={cu['B_usage'].get('kin_methods_called')}`, `cands={cu['B_usage'].get('candidates_evaluated')}`, `submitted={cu['B_usage'].get('candidate_submitted')}`",
             f"- Arm B `ctx.ext` telemetry: `methods={cu['B_ext_adoption'].get('ext_methods_called')}`, `calls={cu['B_ext_adoption'].get('ext_total_calls')}`, `errors={cu['B_ext_adoption'].get('ext_call_error_count')}`, `cands={cu['B_ext_adoption'].get('ext_candidates_produced')}/{cu['B_ext_adoption'].get('ext_candidates_evaluated')}/{cu['B_ext_adoption'].get('ext_candidates_submitted')}`, `unused={cu['B_ext_adoption'].get('unused_delivered_modules')}`",
             f"- Observed unused/call reason: `{cu['B_unused_or_call_reason']}`",
             "",
         ])
     md_text = "\n".join(md_lines) + "\n"
 
-    # Dev-only researcher sandbox staging under public/research_feedback/loop_feedback/<eval_slug>/
-    # (kernel-isolated from public/history/ so sealed pilot Arm A/B NEVER sees dev A/B feedback! P1-1 & P2-3)
+    # Researcher sandbox staging under public/research_feedback/loop_feedback/<eval_slug>/:
+    # - dev_handoff / same_clip_handoff_check: full per-case diagnostics + timelines
+    # - blind_val_loop: STRICTLY aggregate, case-blind BLIND_FEEDBACK.{json,md} (ZERO case IDs, ZERO timelines!)
+    # - unseen_video_transfer / sealed_formal: NEVER staged and NEVER emitted (P0-D isolation lock!)
     sandbox_fb_md: str | None = None
     sandbox_fb_json: str | None = None
+    blind_agg_doc: dict[str, Any] | None = None
     if is_dev_scope:
+        from ._turn_traces import write_dev_solver_turn_timelines
+
         eval_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", str(eval_id)).strip("._-")[:56] or "eval"
         eval_slug = f"{eval_prefix}_{_canonical_sha256(str(eval_id))[:8]}"
-        pub_fb_root = root / "public" / "research_feedback"
-        pub_fb_dir = assert_path_within(pub_fb_root, Path("loop_feedback") / eval_slug)
+        pub_fb_dir = assert_path_within(root, Path("public") / "research_feedback" / "loop_feedback" / eval_slug)
         pub_fb_dir.mkdir(parents=True, exist_ok=True)
         sandbox_fb_md = f"feedback/loop_feedback/{eval_slug}/FEEDBACK.md"
         sandbox_fb_json = f"feedback/loop_feedback/{eval_slug}/FEEDBACK.json"
         fb_doc["sandbox_feedback_md"] = sandbox_fb_md
         fb_doc["sandbox_feedback_json"] = sandbox_fb_json
+
+        timeline_res = write_dev_solver_turn_timelines(
+            pub_fb_dir=pub_fb_dir,
+            eval_slug=eval_slug,
+            scope=str(scope),
+            is_dev_scope=is_dev_scope,
+            per_case_entries=per_case_usage,
+            trials_jsonl_path=trials_p,
+            transcripts_map=transcripts,
+        )
+        if timeline_res.get("exported"):
+            fb_doc["advisory_phase_efficiency"] = timeline_res["advisory_phase_efficiency"]
+            fb_doc["solver_turn_timelines"] = timeline_res["timeline_files"]
+            adv_lines = [
+                "## Advisory Phase-Efficiency & Cold-Start Turn Timelines (`promotion_weight=0.0`, dev-only)",
+                "",
+                "| Cell | Phys/Vis | Total T | Prep T | 1st Eval T | 1st PhysPass T | 1st Sub T | Err T | Show T | VChk | Timeline (read on demand) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            ]
+            for pe in timeline_res["advisory_phase_efficiency"]:
+                adv_lines.append(
+                    f"| `{pe['cell_id']}` | `{pe.get('physics_qualified')}/{pe.get('visual_verdict')}` | "
+                    f"`{pe['total_turns']}` | `{pe['prep_turns_before_first_eval']}` | `{pe['first_eval_turn']}` | "
+                    f"`{pe['first_physics_pass_turn']}` | `{pe['first_submit_turn']}` | `{pe['error_turn_count']}` | "
+                    f"`{len(pe['visual_show_turns'])}` | `{pe['solve_visual_checks_run']}` | "
+                    f"`{pe.get('sandbox_timeline_md')}` |"
+                )
+            adv_lines.append("")
+            md_text = md_text + "\n".join(adv_lines) + "\n"
+
         _write_json_atomic(pub_fb_dir / "FEEDBACK.json", fb_doc)
         _write_text_atomic(pub_fb_dir / "FEEDBACK.md", md_text)
         _write_json_atomic(
@@ -1672,38 +1762,233 @@ def build_handoff_feedback(
                 "source_family_id": f"feedback:{eval_id}",
                 "feedback_md": "FEEDBACK.md",
                 "feedback_json": "FEEDBACK.json",
+                "has_turn_timelines": bool(timeline_res.get("exported")),
             },
         )
+    elif is_blind_val_scope:
+        eval_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", str(eval_id)).strip("._-")[:56] or "eval"
+        eval_slug = f"{eval_prefix}_{_canonical_sha256(str(eval_id))[:8]}"
+        pub_fb_dir = assert_path_within(root, Path("public") / "research_feedback" / "loop_feedback" / eval_slug)
+        pub_fb_dir.mkdir(parents=True, exist_ok=True)
+        blind_agg_doc, blind_md = build_blind_val_aggregate_feedback(
+            lab_root=root,
+            eval_id=str(eval_id),
+            snapshot_id=str(snapshot_id),
+            pair_key=pair_key,
+            verdict=fb_doc["verdict"],
+            pairing_valid=fb_doc["pairing_valid"],
+            offline=bool(offline),
+            mechanism_only=bool(fb_doc["mechanism_only"]),
+            case_ids=case_ids,
+            per_case_entries=per_case_usage,
+            counts=counts,
+            n_regressions=len(regressions_list),
+            a1_files=a1_files,
+            wb_files=wb_files,
+            wb_symbols=wb_symbols,
+            usage_summary=fb_doc["usage_summary"],
+        )
+        sandbox_fb_md = f"feedback/loop_feedback/{eval_slug}/BLIND_FEEDBACK.md"
+        sandbox_fb_json = f"feedback/loop_feedback/{eval_slug}/BLIND_FEEDBACK.json"
+        fb_doc["sandbox_feedback_md"] = sandbox_fb_md
+        fb_doc["sandbox_feedback_json"] = sandbox_fb_json
+        _write_json_atomic(pub_fb_dir / "BLIND_FEEDBACK.json", blind_agg_doc)
+        _write_text_atomic(pub_fb_dir / "BLIND_FEEDBACK.md", blind_md)
 
     _write_json_atomic(fb_json_p, fb_doc)
     _write_text_atomic(fb_md_p, md_text)
 
     emitted = None
     # P0-D isolation invariant: NEVER emit unseen_video_transfer or sealed_formal outcomes into loop events.jsonl!
-    if emit and is_dev_scope:
+    if emit and (is_dev_scope or is_blind_val_scope):
+        event_payload = {
+            "eval_id": str(eval_id),
+            "snapshot_id": str(snapshot_id),
+            "scope": str(scope),
+            "pair_key": pair_key,
+            "case_ids": case_ids if is_dev_scope else [],
+            "verdict": fb_doc["verdict"],
+            "capability_gain_proven": False,
+            "offline": bool(offline),
+            "usage_summary": fb_doc["usage_summary"],
+            "counts": fb_doc["counts"],
+            "regressions": regressions_list if is_dev_scope else [],
+            "n_regressions": len(regressions_list),
+            "per_case_briefs": per_case_briefs if is_dev_scope else [],
+            "blind_aggregate_summary": summarize_blind_feedback_for_event(blind_agg_doc) if blind_agg_doc is not None else None,
+            "feedback_json_path": str(fb_json_p),
+            "feedback_md_path": str(fb_md_p),
+            "sandbox_feedback_md": sandbox_fb_md,
+            "sandbox_feedback_json": sandbox_fb_json,
+        }
         emitted = emit_loop_event(
             root,
             kind="feedback",
             source_ref=f"eval:{eval_id}",
+            payload=event_payload,
+            idempotency_key=_canonical_sha256({"kind": "feedback", "eval_id": str(eval_id), "pair_key": pair_key}),
+        )
+
+    return {
+        "feedback": fb_doc,
+        "blind_feedback": blind_agg_doc,
+        "feedback_json_path": str(fb_json_p),
+        "feedback_md_path": str(fb_md_p),
+        "sandbox_feedback_md": sandbox_fb_md,
+        "sandbox_feedback_json": sandbox_fb_json,
+        "emitted": emitted,
+    }
+
+
+def emit_gate_rejection_feedback(
+    lab_root: str | Path,
+    *,
+    snapshot_id: str,
+    freeze_dir: str | Path,
+    emit: bool = True,
+) -> dict[str, Any]:
+    """Stage factual machine-generated gate violations for a failed-gate research wave and emit a dev feedback event.
+
+    Reads ``RESEARCH_SNAPSHOT.json`` directly from ``freeze_dir`` (confined within ``lab_root``, rejecting symlinks)
+    so violations are always sourced from the authoritative snapshot record, never caller-supplied prose.
+    """
+    raw_root = Path(lab_root)
+    root = raw_root.resolve()
+    raw_fdir = Path(freeze_dir)
+    if raw_fdir.is_symlink():
+        raise ValueError(f"Refusing symlinked freeze_dir for gate rejection feedback: {freeze_dir}")
+    # Pass unresolved raw_root so OS symlink parent prefixes (e.g. /var -> /private/var) are honored
+    # while every relative path segment inside lab_root is strictly checked against symlinks.
+    fdir = _assert_dir_confined(raw_root, raw_fdir, "freeze_dir")
+    snap_path = assert_path_within(fdir, "RESEARCH_SNAPSHOT.json")
+    if snap_path.is_symlink() or not snap_path.is_file():
+        raise FileNotFoundError(f"Missing or unsafe RESEARCH_SNAPSHOT.json under {fdir}")
+    try:
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt RESEARCH_SNAPSHOT.json under {fdir}: {exc}") from exc
+    if not isinstance(snap, Mapping):
+        raise ValueError(f"Invalid RESEARCH_SNAPSHOT.json payload under {fdir}")
+    if snap.get("gate_passed") is not False:
+        raise ValueError(f"Refusing gate rejection feedback for snapshot with gate_passed={snap.get('gate_passed')!r}")
+    raw_viols = snap.get("gate_violations")
+    if not isinstance(raw_viols, list):
+        raise ValueError(f"Invalid gate_violations in RESEARCH_SNAPSHOT.json: expected list, got {type(raw_viols).__name__}")
+    violations: list[str] = []
+    for v in raw_viols:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"Invalid gate_violations entry in RESEARCH_SNAPSHOT.json: {v!r}")
+        violations.append(v.strip())
+    if not violations:
+        raise ValueError(f"Refusing gate rejection feedback with empty gate_violations under {fdir}")
+
+    sid = str(snapshot_id or "").strip()
+    if not sid or not _SAFE_TOKEN_RE.match(sid) or ".." in sid:
+        raise ValueError(f"Invalid snapshot_id {snapshot_id!r}: must match {_SAFE_TOKEN_RE.pattern} without '..'")
+    slug_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", sid).strip("._-")[:48] or "wave"
+    idem_key = _canonical_sha256({
+        "kind": "gate_rejection_feedback",
+        "snapshot_id": sid,
+        "freeze_dir": str(fdir),
+        "violations": violations,
+    })
+    fb_slug = f"gate_reject_{slug_prefix}_{idem_key[:8]}"
+    pub_fb_dir = assert_path_within(raw_root, Path("public") / "research_feedback" / "loop_feedback" / fb_slug)
+    pub_fb_dir.mkdir(parents=True, exist_ok=True)
+    sandbox_fb_md = f"feedback/loop_feedback/{fb_slug}/FEEDBACK.md"
+    sandbox_fb_json = f"feedback/loop_feedback/{fb_slug}/FEEDBACK.json"
+
+    md_lines = [
+        f"# Wave Snapshot Gate Rejection Feedback (`{sid}`)",
+        "",
+        "This research wave did **not** enter blind A/B evaluation (`eval-snapshot`) because its frozen snapshot failed automated gate checks.",
+        "",
+        "## Exact Machine-Generated Gate Violations",
+        *[f"- `{v}`" for v in violations],
+    ]
+    if any("A1_CARD.json" in v for v in violations):
+        from .machine_card import (
+            ALLOWED_CARD_TOP_KEYS,
+            ALLOWED_METHOD_KEYS,
+            DEFAULT_MAX_INJECTED_CARD_BYTES,
+            MACHINE_CARD_SCHEMA,
+        )
+
+        md_lines.extend([
+            "",
+            f"## Authoritative Optional `desk/A1_CARD.json` Schema (`{MACHINE_CARD_SCHEMA}`)",
+            f"- Serialized size limit: `<= {int(DEFAULT_MAX_INJECTED_CARD_BYTES)}` bytes (UTF-8 compact JSON).",
+            f"- Allowed top-level keys ONLY: `{sorted(ALLOWED_CARD_TOP_KEYS)}` (`schema` must equal `{MACHINE_CARD_SCHEMA!r}`).",
+            f"- Allowed `methods[i]` keys ONLY: `{sorted(ALLOWED_METHOD_KEYS)}` (`symbol` format `'ctx.ext.<mod>.<fn>'`).",
+            "- Do not include unsupported keys (such as `scope` or `usage`); put concise usage/scope notes inside `summary`, `notes`, `when`, and `returns`, or omit `A1_CARD.json` to use auto-generated signatures.",
+        ])
+    md_lines.extend([
+        "",
+        "## Next Step",
+        "Fix the reported gate violation(s) in your workspace and re-submit via `lab.submit(...)` so the next wave passes automated checks cleanly.",
+    ])
+    md_text = "\n".join(md_lines) + "\n"
+
+    fb_doc: dict[str, Any] = {
+        "schema": "trajectory.research_handoff_feedback.v2",
+        "kind": "wave_gate_rejection_feedback",
+        "eval_id": fb_slug,
+        "snapshot_id": sid,
+        "scope": "dev_handoff",
+        "verdict": "GATE_REJECTED",
+        "capability_gain_proven": False,
+        "gate_violations": violations,
+        "usage_summary": {
+            "observable_cases": 0,
+            "any_B_read": False,
+            "any_B_imported_or_called": False,
+            "any_B_benefited": False,
+        },
+        "per_case_briefs": [],
+        "sandbox_feedback_md": sandbox_fb_md,
+        "sandbox_feedback_json": sandbox_fb_json,
+    }
+    fb_json_p = pub_fb_dir / "FEEDBACK.json"
+    fb_md_p = pub_fb_dir / "FEEDBACK.md"
+    _write_json_atomic(fb_json_p, fb_doc)
+    _write_text_atomic(fb_md_p, md_text)
+    _write_json_atomic(
+        pub_fb_dir / "HISTORY_INDEX.json",
+        {
+            "schema": "trajectory.research_history_index.v1",
+            "kind": "dev_handoff_feedback",
+            "eval_id": fb_slug,
+            "snapshot_id": sid,
+            "source_family_id": f"gate_feedback:{fb_slug}",
+            "feedback_md": "FEEDBACK.md",
+            "feedback_json": "FEEDBACK.json",
+        },
+    )
+
+    emitted = None
+    if emit:
+        emitted = emit_loop_event(
+            root,
+            kind="feedback",
+            source_ref=f"gate:{sid}",
             payload={
-                "eval_id": str(eval_id),
-                "snapshot_id": str(snapshot_id),
-                "scope": str(scope),
-                "pair_key": pair_key,
-                "case_ids": case_ids,
-                "verdict": fb_doc["verdict"],
-                "capability_gain_proven": fb_doc["capability_gain_proven"],
-                "offline": bool(offline),
+                "eval_id": fb_slug,
+                "snapshot_id": sid,
+                "scope": "dev_handoff",
+                "pair_key": "",
+                "case_ids": [],
+                "verdict": "GATE_REJECTED",
+                "capability_gain_proven": False,
+                "offline": False,
                 "usage_summary": fb_doc["usage_summary"],
-                "counts": fb_doc["counts"],
-                "regressions": fb_doc["regressions"],
-                "per_case_briefs": per_case_briefs if is_dev_scope else [],
+                "gate_violations": violations,
+                "per_case_briefs": [],
                 "feedback_json_path": str(fb_json_p),
                 "feedback_md_path": str(fb_md_p),
                 "sandbox_feedback_md": sandbox_fb_md,
                 "sandbox_feedback_json": sandbox_fb_json,
             },
-            idempotency_key=_canonical_sha256({"kind": "feedback", "eval_id": str(eval_id), "pair_key": pair_key}),
+            idempotency_key=idem_key,
         )
 
     return {
@@ -1719,6 +2004,7 @@ def build_handoff_feedback(
 __all__ = [
     "build_handoff_feedback",
     "collect_pass2_observations",
+    "emit_gate_rejection_feedback",
     "emit_loop_event",
     "read_loop_events",
     "rebuild_loop_cursor",

@@ -19,6 +19,11 @@ def render_reference_full(output, *, binding, meta, source, ref, receipt,
     from library.common import write_json
     from library.coupling_modes import load_contract, matrices
     from library.model import set_free
+    from core.sim.passive_joints import (
+        apply_reference_passive_joints,
+        resolve_reference_passive_joints,
+        resolve_rehearsal_passive_joints,
+    )
     from final_video import FinalVideo, camera_track
     from bimanual_preview import check_movie
 
@@ -53,10 +58,22 @@ def render_reference_full(output, *, binding, meta, source, ref, receipt,
                 and m.geom_group[i] != 3 and alpha[i] > 0 and m.geom_rbound[i] > 0]
     if not geom_ids:
         raise ValueError('Reference has no visible tracked geometry for camera bounds')
+    _, ref_pj_pos, ref_pj_qadrs = resolve_reference_passive_joints(
+        m,
+        source,
+        expected_names=getattr(binding, 'monitored', None),
+        controlled_joint_ids={int(j) for j in binding.jids},
+        expected_frames=len(frames),
+        strict=True,
+    )
 
     def pose(index, rehearsal=None, *, bounds_only=False):
-        hand_poses, joints, object_poses = (
-            (ref['root_pose'], ref['q_command'], source['object_pose']) if rehearsal is None else rehearsal)
+        if rehearsal is None:
+            hand_poses, joints, object_poses = ref['root_pose'], ref['q_command'], source['object_pose']
+            pj_qadrs, pj_pos = ref_pj_qadrs, ref_pj_pos
+        else:
+            hand_poses, joints, object_poses = rehearsal[:3]
+            pj_qadrs, pj_pos = rehearsal[3] if len(rehearsal) > 3 and rehearsal[3] is not None else ([], None)
         for hi, hand in enumerate(binding.hands):
             set_free(m, d, hand['free_id'], hand_poses[index, hi])
         d.qpos[binding.qadr] = joints[index]
@@ -70,6 +87,8 @@ def render_reference_full(output, *, binding, meta, source, ref, receipt,
                 m.geom_rgba[ids, 3] = alpha[ids]
                 if obj['free_id'] is not None:
                     set_free(m, d, obj['free_id'], object_poses[index, obj['source_index']])
+        if pj_qadrs:
+            apply_reference_passive_joints(m, d, pj_qadrs, pj_pos[index])
         # Visual bounds and rendering depend strictly on kinematics/camera/light/tendon poses,
         # never on collision or dynamics constraints; avoiding mj_forward skips thousands of
         # redundant CoACD collision solves with bit-identical EGL pixel output.
@@ -126,9 +145,17 @@ def render_reference_full(output, *, binding, meta, source, ref, receipt,
                                          np.abs(native_clock[after] - relative), before, after)
                 capture = list(coupling['capture_entities'])
                 object_indices = [capture.index(name) for name in meta['objects']]
+                reh_passive = resolve_rehearsal_passive_joints(
+                    m,
+                    getattr(binding, 'monitored', None),
+                    coupling,
+                    samples,
+                    native_frames,
+                )
                 replay = (matrices(samples['actual_wrist_root_pose'][native_frames]),
                           samples['q_actual'][native_frames],
-                          matrices(samples['actual_body_pose'][native_frames][:, object_indices]))
+                          matrices(samples['actual_body_pose'][native_frames][:, object_indices]),
+                          reh_passive)
                 movie = stage / 'privileged_rehearsal.mp4'
                 with FinalVideo(m, opt, track, points, movie, fps,
                                 presentation_times=None if constant_rate else presentation) as rehearsal_views:

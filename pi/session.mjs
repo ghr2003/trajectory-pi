@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve, dirname } from 'node:path';
@@ -18,6 +18,13 @@ import {
   trajectoryContext,
 } from './context.mjs';
 import { bindModelBudget, chargeTool, verifyBudgetBinding } from './budget.mjs';
+import {
+  PRODUCTION_SANDBOX_REUSE_GUIDE,
+  TURN1_RECON_GUIDANCE,
+  WORKBENCH_KIN_REFERENCE,
+  WORKBENCH_META_AND_CONVENTIONS,
+  WORKBENCH_PITFALLS,
+} from './workbench_prompt_reference.mjs';
 
 const here = dirname(new URL('.', import.meta.url).pathname);
 
@@ -31,24 +38,22 @@ export const SYSTEM_PROMPT = `Synthesize and physically repair Pass 2 bimanual m
 
 ## 2. Exact High-Frequency Workbench API (\`python\` tool)
 Preloaded globals: \`ctx\`, \`np\`, \`mujoco\`, \`math\`, \`json\`, \`Rotation\`, \`Pose\`, \`diff_contacts\`, \`normalize_contact_plan\`, \`compute_contact_plan_digest\`.
-Attributes: \`ctx.model\`, \`ctx.data\`, \`ctx.meta\` (read-only indices, chains, \`embodiment_card\`, \`phase_contract_breakpoints_s\`, \`opening_summary\` with per-object \`local_aabb_m\`), \`ctx.workspace\`, \`ctx.goal\`, \`ctx.math\` (\`quat_slerp_wxyz\`, \`quat_hemisphere_align\`, \`smoothstep\`, \`mj_jac_view\`, \`mesh_local_points(ctx.model, body_id, include_primitives=True)\`), \`ctx.kin\`.
+Attributes: \`ctx.model\`, \`ctx.data\`, \`ctx.meta\` (read-only dict — use \`ctx.meta['opening_summary']\`, \`ctx.meta['phase_contract']\`, \`ctx.meta['phase_contract_breakpoints_s']\`, \`ctx.meta['embodiment_card']\`, \`ctx.meta['eval_native_params']\`), \`ctx.workspace\`, \`ctx.goal\`, \`ctx.math\` (\`quat_slerp_wxyz\`, \`quat_hemisphere_align\`, \`smoothstep\`, \`mj_jac_view\`, \`mesh_local_points(ctx.model, body_id, include_primitives=True)\`), \`ctx.kin\`.
+${WORKBENCH_META_AND_CONVENTIONS}
 
 - **Candidates & High-Level White-Box Edits (immutable, zero implicit smoothing, \`EditOutcome\` auto-unwraps in \`eval_native\`)**:
-  - \`c0 = ctx.base(cid=None, *, tail=None)\` -> \`Candidate\`. \`c0.dense_commands\` is a read-only dict (access via \`['key']\`, not attributes): for N controls and H hands, keys are \`'wrist_position_world_m'\` [N,H,3], \`'wrist_quaternion_wxyz'\` [N,H,4], \`'actuator_target'\` [N,nu], \`'actual_time_s'\` and \`'reference_time_s'\` [N+1], and \`'hand_order'\`. The final physical step may extend past the exact reference end.
+  - \`c0 = ctx.base(cid=None, *, tail=None)\` -> \`Candidate\`. The final physical step may extend past the exact reference end.
   - \`c.edit_window(t_range, ramp_s=0.05, wrist_delta=None, joint_delta=None)\` -> \`EditOutcome\` (simultaneous smooth-ramped wrist \`{side: [dx,dy,dz] | [dx,dy,dz,rx,ry,rz] | {pos, rotvec, frame, pivot}}\` + joint \`{chain_id_or_actuator: delta_rad}\` with bound-clipping telemetry; \`out.ok\`, \`out.reason\`, \`out.cand\`, \`out.brief()\`, chainable)
   - \`c.blend_window(other, t_range, alpha=1.0, ramp_s=0.05, scope='all')\` -> \`EditOutcome\` (SLERP-consistent blend toward \`Candidate\`/\`EditOutcome\`/\`'base'\`/\`'video'\`; use \`scope=['chain_3', 'chain_4']\` or \`'wrists'\` to restore idle chains/wrists to Real RGB \`'video'\` in 1 line)
-  - Low-level always open: \`ctx.from_dense(wrist_position_world_m, wrist_quaternion_wxyz, actuator_target, actual_time_s, reference_time_s, *, clip_to_bounds=False)\`, \`c.translate(...)\`, \`c.rotate(...)\`, \`c.add_joints(...)\`, \`c.set_joints(...)\`
+  - Low-level always open: \`ctx.from_dense(wrist_position_world_m, wrist_quaternion_wxyz, actuator_target, actual_time_s, reference_time_s, *, clip_to_bounds=False)\` and \`c.with_dense(dense)\`
 - **Parallel Evaluation & Diagnostics**:
   - \`br = ctx.eval_native(cands, window_s=(t0, t1), stop_on_failure=True)\` -> \`BatchResult\` (accepts \`Candidate\` or \`EditOutcome\`; omit \`max_workers\` to auto-use full worker pool; \`br.best\`, \`br.rows\`, \`br.qualified\`, \`br.batch_ref\`; each row \`r\`: \`r.cid\` [pass as \`commit\`'s \`candidate_id\`], \`r.batch_ref\`, \`r.best_checkpoint_id\`, \`r.qualified\`, \`r.max_valid_time_s\`, \`r.first_failure\`, \`r.metrics['diagnostics']\`)
   - \`ctx.diagnose(row_or_batch, t=None, *, detail=True)\` -> \`{first_failure, slip_vec, arm_reachability_violations, all_chain_posture_drift, contact_load_summary, in_hand_stability}\`
   - Each fresh native batch adds an automatic \`[eval]\` line for its best row, even with no print. Check \`video_peak\` against human tracks separately from \`stage3_peak\`, \`smooth\` (executed q / commanded c), \`diag\` (\`idle_max\`/\`act_max\` chain posture drift, \`arm_new_viol\`, \`slip\`), per-object \`load_share\` and \`contact_fraction\`. These are diagnostics. Inspect the actual selected row via \`r.slice_telemetry\`, \`r.contact_telemetry\` and RGB before committing. Unmeasured values remain unknown.
   - \`ctx.intent(t0, t1, *, include_staged_reference=False)\` -> raw video anchor (\`hand_tracks\`/\`ref_track\`, \`anchor_source\`, \`upstream_stage3_vs_raw_video\`)
   - \`ctx.set_state(ref, t)\` / \`ctx.snapshot_state(ref, t)\` / \`ctx.contact_frame(entity_a=None, entity_b=None, *, ref=row, t=t)\` / \`ctx.load_batch(batch_ref, *, load_features=False)\` / \`ctx.history(times_s=...)\`
-- **White-Box Kinematics (\`ctx.kin\`)**:
-  - \`ctx.kin.chains\` -> tuple of \`{chain_id, side, root_body_name, endpoint_body_id, endpoint_body_name, joint_names, actuator_ids}\`
-  - \`ctx.kin.clearance_map(obj_id, side=None, t=None, ref='actual')\` -> \`PrimitiveOutcome\` (1-call isolated per-chain signed \`clearance_mm\`, outward normal, \`normal_force_n\`, \`max_joint_lag_deg\`; \`print(out)\` gives a compact table)
-  - Optional \`ctx.kin.align_and_preload(cand, obj_id, chain_ids, t_range, preload_n=...)\`. For model-specific limits see \`ctx.meta['hands']\` and \`ctx.model.actuator_forcerange\`.
-  - \`ctx.kin.surface_alignment(link_ids, obj_id, *, distmax_m=5.0)\` / \`ctx.kin.contact_lag(row, t=None, *, t_range=None, side=None)\` / \`ctx.kin.follow_object_contacts(...)\` / \`ctx.kin.object_reference_track(obj_id, *, t0=None, t1=None)\` / \`ctx.kin.arm_reachability(side, wrist_pos, wrist_quat, prev_arm_q=None)\` / \`ctx.kin.all_chain_fidelity(row_or_dense, t0=None, t1=None)\`
+${WORKBENCH_KIN_REFERENCE}
+${WORKBENCH_PITFALLS}
 - **Batch workflow**. When useful, build alternatives with NumPy, evaluate them together and inspect a selected row in the same script. The solver chooses the method. For example, with \`outs\` and \`times\` already defined:
   \`\`\`python
   br = ctx.eval_native(outs, stop_on_failure=True)
@@ -59,15 +64,14 @@ Attributes: \`ctx.model\`, \`ctx.data\`, \`ctx.meta\` (read-only indices, chains
 - **Vision (\`ctx.show\` / \`ctx.watch\`)**:
   - \`rec = ctx.show(row, times_s=[t0, t1], *, compare=('rgb', 'staged', 'sim'), scale='manipulation')\` -> 3-way Real RGB vs Stage 3 vs Candidate Sim (pass \`scale='contact_closeup'\` for close contact checks; \`contact_plan\` is optional)
   - \`ctx.watch(t0, t1, *, mode='rgb_and_staged', ref=None)\` (or \`mode='rgb_and_candidate'\`, \`ref=row\`)
-- **Persistent Workspace (\`ctx.workspace\`)**:
-  - \`ctx.workspace.put(key, val)\` / \`ctx.workspace.get(key, default=None)\` / \`ctx.workspace.keys(prefix=None)\` / \`ctx.workspace.delete(key)\`
-  - \`ctx.workspace.save_fn(name, fn_or_src)\` (prefer a source string or a named function defined in this script) / \`ctx.workspace.load_fn(name)\` / \`ctx.workspace.use(name)\` / \`ctx.workspace.source(name)\`
-- Need rare details? Call \`print(ctx.help('kin/'))\` or \`print(ctx.help(search='...'))\` — avoid unnecessary \`ctx.help()\` calls when signatures are already listed above.
+${PRODUCTION_SANDBOX_REUSE_GUIDE}
+- Optional extra details or help search? Call \`print(ctx.help('kin/<name>'))\`, \`print(ctx.help('kin/'))\`, or \`print(ctx.help(search='...'))\`.
 
 ## 3. Fast Synthesis & Delivery Flow
 - **Position-servo force principle**: Position actuators only apply contact force when \`actuator_target\` is commanded past the contact joint angle (\`tau = kp * (u - q)\`, bounded by \`forcerange\`); copying measured \`qpos\` back into \`actuator_target\` drops contact load and lets the object go.
 - **First success first (no plateau grinding)**: Once a candidate passes frozen physics (\`qualified=True\`, no preflight failures), \`ctx.show\` shows no obvious Real RGB defect (including idle chains), and further tweaks hit diminishing returns or oscillation, call \`commit\` immediately instead of over-polishing. Pre-commit \`midrun_visual_check\` is non-destructive and zero-rewind: if approved it locks progress right away; if blocked, committed head stays untouched and it returns the exact \`blocking_axes\` and \`objective_discrepancy\` for a single targeted fix.
 - **Round-trip budget**: Every tool round-trip adds model reasoning latency; combine related diagnostics, multi-candidate \`eval_native\` sweeps, \`br.best\` inspection, and \`ctx.show(br.best, ...)\` in the same Python call (\`timeout_s\` defaults to 30 s, explicitly configurable up to 120 s) instead of separate follow-up turns solely for \`load_batch\` printing or \`ctx.show\`. Use \`opening_summary['baseline_eval']['head_geometry']['objects'][oid]['local_aabb_m']\` and \`ctx.math.mesh_local_points\` instead of manually unpacking \`model.mesh_vert\`.
+${TURN1_RECON_GUIDANCE}
 1. **Start**. Reuse the opening \`baseline_eval\` with \`ctx.load_batch(batch_ref)\` when it covers the same head and window. Otherwise evaluate \`ctx.base()\`. Check the first failure, \`ctx.intent(t0, t1, include_staged_reference=True)\` and Real RGB.
 2. **Solve**. Batch related trials when practical to reduce round trips. Keep idle chains close to the demonstration and check load distribution and continuity across seams. For longer scripts set \`timeout_s\` explicitly (default 30 s, up to 120 s).
 3. **3-way visual check & incremental \`commit\`**: Before committing across a contact transition, call \`ctx.show(row, times_s=[...], compare=('rgb', 'staged', 'sim'))\`. Then call \`commit\` and advance incrementally at natural phase boundaries.
@@ -76,7 +80,7 @@ Attributes: \`ctx.model\`, \`ctx.data\`, \`ctx.meta\` (read-only indices, chains
 - \`python({code, timeout_s?, window_s?})\`: Read-only workbench sandbox (never mutates committed head).
 - \`commit({batch_ref, candidate_id, checkpoint_id? | requested_prefix_steps?, expected_head_revision?, commit?, episode_id?})\`: Commits a verified prefix (\`candidate_id=row.cid\`, \`batch_ref=row.batch_ref\`, \`checkpoint_id=row.best_checkpoint_id\`; \`commit=False\` previews without mutating head). Check \`actionable_summary\` for progress vs \`task_end\` and seam smoothness.
 - \`rewind({before_reference_time_s, reason, expected_head_revision?})\`: Rewinds only to the earliest offending boundary whenever drift, distorted idle chains, or downstream failure occurs.
-- \`finish({})\` checks readiness before independent replay and visual review at \`task_end\`. A short-run stop target does not replace the task end. If critical evidence is occluded, inspect adjacent real frames. If still unresolved, report \`STOP_REASON: blocked_needs_human\` on its own line.
+- \`finish({})\` checks readiness before independent replay and visual review at \`task_end\`. A short-run stop target does not replace the task end. If critical evidence is occluded or a physical constraint is unresolvable (for example, missing scene support in the frozen model after exhausting rewind and alternative contact geometry), inspect adjacent real frames and if still unresolved report \`STOP_REASON: blocked_needs_human\` on its own line.
 - Never emit \`STOP_REASON\` early while budget remains and \`rewind\` / alternative contact geometry can advance toward \`task_end\`. Optional read-only research deliverables may appear under \`ctx.workspace.keys('research_offer/')\`; inspect, adapt, or ignore them based strictly on real demonstration and physics verification.`;
 
 export const READ_ONLY_HANDOFF_TOOLS = Object.freeze(
@@ -879,6 +883,7 @@ export function createSessionRelayController({
   let lastAssistantText = '';
   let handoffBrief = '';
   let taskFinished = false;
+  let cleanStopReason = null;
   let state = 'active'; // 'active' | 'handoff_requested' | 'handoff_complete'
   let relayRequested = false;
   let relayReason = null;
@@ -1136,29 +1141,101 @@ export function createSessionRelayController({
     };
   };
 
+  const isSymlinkSafeFileTarget = targetPath => {
+    if (!targetPath) return false;
+    try {
+      if (resolvedControllerDir && lstatSync(resolvedControllerDir).isSymbolicLink()) return false;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false;
+    }
+    try {
+      if (lstatSync(targetPath).isSymbolicLink()) return false;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false;
+    }
+    return true;
+  };
+
   const writeHandoffFileSync = () => {
     if (!relayRequested || taskFinished || !handoffPath) return null;
+    if (!isSymlinkSafeFileTarget(handoffPath)) return null;
     const doc = buildHandoffDocument();
     atomicWriteJsonSync(handoffPath, doc);
     return doc;
   };
 
+  const readControllerStatusSafeSync = () => {
+    if (!isSymlinkSafeFileTarget(controllerStatusPath)) return null;
+    if (!existsSync(controllerStatusPath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(controllerStatusPath, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const clearCleanStopControllerStatusSync = () => {
+    const existing = readControllerStatusSafeSync();
+    if (!existing || !Object.prototype.hasOwnProperty.call(existing, 'clean_stop_reason')) return false;
+    const cleaned = { ...existing };
+    delete cleaned.clean_stop_reason;
+    atomicWriteJsonSync(controllerStatusPath, cleaned);
+    return true;
+  };
+
+  const writeCleanStopControllerStatusSync = reason => {
+    if (!reason || !VALID_CLEAN_STOP_REASONS.has(reason) || relayRequested || taskFinished || !controllerStatusPath) {
+      return null;
+    }
+    const existing = readControllerStatusSafeSync();
+    if (existing === null) return null;
+    const updated = {
+      ...existing,
+      status: 'returned',
+      returncode: 0,
+      run_id: existing.run_id ?? config.run_id ?? null,
+      release_id: existing.release_id ?? config.release?.release_id ?? null,
+      relay_requested: false,
+      clean_stop_reason: reason,
+      finished_unix_s: Date.now() / 1000,
+    };
+    atomicWriteJsonSync(controllerStatusPath, updated);
+    return { controllerStatusPath, cleanStopReason: reason };
+  };
+
+  const finalizeBudgetExhaustedIfNeeded = () => {
+    if (taskFinished || relayRequested) return null;
+    if (!cleanStopReason && isBudgetExhaustedSync(readWorkingDocSync(workingPath))) {
+      cleanStopReason = 'budget_exhausted';
+    }
+    if (cleanStopReason) {
+      return writeCleanStopControllerStatusSync(cleanStopReason);
+    }
+    return null;
+  };
+
   const finalizeControllerReturn = () => {
-    if (!relayRequested || taskFinished) return null;
+    if (taskFinished) {
+      clearCleanStopControllerStatusSync();
+      return null;
+    }
+    if (!relayRequested) {
+      return finalizeBudgetExhaustedIfNeeded()
+        ? { handoffPath: null, controllerStatusPath, handoff: null, cleanStopReason }
+        : null;
+    }
     const handoff = writeHandoffFileSync();
-    if (controllerStatusPath) {
-      let existing = {};
-      try {
-        if (existsSync(controllerStatusPath)) existing = JSON.parse(readFileSync(controllerStatusPath, 'utf8'));
-      } catch {
-        existing = {};
-      }
+    const existing = readControllerStatusSafeSync();
+    if (existing !== null) {
+      const cleaned = { ...existing };
+      delete cleaned.clean_stop_reason;
       const updated = {
-        ...existing,
+        ...cleaned,
         status: 'returned',
         returncode: 0,
-        run_id: existing.run_id ?? config.run_id ?? null,
-        release_id: existing.release_id ?? config.release?.release_id ?? null,
+        run_id: cleaned.run_id ?? config.run_id ?? null,
+        release_id: cleaned.release_id ?? config.release?.release_id ?? null,
         relay_requested: true,
         relay_reason: relayReason,
         trigger_kind: triggerKind,
@@ -1173,6 +1250,11 @@ export function createSessionRelayController({
   const extension = pi => {
     pi.on('turn_start', () => {
       lastTurnProviderTokens = null;
+      lastAssistantText = '';
+      if (cleanStopReason) {
+        cleanStopReason = null;
+        clearCleanStopControllerStatusSync();
+      }
     });
 
     pi.on('message_end', event => {
@@ -1768,6 +1850,8 @@ export function createSessionRelayController({
       const toolMsg = { role: 'toolResult', toolName: event?.toolName, isError: event?.isError, content: event?.content, details: event?.details };
       if (isFinishDeliveryResult(toolMsg)) {
         taskFinished = true;
+        cleanStopReason = null;
+        clearCleanStopControllerStatusSync();
         return;
       }
       recordCandidateRefsFromToolResult(event?.toolName, value, Boolean(event?.isError), event?.details);
@@ -1952,7 +2036,16 @@ export function createSessionRelayController({
     // Hook 3: Stop Hook (Pi SDK 1.3.0 agent_before_settle) with strict priority chain:
     // User abort/budget/error > pending_execution > explicit clean_stop_reason > stop_after_reference_s > Relay handoff > Formal delivery > Goal continue reminder
     pi.on('agent_before_settle', async event => {
-      if (event?.outcome !== 'completed') return undefined;
+      if (event?.outcome !== 'completed') {
+        if (event?.outcome === 'aborted' && !relayRequested && !taskFinished) {
+          const abortedWorkingDoc = readWorkingDocSync(workingPath);
+          if (isBudgetExhaustedSync(abortedWorkingDoc)) {
+            cleanStopReason = 'budget_exhausted';
+            writeCleanStopControllerStatusSync(cleanStopReason);
+          }
+        }
+        return undefined;
+      }
       if (inFlightToolCalls.size > 0) return undefined;
       if (Array.isArray(event?.context?.pendingMessages) && event.context.pendingMessages.length > 0) return undefined;
       if (event?.continue === true) return undefined;
@@ -1962,13 +2055,23 @@ export function createSessionRelayController({
       const workingHead = readWorkingHeadSync(workingPath);
 
       // 1. User abort / budget exhausted
-      if (isBudgetExhaustedSync(workingDoc)) return undefined;
+      if (isBudgetExhaustedSync(workingDoc)) {
+        if (!relayRequested && !taskFinished) {
+          cleanStopReason = 'budget_exhausted';
+          writeCleanStopControllerStatusSync(cleanStopReason);
+        }
+        return undefined;
+      }
 
       // 2. pending_execution MUST NEVER be preempted by STOP_REASON, stop_after_reference_s, relay, or terminal checks
       const activePendingExec = pendingExecution || workingHead?.pendingExecution || null;
-      if (!activePendingExec) {
-        const cleanStopReason = extractCleanStopReason(lastAssistantText);
-        if (cleanStopReason) return undefined;
+      if (!activePendingExec && !relayRequested && !taskFinished) {
+        const extractedStopReason = extractCleanStopReason(lastAssistantText);
+        if (extractedStopReason) {
+          cleanStopReason = extractedStopReason;
+          writeCleanStopControllerStatusSync(cleanStopReason);
+          return undefined;
+        }
       }
 
       let goalState = workingDoc?.facts?.goal_state ?? null;
@@ -2176,10 +2279,12 @@ export function createSessionRelayController({
     get peakCommittedTimeS() { return peakCommittedTimeS; },
     get rewindCount() { return rewindCount; },
     get taskFinished() { return taskFinished; },
+    get cleanStopReason() { return cleanStopReason; },
     get forcedStopGuard() { return forcedStopGuard; },
     get handoffBrief() { return handoffBrief; },
     buildHandoffDocument,
     writeHandoffFileSync,
+    finalizeBudgetExhaustedIfNeeded,
     finalizeControllerReturn,
   };
 }

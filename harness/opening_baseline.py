@@ -254,26 +254,9 @@ def _extract_compact_phases(
     *,
     max_items: int = 24,
 ) -> tuple[list[dict[str, Any]], int, bool]:
-    if not isinstance(phase_contract, Mapping):
-        return [], 0, False
-    from workbench.telemetry import _extract_contract_phase_entries
+    from .opening_contract_summary import extract_compact_phases
 
-    raw = [p for p in _extract_contract_phase_entries(phase_contract) if isinstance(p, Mapping)]
-    total = len(raw)
-    truncated = total > int(max_items)
-    out: list[dict[str, Any]] = []
-    for p in raw[: int(max_items)]:
-        tr = p.get("reference_times_s")
-        t0 = _finite_float_or_none(tr[0]) if isinstance(tr, (list, tuple)) and len(tr) == 2 else None
-        t1 = _finite_float_or_none(tr[1]) if isinstance(tr, (list, tuple)) and len(tr) == 2 else None
-        out.append({
-            "phase_id": p.get("phase_id"),
-            "entity": p.get("entity"),
-            "hands": list(p.get("hands") or ()),
-            "role": p.get("role"),
-            "reference_times_s": [round(t0, 6), round(t1, 6)] if (t0 is not None and t1 is not None) else None,
-        })
-    return out, total, truncated
+    return extract_compact_phases(phase_contract, max_items=max_items)
 
 
 def _opening_geometry(ctx: Any) -> dict[str, Any]:
@@ -387,52 +370,38 @@ def build_opening_summary(
                         seen_o.append(ent)
             objects = seen_o
 
-    hand_chains: list[dict[str, Any]] = []
-    physics_card: dict[str, Any] = {"dt_s": dt_s}
-    if model is not None:
-        from workbench.kin_api import discover_active_chains
+    from .opening_contract_summary import (
+        build_acceptance_contract_summary,
+        build_scene_hand_physics_cards,
+    )
 
-        b_hands = getattr(getattr(scene, "b", None), "hands", None) if scene is not None else None
-        meta_hands = []
-        if isinstance(b_hands, (list, tuple)):
-            for bh in b_hands:
-                if isinstance(bh, Mapping):
-                    meta_hands.append(dict(bh))
-        chains = discover_active_chains(model, {"hands": meta_hands} if meta_hands else None)
-        by_side: dict[str, list[str]] = {}
-        for ch in chains:
-            side = str(ch.get("side") or "unknown")
-            by_side.setdefault(side, []).append(str(ch.get("chain_id") or ch.get("name") or ""))
-        for bh in meta_hands:
-            side = str(bh.get("side") or "")
-            if not side:
-                continue
-            qadr = bh.get("qadr")
-            hand_chains.append({
-                "side": side,
-                "n_joints": int(len(qadr)) if qadr is not None else None,
-                "chain_ids": by_side.get(side, []),
-            })
-        if not hand_chains and by_side:
-            for side, cids in sorted(by_side.items()):
-                hand_chains.append({"side": side, "n_joints": None, "chain_ids": cids})
-        aids = {str(ch["chain_id"]): [int(a) for a in ch["actuator_ids"] if int(a) >= 0] for ch in chains}
-        from workbench._meta_cards import build_chain_kinematics_summary
+    hand_chains, physics_card = build_scene_hand_physics_cards(model, scene, dt_s=dt_s)
 
-        chain_kin = build_chain_kinematics_summary(model, chains)
-        for hand in hand_chains:
-            hand["actuator_ids"] = {cid: aids[cid] for cid in hand["chain_ids"]}
-            hand["kinematics"] = {cid: chain_kin[cid] for cid in hand["chain_ids"] if cid in chain_kin}
-        bound_objects = getattr(getattr(scene, "b", None), "objects", ()) or ()
-        physics_card.update(
-            hand_order=[str(h["side"]) for h in meta_hands if h.get("side")],
-            nu=int(model.nu), integrator=int(model.opt.integrator), impratio=float(model.opt.impratio),
-            object_mass_kg={
-                str(o["id"]): sum(float(model.body_mass[b]) for b in o["body_ids"])
-                for o in bound_objects if isinstance(o, Mapping) and "id" in o and o.get("body_ids") is not None
-            },
-            kinematics_frame="root_local",
-        )
+    native_contract_doc: Mapping[str, Any] | None = None
+    eval_contract_doc: Mapping[str, Any] | None = None
+    if callable(getattr(tools, "_resolve_native_contract_path", None)):
+        try:
+            nc_p = tools._resolve_native_contract_path()
+            if nc_p is not None and Path(nc_p).is_file():
+                parsed_nc = json.loads(Path(nc_p).read_text(encoding="utf-8"))
+                if isinstance(parsed_nc, Mapping):
+                    native_contract_doc = parsed_nc
+        except (OSError, ValueError, TypeError, ProtocolError):
+            native_contract_doc = None
+    if callable(getattr(tools, "_resolve_evaluation_contract_path", None)):
+        try:
+            ec_p = tools._resolve_evaluation_contract_path()
+            if ec_p is not None and Path(ec_p).is_file():
+                parsed_ec = json.loads(Path(ec_p).read_text(encoding="utf-8"))
+                if isinstance(parsed_ec, Mapping):
+                    eval_contract_doc = parsed_ec
+        except (OSError, ValueError, TypeError, ProtocolError):
+            eval_contract_doc = None
+    acceptance_contract = build_acceptance_contract_summary(
+        native_contract=native_contract_doc,
+        evaluation_contract=eval_contract_doc,
+        phase_contract=phase_contract,
+    )
 
     phases, total_phases, phases_truncated = _extract_compact_phases(phase_contract)
     ref_sha = _resolve_reference_sha256(tools)
@@ -477,6 +446,7 @@ def build_opening_summary(
             "actual_time_s": ["N+1"], "reference_time_s": ["N+1"],
         },
         "physics_card": physics_card,
+        "acceptance_contract": acceptance_contract,
         "phases": phases,
         "total_phases": total_phases,
         "phases_truncated": phases_truncated,

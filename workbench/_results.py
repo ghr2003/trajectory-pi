@@ -46,12 +46,16 @@ def unfreeze_for_json(value: Any) -> Any:
 
 
 def _finite_float_or_none(val: Any) -> float | None:
-    if val is None or val == UNMEASURED or isinstance(val, bool):
+    if val is None or isinstance(val, (bool, np.bool_, complex, np.complexfloating)):
+        return None
+    if isinstance(val, str) and val == UNMEASURED:
         return None
     if isinstance(val, np.ndarray):
-        if val.size != 1:
+        if val.size != 1 or val.dtype.kind in ('b', 'c'):
             return None
         val = val.reshape(-1)[0]
+        if isinstance(val, (bool, np.bool_, complex, np.complexfloating)) or (isinstance(val, str) and val == UNMEASURED):
+            return None
     try:
         f = float(val)
     except (TypeError, ValueError):
@@ -59,9 +63,9 @@ def _finite_float_or_none(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
-def _finite_or_unmeasured(val: Any) -> float | str:
+def _finite_or_unmeasured(val: Any, *, ndigits: int = 3) -> float | str:
     fv = _finite_float_or_none(val)
-    return round(fv, 3) if fv is not None else UNMEASURED
+    return round(fv, ndigits) if fv is not None else UNMEASURED
 
 
 def _short_region_tag(token: str) -> str:
@@ -79,13 +83,20 @@ def format_drift_summary(pos_mm: Any, rot_deg: Any, jnt_deg: Any) -> str | None:
     return f'drift={p_s}/{r_s}/j={j_s}'
 
 
-def format_force_summary(wrist_max_force_n: Any, palm_table_max_force_n: Any) -> str | None:
-    w_v, p_v = _finite_float_or_none(wrist_max_force_n), _finite_float_or_none(palm_table_max_force_n)
-    if w_v is None and p_v is None:
+def format_force_summary(
+    wrist_max_force_n: Any,
+    palm_table_max_force_n: Any,
+    wrist_max_torque_nm: Any = UNMEASURED,
+) -> str | None:
+    w_v = _finite_float_or_none(wrist_max_force_n)
+    t_v = _finite_float_or_none(wrist_max_torque_nm)
+    p_v = _finite_float_or_none(palm_table_max_force_n)
+    if w_v is None and t_v is None and p_v is None:
         return None
     w_s = f'{w_v:.1f}N' if w_v is not None else UNMEASURED
+    t_part = f'/{t_v:.2f}Nm' if t_v is not None else ''
     p_s = f'{p_v:.1f}N' if p_v is not None else UNMEASURED
-    return f'force=wrist:{w_s}/palm_tbl:{p_s}'
+    return f'force=wrist:{w_s}{t_part}/palm_tbl:{p_s}'
 
 
 def format_smoothness_summary(smoothness: Any, *, include_p99: bool = False) -> str | None:
@@ -322,7 +333,7 @@ class RolloutResult:
         'checkpoints', 'best_checkpoint_id', 'features', 'known', 'field_meta', 'metrics',
         'max_self_pen_mm', 'max_obj_table_pen_mm', 'finger_contact_ratios',
         'wrist_pos_drift_mm', 'wrist_rot_drift_deg', 'joint_drift_deg', 'drift_by_hand',
-        'wrist_max_force_n', 'palm_table_max_force_n', 'wrist_force_by_hand', 'palm_table_force_by_hand',
+        'wrist_max_force_n', 'wrist_max_torque_nm', 'palm_table_max_force_n', 'wrist_force_by_hand', 'palm_table_force_by_hand',
         'window_s', 'control_times_s',
         'generator_id', 'representation', 'compiled_digest', 'command_plan_ref',
         '_dense_commands', 'materialized', 'commit_blocked_reason',
@@ -351,6 +362,7 @@ class RolloutResult:
         joint_drift_deg: float | str | None = UNMEASURED,
         drift_by_hand: Mapping[str, Any] | None = None,
         wrist_max_force_n: float | str | None = UNMEASURED,
+        wrist_max_torque_nm: float | str | None = UNMEASURED,
         palm_table_max_force_n: float | str | None = UNMEASURED,
         wrist_force_by_hand: Mapping[str, Any] | None = None,
         palm_table_force_by_hand: Mapping[str, Any] | None = None,
@@ -392,14 +404,16 @@ class RolloutResult:
         w_pos = _finite_or_unmeasured(wrist_pos_drift_mm)
         w_rot = _finite_or_unmeasured(wrist_rot_drift_deg)
         j_deg = _finite_or_unmeasured(joint_drift_deg)
-        w_frc = _finite_or_unmeasured(wrist_max_force_n)
-        pt_frc = _finite_or_unmeasured(palm_table_max_force_n)
+        w_frc = _finite_or_unmeasured(wrist_max_force_n, ndigits=4)
+        w_trq = _finite_or_unmeasured(wrist_max_torque_nm, ndigits=4)
+        pt_frc = _finite_or_unmeasured(palm_table_max_force_n, ndigits=4)
 
         metrics_d = dict(metrics or {})
         metrics_d.setdefault('wrist_pos_drift_mm', w_pos)
         metrics_d.setdefault('wrist_rot_drift_deg', w_rot)
         metrics_d.setdefault('joint_drift_deg', j_deg)
         metrics_d.setdefault('wrist_max_force_n', w_frc)
+        metrics_d.setdefault('wrist_max_torque_nm', w_trq)
         metrics_d.setdefault('palm_table_max_force_n', pt_frc)
         metrics_d.setdefault('cumulative_video_cost_vs_pass1', UNMEASURED)
 
@@ -425,7 +439,7 @@ class RolloutResult:
             finger_contact_ratios=freeze_readonly(dict(finger_contact_ratios)) if isinstance(finger_contact_ratios, Mapping) and finger_contact_ratios else UNMEASURED,
             wrist_pos_drift_mm=w_pos, wrist_rot_drift_deg=w_rot, joint_drift_deg=j_deg,
             drift_by_hand=freeze_readonly(dict(drift_by_hand)) if isinstance(drift_by_hand, Mapping) and drift_by_hand else MappingProxyType({}),
-            wrist_max_force_n=w_frc, palm_table_max_force_n=pt_frc,
+            wrist_max_force_n=w_frc, wrist_max_torque_nm=w_trq, palm_table_max_force_n=pt_frc,
             wrist_force_by_hand=freeze_readonly(dict(wrist_force_by_hand)) if isinstance(wrist_force_by_hand, Mapping) and wrist_force_by_hand else MappingProxyType({}),
             palm_table_force_by_hand=freeze_readonly(dict(palm_table_force_by_hand)) if isinstance(palm_table_force_by_hand, Mapping) and palm_table_force_by_hand else MappingProxyType({}),
             window_s=(float(window_s[0]), float(window_s[1])) if (isinstance(window_s, (list, tuple, np.ndarray)) and len(window_s) == 2) else None,
@@ -527,7 +541,7 @@ class RolloutResult:
         sp = f'{self.max_self_pen_mm:.1f}mm' if isinstance(self.max_self_pen_mm, (int, float)) else UNMEASURED
         tp = f'{self.max_obj_table_pen_mm:.1f}mm' if isinstance(self.max_obj_table_pen_mm, (int, float)) else UNMEASURED
         drift_s = format_drift_summary(self.wrist_pos_drift_mm, self.wrist_rot_drift_deg, self.joint_drift_deg)
-        force_s = format_force_summary(self.wrist_max_force_n, self.palm_table_max_force_n)
+        force_s = format_force_summary(self.wrist_max_force_n, self.palm_table_max_force_n, self.wrist_max_torque_nm)
         smooth_s = format_smoothness_summary(self.smoothness)
         ct_s = format_contact_telemetry_summary(self.contact_telemetry)
         diag_s = format_diagnostics_summary(self.metrics.get('diagnostics'))
@@ -651,7 +665,7 @@ class BatchResult:
             sp = f'{b.max_self_pen_mm:.1f}mm' if isinstance(b.max_self_pen_mm, (int, float)) else UNMEASURED
             tp = f'{b.max_obj_table_pen_mm:.1f}mm' if isinstance(b.max_obj_table_pen_mm, (int, float)) else UNMEASURED
             drift_s = format_drift_summary(b.wrist_pos_drift_mm, b.wrist_rot_drift_deg, b.joint_drift_deg)
-            force_s = format_force_summary(b.wrist_max_force_n, b.palm_table_max_force_n)
+            force_s = format_force_summary(b.wrist_max_force_n, b.palm_table_max_force_n, b.wrist_max_torque_nm)
             smooth_s = format_smoothness_summary(b.smoothness)
             diag_s = format_diagnostics_summary(b.metrics.get('diagnostics'))
             contacts = format_contact_telemetry_summary(b.contact_telemetry)
@@ -702,6 +716,66 @@ def _load_share_text(telemetry: Any) -> str:
     return ' '.join(parts) or UNMEASURED
 
 
+def _preflight_failures_text(metrics: Any) -> str | None:
+    if not isinstance(metrics, Mapping):
+        return None
+
+    def _fmt_item(item: Any) -> str:
+        if isinstance(item, Mapping):
+            cid = str(item.get('condition_id') or item.get('metric') or item.get('reason') or item.get('check') or item.get('name') or '?')
+            val = _finite_float_or_none(item.get('value'))
+            thr = _finite_float_or_none(item.get('threshold') if item.get('threshold') is not None else item.get('limit'))
+            if val is not None and thr is not None:
+                cmp_raw = str(item.get('comparison') or '').strip().lower()
+                if cmp_raw in ('le', '<='):
+                    op = '>'
+                elif cmp_raw in ('lt', '<'):
+                    op = '>='
+                elif cmp_raw in ('ge', '>='):
+                    op = '<'
+                elif cmp_raw in ('gt', '>'):
+                    op = '<='
+                else:
+                    op = 'vs'
+                return f'{cid}({val:.2f}{op}{thr:.2f})'
+            return cid
+        return str(item)[:48]
+
+    def _coerce_items(raw: Any) -> list[Any]:
+        if raw is None or isinstance(raw, (bool, np.bool_)):
+            return []
+        if isinstance(raw, np.ndarray):
+            if raw.size == 0 or raw.dtype.kind == 'b':
+                return []
+            if raw.ndim == 0:
+                return _coerce_items(raw.item())
+            return [x for x in raw.reshape(-1).tolist() if x is not None and not isinstance(x, (bool, np.bool_)) and x != '']
+        if raw == '' or raw == () or raw == []:
+            return []
+        if isinstance(raw, (list, tuple)):
+            return list(raw)
+        if isinstance(raw, Mapping) or isinstance(raw, str):
+            return [raw]
+        return [raw]
+
+    out_parts: list[str] = []
+    pf_items = _coerce_items(metrics.get('final_review_preflight_failures'))
+    if pf_items:
+        tags = [_fmt_item(it) for it in pf_items[:4]]
+        more = f',+{len(pf_items) - 4}' if len(pf_items) > 4 else ''
+        out_parts.append(f"preflight_fail=[{','.join(tags)}{more}]")
+    unk_items = _coerce_items(metrics.get('final_review_preflight_unknowns'))
+    if unk_items:
+        utags = [_fmt_item(it) for it in unk_items[:3]]
+        umore = f',+{len(unk_items) - 3}' if len(unk_items) > 3 else ''
+        out_parts.append(f"preflight_unknown=[{','.join(utags)}{umore}]")
+    pf_err = metrics.get('final_review_preflight_error')
+    pf_err_s = str(pf_err).strip() if pf_err is not None else ''
+    if pf_err_s:
+        out_parts.append(f"preflight_err={pf_err_s[:64]}")
+    return ' '.join(out_parts) if out_parts else None
+
+
 def format_eval_summary(batch: BatchResult) -> str:
     """Describe only this native batch. No history lookup, extra simulation or re-ranking."""
     row = batch.best
@@ -713,9 +787,16 @@ def format_eval_summary(batch: BatchResult) -> str:
     smooth = format_smoothness_summary(row.smoothness, include_p99=True) or f'smooth={UNMEASURED}'
     mvt = _finite_float_or_none(row.max_valid_time_s)
     valid_s = f'{mvt:.6f}s' if mvt is not None else UNMEASURED
+    w_frc = row.wrist_max_force_n if row.wrist_max_force_n != UNMEASURED else slice_tel.get('wrist_max_force_n', UNMEASURED)
+    w_trq = row.wrist_max_torque_nm if row.wrist_max_torque_nm != UNMEASURED else slice_tel.get('wrist_max_torque_nm', UNMEASURED)
+    pt_frc = row.palm_table_max_force_n if row.palm_table_max_force_n != UNMEASURED else slice_tel.get('palm_table_max_force_n', UNMEASURED)
+    force_s = format_force_summary(w_frc, pt_frc, w_trq)
+    pf_s = _preflight_failures_text(row.metrics)
     diag_s = format_diagnostics_summary(row.metrics.get('diagnostics')) if isinstance(row.metrics, Mapping) else None
     parts = [
         head, f'valid={valid_s} fail={format_failure(row)}',
+        *([pf_s] if pf_s else []),
+        *([force_s] if force_s else []),
         f'video_peak={_peak_drift_text(video)}', f'stage3_peak={_peak_drift_text(row.drift_by_hand)}',
         smooth,
         *([diag_s] if diag_s else []),

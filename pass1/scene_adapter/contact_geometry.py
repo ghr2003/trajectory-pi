@@ -94,17 +94,19 @@ class ReferenceGeometry:
         self.joint_names=list(map(str,self.trajectory['joint_names']))
         if self.joint_names!=[self.model.joint(int(j)).name for j in binding.jids]:
             raise ValueError('Reference joint order differs from native Binding')
-        self.passive_names=list(map(str,self.source.get('passive_joint_names',[])))
-        if bool(self.passive_names)!=('passive_joint_positions' in self.source):
-            raise ValueError('Passive articulation reference needs names and per-frame coordinates together')
-        if self.passive_names:
-            values=self.source['passive_joint_positions']
-            if values.shape!=(len(self.t),len(self.passive_names)) or not np.isfinite(values).all():
-                raise ValueError('Passive joint reference does not match the shared clock')
-            for name in self.passive_names:
-                joint=self.model.joint(name).id
-                if joint in binding.jids or self.model.jnt_type[joint] not in (mujoco.mjtJoint.mjJNT_HINGE,mujoco.mjtJoint.mjJNT_SLIDE):
-                    raise ValueError('Passive reference must name a non-controlled scalar joint')
+        from core.sim.passive_joints import (
+            apply_reference_passive_joints,
+            resolve_reference_passive_joints,
+        )
+        self.passive_names, self._passive_positions, self._passive_qadrs = resolve_reference_passive_joints(
+            self.model,
+            self.source,
+            expected_names=getattr(binding, 'monitored', None),
+            controlled_joint_ids=set(int(j) for j in binding.jids),
+            expected_frames=len(self.t),
+            strict=bool(getattr(binding, 'monitored', None)),
+        )
+        self._apply_passive_joints = apply_reference_passive_joints
 
     def valid(self, entity, index):
         if entity in self.hand_columns:
@@ -128,8 +130,8 @@ class ReferenceGeometry:
         for entity in self.binding.objects:
             if entity['free_id'] is not None:
                 set_free(model,data,entity['free_id'],self.source['object_pose'][index,entity['source_index']],native=True)
-        for j,name in enumerate(self.passive_names):
-            data.qpos[model.jnt_qposadr[model.joint(name).id]]=self.source['passive_joint_positions'][index,j]
+        if self._passive_qadrs:
+            self._apply_passive_joints(model, data, self._passive_qadrs, self._passive_positions[index])
         data.qvel[:]=0.;data.time=float(self.t[index])
         mujoco.mj_kinematics(model,data);mujoco.mj_comPos(model,data)
 

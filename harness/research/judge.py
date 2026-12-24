@@ -34,6 +34,23 @@ def _is_valid_image_magic(raw: bytes) -> bool:
     return raw[:8] == b"\x89PNG\r\n\x1a\n" or raw[:2] == b"\xff\xd8"
 
 
+def _write_text_no_symlink(path: Path, text: str) -> None:
+    """Write text atomically/safely while strictly refusing to follow or overwrite a symlink at any non-root ancestor."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to write through symlink path: {path}")
+    # Walk all ancestor directories. Only exempt OS top-level aliases directly under absolute root
+    # (e.g. macOS /var -> /private/var); relative paths check EVERY ancestor component including top-level (R3-P2-1).
+    cur = path.parent
+    while True:
+        is_abs_top_alias = cur.is_absolute() and cur != Path(cur.anchor) and cur.parent == Path(cur.anchor)
+        if cur != Path(".") and cur != Path(cur.anchor) and not is_abs_top_alias and cur.is_symlink():
+            raise PermissionError(f"Refusing to write through symlink ancestor {cur} for path: {path}")
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    path.write_text(text, encoding="utf-8")
+
+
 def _compute_evidence_bundle_sha256(
     *,
     columns: list[str],
@@ -517,7 +534,7 @@ def evaluate_submission_w0(
             "window_duration_s": round(window_dur_s, 6),
             "judge_wall_s": round(time.perf_counter() - t0, 4),
         }
-        (out_p / "JUDGE_RESULT.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_text_no_symlink(out_p / "JUDGE_RESULT.json", json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
         return doc
 
     with np.load(pub["start_state_npz"], allow_pickle=False) as st_z:
@@ -585,7 +602,7 @@ def evaluate_submission_w0(
             "window_duration_s": round(window_dur_s, 6),
             "judge_wall_s": round(time.perf_counter() - t0, 4),
         }
-        (out_p / "JUDGE_RESULT.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_text_no_symlink(out_p / "JUDGE_RESULT.json", json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
         return doc
 
     scene = Scene(priv["clip_path"], priv["config_path"], priv["reference_path"])
@@ -821,7 +838,7 @@ def evaluate_submission_w0(
         "window_duration_s": round(window_dur_s, 6),
         "judge_wall_s": round(time.perf_counter() - t0, 4),
     }
-    (out_p / "JUDGE_RESULT.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_text_no_symlink(out_p / "JUDGE_RESULT.json", json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
     if wire_chunks_payload:
         return {
             **doc,
@@ -1045,6 +1062,7 @@ _VALID_PAIR_REPORT_SCOPES: frozenset[str] = frozenset({
     "sealed_formal",
     "same_clip_handoff_check",
     "dev_handoff",
+    "blind_val_loop",
     "unseen_video_transfer",
 })
 
@@ -1204,22 +1222,27 @@ def _sum_optional_metric(rows: list[Mapping[str, Any]], key: str) -> tuple[float
     return (round(total, 4) if complete else None), complete
 
 
-def _preflight_satisfies_unseen_transfer(
+def _preflight_satisfies_heldout_eval(
     preflight: Mapping[str, Any],
     planned_cases: Sequence[Mapping[str, Any]],
+    *,
+    expected_role: str = "sealed",
+    ready_key: str = "ready_for_unseen_transfer",
+    blockers_key: str = "unseen_transfer_blockers",
+    require_calibration: bool = True,
 ) -> bool:
-    """Fail-closed defense-in-depth verification of PREFLIGHT.json for unseen_video_transfer.
+    """Fail-closed defense-in-depth verification of PREFLIGHT.json for held-out eval scopes.
 
-    Decouples facility judge calibration (at least one verified dev/facility_check positive+negative
-    control) from requiring pre-solved positive controls on unseen sealed test videos, while strictly
-    enforcing Landlock, cross-split source isolation, observer + evaluation_contract presence, and
-    negative-control failure on every planned unseen sealed case.
+    Shared SSOT gate for ``unseen_video_transfer`` (``expected_role='sealed'``) and
+    ``blind_val_loop`` (``expected_role='blind_val'``). Strictly enforces Landlock,
+    cross-split source isolation, observer + evaluation_contract presence, and
+    negative-control failure on every planned held-out case.
     """
     if not isinstance(preflight, Mapping) or not planned_cases:
         return False
-    if preflight.get("ok") is not True or preflight.get("ready_for_unseen_transfer") is not True:
+    if preflight.get("ok") is not True or preflight.get(ready_key) is not True:
         return False
-    blockers = preflight.get("unseen_transfer_blockers")
+    blockers = preflight.get(blockers_key)
     if not isinstance(blockers, list) or len(blockers) > 0:
         return False
     if "w1_import_isolation_ok" in preflight and preflight.get("w1_import_isolation_ok") is not True:
@@ -1251,31 +1274,32 @@ def _preflight_satisfies_unseen_transfer(
     if not isinstance(cases_map, Mapping) or not isinstance(replays, Mapping):
         return False
 
-    cal_ids = preflight.get("calibration_positive_cases")
-    if not isinstance(cal_ids, list) or len(cal_ids) == 0:
-        return False
-    has_verified_cal = False
-    for raw_cid in cal_ids:
-        cid = str(raw_cid or "")
-        c_meta = cases_map.get(cid)
-        r_meta = replays.get(cid)
-        if not isinstance(c_meta, Mapping) or not isinstance(r_meta, Mapping):
-            continue
-        if str(c_meta.get("role") or "").strip().lower() not in ("dev", "facility_check"):
-            continue
-        if (
-            r_meta.get("has_observer") is True
-            and r_meta.get("positive_qualified") is True
-            and r_meta.get("negative_qualified") is False
-            and r_meta.get("negative_validation_error") is None
-            and r_meta.get("draft_vs_positive_identical") is False
-            and r_meta.get("repeat_deterministic") is not False
-            and r_meta.get("ok") is True
-        ):
-            has_verified_cal = True
-            break
-    if not has_verified_cal:
-        return False
+    if require_calibration:
+        cal_ids = preflight.get("calibration_positive_cases")
+        if not isinstance(cal_ids, list) or len(cal_ids) == 0:
+            return False
+        has_verified_cal = False
+        for raw_cid in cal_ids:
+            cid = str(raw_cid or "")
+            c_meta = cases_map.get(cid)
+            r_meta = replays.get(cid)
+            if not isinstance(c_meta, Mapping) or not isinstance(r_meta, Mapping):
+                continue
+            if str(c_meta.get("role") or "").strip().lower() not in ("dev", "facility_check"):
+                continue
+            if (
+                r_meta.get("has_observer") is True
+                and r_meta.get("positive_qualified") is True
+                and r_meta.get("negative_qualified") is False
+                and r_meta.get("negative_validation_error") is None
+                and r_meta.get("draft_vs_positive_identical") is False
+                and r_meta.get("repeat_deterministic") is not False
+                and r_meta.get("ok") is True
+            ):
+                has_verified_cal = True
+                break
+        if not has_verified_cal:
+            return False
 
     for spec in planned_cases:
         cid = str(spec.get("case_id") or "")
@@ -1283,7 +1307,7 @@ def _preflight_satisfies_unseen_transfer(
         r_meta = replays.get(cid)
         if not isinstance(c_meta, Mapping) or not isinstance(r_meta, Mapping):
             return False
-        if str(c_meta.get("role") or "").strip().lower() != "sealed":
+        if str(c_meta.get("role") or "").strip().lower() != expected_role:
             return False
         if str(c_meta.get("evaluation_contract_status") or "").strip().lower() != "present":
             return False
@@ -1298,6 +1322,20 @@ def _preflight_satisfies_unseen_transfer(
         ):
             return False
     return True
+
+
+def _preflight_satisfies_unseen_transfer(
+    preflight: Mapping[str, Any],
+    planned_cases: Sequence[Mapping[str, Any]],
+) -> bool:
+    return _preflight_satisfies_heldout_eval(
+        preflight,
+        planned_cases,
+        expected_role="sealed",
+        ready_key="ready_for_unseen_transfer",
+        blockers_key="unseen_transfer_blockers",
+        require_calibration=True,
+    )
 
 
 def build_pair_report(
@@ -1388,7 +1426,7 @@ def build_pair_report(
                 if snap.get("w1_tree_sha256") and plan_wb_digests.get("B") != snap.get("w1_tree_sha256"):
                     pairing_errors.append("pair_plan_w1_digest_mismatch_snapshot")
         pre_cases_map = preflight.get("cases") if isinstance(preflight.get("cases"), Mapping) else {}
-        if str(scope) in ("sealed_formal", "unseen_video_transfer") and not pre_cases_map:
+        if str(scope) in ("sealed_formal", "unseen_video_transfer", "blind_val_loop") and not pre_cases_map:
             pairing_errors.append("missing_preflight_case_authorization")
         for c in plan_doc["cases"]:
             cd = dict(c)
@@ -1399,8 +1437,11 @@ def build_pair_report(
                 c_meta = pre_cases_map.get(cid_c)
                 c_role = str(c_meta.get("role") or "").strip().lower() if isinstance(c_meta, Mapping) else "unknown"
                 if str(scope) in ("sealed_formal", "unseen_video_transfer"):
-                    if c_role in ("dev", "facility_check", "unknown", ""):
+                    if c_role != "sealed":
                         pairing_errors.append(f"non_sealed_case_in_formal_scope:{cid_c}:{c_role}")
+                elif str(scope) == "blind_val_loop":
+                    if c_role != "blind_val":
+                        pairing_errors.append(f"non_blind_val_case_in_blind_val_scope:{cid_c}:{c_role}")
                 else:
                     if c_role != "dev" and c_meta is None:
                         # P0-1 fix: verify dynamically materialized dev cases strictly via single authoritative resolver
@@ -1476,6 +1517,19 @@ def build_pair_report(
             and (
                 (preflight.get("preflight_mode") == "formal_pilot" and preflight.get("ready_for_live_pilot") is True)
                 or _preflight_satisfies_unseen_transfer(preflight, planned_cases)
+            )
+        )
+    elif scope_str == "blind_val_loop":
+        preflight_is_formal = bool(
+            preflight
+            and preflight.get("ok") is True
+            and _preflight_satisfies_heldout_eval(
+                preflight,
+                planned_cases,
+                expected_role="blind_val",
+                ready_key="ready_for_blind_val_loop",
+                blockers_key="blind_val_loop_blockers",
+                require_calibration=False,
             )
         )
     else:
@@ -1945,4 +1999,40 @@ def build_pair_report(
     return report
 
 
-__all__ = ["build_pair_report", "evaluate_submission_w0", "record_visual_verdict", "validate_submitted_controls"]
+def build_solve_visual_check_bundle(
+    *,
+    private_case_json: str | Path,
+    controls_npz: str | Path,
+    out_dir: str | Path,
+    mechanism_only: bool = False,
+) -> dict[str, Any]:
+    """SSOT pre-stop visual-check bundle builder reusing ``evaluate_submission_w0`` without touching ``judge/``."""
+    res = evaluate_submission_w0(
+        private_case_json=private_case_json,
+        controls_npz=controls_npz,
+        out_dir=out_dir,
+        group="SOLVE_CHECK",
+        skip_visual=False,
+        mechanism_only_override=bool(mechanism_only),
+    )
+    return {
+        "schema": "trajectory.research_solve_visual_bundle.v1",
+        "case_id": res.get("case_id"),
+        "physics_qualified": bool(res.get("physics_qualified")),
+        "validation_error": res.get("validation_error"),
+        "first_failure": res.get("first_failure"),
+        "has_real_demonstration_evidence": bool(res.get("has_real_demonstration_evidence")),
+        "window_duration_s": res.get("window_duration_s"),
+        "replay_id": res.get("replay_id"),
+        "evidence_bundle_sha256": res.get("evidence_bundle_sha256"),
+        "wire_chunks": list(res.get("wire_chunks") or ()),
+    }
+
+
+__all__ = [
+    "build_pair_report",
+    "build_solve_visual_check_bundle",
+    "evaluate_submission_w0",
+    "record_visual_verdict",
+    "validate_submitted_controls",
+]

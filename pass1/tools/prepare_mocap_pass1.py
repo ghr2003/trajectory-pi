@@ -52,10 +52,18 @@ try:
     from pass1._internal.world_up_frame import VALID_SOURCE_UP_AXIS_MODES
     from pass1._internal.wrist_constraints import VALID_RETARGET_CONSTRAINTS_PROFILES
     from pass1.scene_adapter.area_contact_profile import PHYSICS_CONTACT_PROFILES
+    from pass1.scene_adapter.auto_mechanism_discovery import (
+        VALID_AMBIGUOUS_POLICIES,
+        load_articulated_mechanisms_arg as _load_articulated_mechanisms_arg,
+    )
 except ImportError:
     from _internal.world_up_frame import VALID_SOURCE_UP_AXIS_MODES
     from _internal.wrist_constraints import VALID_RETARGET_CONSTRAINTS_PROFILES
     from scene_adapter.area_contact_profile import PHYSICS_CONTACT_PROFILES
+    from scene_adapter.auto_mechanism_discovery import (
+        VALID_AMBIGUOUS_POLICIES,
+        load_articulated_mechanisms_arg as _load_articulated_mechanisms_arg,
+    )
 from frontend.run import write as write_json
 try:
     from pass1.tools.geometry_preflight import (
@@ -180,6 +188,8 @@ def prepare_mocap_pass1(
     *,
     scene_config: str | Path | None = None,
     object_meshes: Mapping[str, Any] | None = None,
+    articulated_mechanisms: str | list[dict[str, Any]] | None = None,
+    ambiguous_mechanism_policy: str = "keep_free_with_receipt",
     support_height_m: float | None = None,
     image_size_wh: tuple[int, int] = DEFAULT_IMAGE_SIZE_WH,
     real_rgb_config: Mapping[str, Any] | None = None,
@@ -219,6 +229,11 @@ def prepare_mocap_pass1(
             f"Unsupported retarget_constraints_profile={retarget_constraints_profile!r}; "
             f"expected one of {VALID_RETARGET_CONSTRAINTS_PROFILES}"
         )
+    if ambiguous_mechanism_policy not in VALID_AMBIGUOUS_POLICIES:
+        raise ValueError(
+            f"Unsupported ambiguous_mechanism_policy={ambiguous_mechanism_policy!r}; "
+            f"expected one of {VALID_AMBIGUOUS_POLICIES}"
+        )
     if allow_hand_draft_diagnostics and stage3_mode != "geometric_init_v1":
         raise ValueError("allow_hand_draft_diagnostics=True is only permitted when stage3_mode=='geometric_init_v1'")
     if geometry_preflight_only and frontend_only:
@@ -231,6 +246,8 @@ def prepare_mocap_pass1(
             out_dir,
             scene_config=scene_config,
             object_meshes=object_meshes,
+            articulated_mechanisms=articulated_mechanisms,
+            ambiguous_mechanism_policy=ambiguous_mechanism_policy,
             support_height_m=support_height_m,
             source_up_axis=source_up_axis,
             real_rgb_config=real_rgb_config,
@@ -254,6 +271,8 @@ def prepare_mocap_pass1(
         frontend_dir,
         scene_config=scene_config,
         object_meshes=object_meshes,
+        articulated_mechanisms=articulated_mechanisms,
+        ambiguous_mechanism_policy=ambiguous_mechanism_policy,
         support_height_m=support_height_m,
         image_size_wh=image_size_wh,
         retarget_fn=retarget_fn,
@@ -298,6 +317,10 @@ def prepare_mocap_pass1(
         "state_ref": stage2["state_ref"],
         "mocap_provenance": stage1["mocap_provenance"],
     }
+    if stage1.get("mocap_provenance", {}).get("auto_mechanism_report"):
+        summary["auto_mechanism_report"] = stage1["mocap_provenance"]["auto_mechanism_report"]
+        summary["mechanism_spec"] = stage1["mocap_provenance"].get("mechanism_spec")
+        summary["ambiguous_mechanism_pairs"] = stage1["mocap_provenance"].get("ambiguous_mechanism_pairs", [])
     if stage1.get("real_rgb_alignment"):
         summary["real_rgb_alignment"] = artifact(stage1["real_rgb_alignment"])
         summary["composite_mode"] = stage1.get("composite_mode")
@@ -423,6 +446,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional JSON mapping {entity_id: '/abs/path/mesh.obj' | {path, scale_to_m, units, mass_kg}}",
     )
     parser.add_argument(
+        "--articulated-mechanisms",
+        type=str,
+        default=None,
+        help="Optional 'auto', JSON path, or inline JSON list declaring 1-DoF parent-child articulated mechanisms",
+    )
+    parser.add_argument(
+        "--ambiguous-mechanism-policy",
+        choices=list(VALID_AMBIGUOUS_POLICIES),
+        default="keep_free_with_receipt",
+        help="How to handle AMBIGUOUS pairs under --articulated-mechanisms auto (default: keep_free_with_receipt)",
+    )
+    parser.add_argument(
         "--support-height-m",
         type=float,
         default=None,
@@ -521,6 +556,8 @@ def main(argv: list[str] | None = None) -> int:
         args.out,
         scene_config=args.scene_config,
         object_meshes=_load_object_meshes_arg(args.object_meshes),
+        articulated_mechanisms=_load_articulated_mechanisms_arg(args.articulated_mechanisms),
+        ambiguous_mechanism_policy=args.ambiguous_mechanism_policy,
         support_height_m=args.support_height_m,
         image_size_wh=_parse_image_size(args.image_size),
         real_rgb_config=_load_real_rgb_config_arg(args.real_rgb_config),

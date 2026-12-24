@@ -2,7 +2,7 @@
 
 Usage:
     python -m cli.research preflight --cases <PRIVATE_CASES.json> --out <LAB_ROOT>
-    python -m cli.research stage-material --kind <dap|dev-run> --source <DIR> --out <DIR>
+    python -m cli.research export-dev-history --source <RUN_DIR> --out <DIR>
     python -m cli.research exec-turn [--request <REQ.json>]
     python -m cli.research freeze --root <LAB_ROOT> --worktree <DIR> --desk <DIR> --out <DIR>
     python -m cli.research judge --root <LAB_ROOT> --case <ID> --group <A|B> --submission <NPZ> --out <DIR>
@@ -32,7 +32,7 @@ from harness.research import (
     collect_pass2_observations,
     create_editable_worktree,
     evaluate_submission_w0,
-    export_dev_history_from_run,
+    export_complete_dev_history,
     export_readonly_source_view,
     export_sanitized_case,
     freeze_research_output,
@@ -44,7 +44,6 @@ from harness.research import (
     register_frozen_snapshot,
     resolve_frozen_snapshot,
     run_session_turn,
-    stage_dap_research_material,
     verify_no_tail_leakage,
     withdraw_frozen_snapshot,
 )
@@ -91,7 +90,7 @@ def run_preflight(
     source_info = export_readonly_source_view(REPO_ROOT, source_dir, commit_id=parent_commit)
 
     # 2) Export each case with strict checkpoint verification and dual-clock tail-free slicing
-    _valid_roles = ("dev", "facility_check", "sealed")
+    _valid_roles = ("dev", "blind_val", "facility_check", "sealed")
     normalized_roles: dict[str, str] = {}
     cases_norm: list[dict[str, Any]] = []
     for cspec in cases_raw:
@@ -106,6 +105,8 @@ def run_preflight(
     scene_cache: dict[tuple[str, str, str], Scene] = {}
     exported_cases: dict[str, dict[str, Any]] = {}
     sealed_ids = [str(c["case_id"]) for c in cases_raw if normalized_roles[str(c["case_id"])] == "sealed"]
+    blind_val_ids = [str(c["case_id"]) for c in cases_raw if normalized_roles[str(c["case_id"])] == "blind_val"]
+    heldout_ids = [*sealed_ids, *blind_val_ids]
 
     for cspec in cases_raw:
         cid = str(cspec["case_id"])
@@ -130,16 +131,16 @@ def run_preflight(
         )
         exported_cases[cid] = exp
 
-    # 3) Tail-leakage & sealed-ID sentinel checks on EVERY public case directory
+    # 3) Tail-leakage & held-out ID sentinel checks on EVERY public case directory
     leak_checks: dict[str, Any] = {}
     all_leaks_clean = True
     for cspec in cases_raw:
         cid = str(cspec["case_id"])
         role = normalized_roles[cid]
         pub_dir = Path(exported_cases[cid]["private"]["public_case_dir"])
-        forbidden = [sid for sid in sealed_ids if sid != cid]
+        forbidden = [hid for hid in heldout_ids if hid != cid]
         if role == "dev":
-            forbidden = list(sealed_ids)
+            forbidden = list(heldout_ids)
         chk = verify_no_tail_leakage(
             pub_dir,
             max_reference_time_s=float(cspec["end_reference_time_s"]),
@@ -156,11 +157,14 @@ def run_preflight(
     formal_evidence_reasons: list[str] = []
     open_research_blockers: list[str] = []
     unseen_transfer_blockers: list[str] = []
+    blind_val_loop_blockers: list[str] = []
     calibration_positive_cases: list[str] = []
-    first_sealed_cid = sealed_ids[0] if sealed_ids else str(cases_raw[0]["case_id"])
+    first_sealed_cid = sealed_ids[0] if sealed_ids else (blind_val_ids[0] if blind_val_ids else str(cases_raw[0]["case_id"]))
     if not sealed_ids:
         formal_evidence_reasons.append("no_sealed_cases")
         unseen_transfer_blockers.append("no_sealed_cases")
+    if not blind_val_ids:
+        blind_val_loop_blockers.append("no_blind_val_cases")
 
     for cspec in cases_raw:
         cid = str(cspec["case_id"])
@@ -239,6 +243,8 @@ def run_preflight(
                 formal_evidence_reasons.append(msg_step)
                 if role == "dev":
                     open_research_blockers.append(msg_step)
+                elif role == "blind_val":
+                    blind_val_loop_blockers.append(msg_step)
                 elif role not in ("facility_check",):
                     unseen_transfer_blockers.append(msg_step)
         if exp_cond is not None and has_obs and neg_ok:
@@ -250,19 +256,22 @@ def run_preflight(
                 formal_evidence_reasons.append(msg_cond)
                 if role == "dev":
                     open_research_blockers.append(msg_cond)
+                elif role == "blind_val":
+                    blind_val_loop_blockers.append(msg_cond)
                 elif role not in ("facility_check",):
                     unseen_transfer_blockers.append(msg_cond)
 
         if not (neg_ok and pos_ok):
             all_replays_ok = False
         replay_ok = bool(neg_ok and pos_ok and (repeat_match is not False))
-        if role == "sealed":
+        if role in ("sealed", "blind_val"):
+            target_blockers = unseen_transfer_blockers if role == "sealed" else blind_val_loop_blockers
             if not has_obs:
-                unseen_transfer_blockers.append(f"{cid}:missing_observer_path")
+                target_blockers.append(f"{cid}:missing_observer_path")
             if priv_doc.get("evaluation_contract_status") != "present":
-                unseen_transfer_blockers.append(f"{cid}:missing_evaluation_contract")
+                target_blockers.append(f"{cid}:missing_evaluation_contract")
             if not (neg_res.get("validation_error") is None and neg_res["physics_qualified"] is False and replay_ok):
-                unseen_transfer_blockers.append(f"{cid}:negative_control_not_failing")
+                target_blockers.append(f"{cid}:negative_control_not_failing")
         elif (
             has_obs
             and pos_res is not None
@@ -289,10 +298,12 @@ def run_preflight(
         }
 
     # 4b) Cross-split source-recording isolation guard + stratified canonical mesh_sha256 tracking
-    from harness.research.corpus_export import collect_corpus_mesh_digests
+    from harness.research.corpus_export import _iter_corpus_entries_strict, collect_corpus_mesh_digests
     from pass1.clip_preflight import check_cross_split_source_isolation
 
-    corpus_meshes = collect_corpus_mesh_digests(manifest.get("corpus_dir")) if manifest.get("corpus_dir") else None
+    corpus_dir_raw = manifest.get("corpus_dir")
+    corpus_meshes = collect_corpus_mesh_digests(corpus_dir_raw) if corpus_dir_raw else None
+    corpus_entry_count = len(_iter_corpus_entries_strict(corpus_dir_raw)) if corpus_dir_raw else 0
     source_isolation = check_cross_split_source_isolation(
         cases_raw,
         authorized_history_sources=manifest.get("authorized_history_sources") or (),
@@ -306,6 +317,7 @@ def run_preflight(
             tag = f"cross_split_source_leak:{v['kind']}:{vcid}<=({vcol})"
             formal_evidence_reasons.append(tag)
             unseen_transfer_blockers.append(tag)
+            blind_val_loop_blockers.append(tag)
     if not source_isolation["hard_real_source_ok"]:
         for v in source_isolation["hard_real_violations"]:
             vcid = v.get("sealed_case_id") or v.get("case_id") or "__unknown__"
@@ -313,6 +325,7 @@ def run_preflight(
             hard_tag = f"hard_cross_split_source_leak:{v['kind']}:{vcid}<=({vcol})"
             open_research_blockers.append(hard_tag)
             unseen_transfer_blockers.append(hard_tag)
+            blind_val_loop_blockers.append(hard_tag)
 
     # 5) Static gate self-test (fake forbidden patch MUST be rejected!)
     fake_bad_file = audit_workbench_source_file(
@@ -395,13 +408,16 @@ def run_preflight(
     if not preflight_ok:
         open_research_blockers.append("preflight_core_checks_failed")
         unseen_transfer_blockers.append("preflight_core_checks_failed")
+        blind_val_loop_blockers.append("preflight_core_checks_failed")
     if not iso["enforced_for_pilot"]:
         unseen_transfer_blockers.append("landlock_unavailable_on_host")
+        blind_val_loop_blockers.append("landlock_unavailable_on_host")
         if not allow_unisolated:
             open_research_blockers.append("landlock_unavailable_on_host")
     elif landlock_block_ok is not True:
         open_research_blockers.append("landlock_sealed_block_failed")
         unseen_transfer_blockers.append("landlock_sealed_block_failed")
+        blind_val_loop_blockers.append("landlock_sealed_block_failed")
     if not calibration_positive_cases:
         unseen_transfer_blockers.append("no_calibration_positive_control")
 
@@ -433,6 +449,7 @@ def run_preflight(
             )
 
     dev_bindings: dict[str, dict[str, Any]] = {}
+    blind_val_bindings: dict[str, dict[str, Any]] = {}
     sealed_bindings: dict[str, dict[str, Any]] = {}
     sealed_plan_cases: list[dict[str, Any]] = []
     for cspec in cases_raw:
@@ -466,6 +483,8 @@ def run_preflight(
         }
         if role == "dev":
             dev_bindings[cid] = handle
+        elif role == "blind_val":
+            blind_val_bindings[cid] = handle
         elif role == "facility_check":
             # Known pass/fail facility calibration case: validated in preflight, never exposed to solver/sealed A/B
             continue
@@ -483,7 +502,8 @@ def run_preflight(
                 "n_control_steps": int(pub["n_control_steps"]),
             })
 
-    if not dev_bindings:
+    has_corpus_mine = corpus_entry_count > 0
+    if not dev_bindings and not has_corpus_mine:
         open_research_blockers.append("no_dev_cases")
 
     formal_ready = bool(
@@ -501,17 +521,28 @@ def run_preflight(
         and len(calibration_positive_cases) > 0
         and len(unseen_transfer_blockers) == 0
     )
+    blind_val_loop_ready = bool(
+        preflight_ok
+        and iso["enforced_for_pilot"]
+        and (landlock_block_ok is True)
+        and len(blind_val_bindings) > 0
+        and len(blind_val_loop_blockers) == 0
+    )
     open_research_ready = bool(
         preflight_ok
-        and len(dev_bindings) > 0
+        and (len(dev_bindings) > 0 or has_corpus_mine)
         and len(open_research_blockers) == 0
         and (iso["enforced_for_pilot"] and landlock_block_ok is True)
     )
-    open_research_ready_unisolated = bool(preflight_ok and len(dev_bindings) > 0 and len(open_research_blockers) == 0)
+    open_research_ready_unisolated = bool(
+        preflight_ok and (len(dev_bindings) > 0 or has_corpus_mine) and len(open_research_blockers) == 0
+    )
     if formal_ready:
         preflight_mode = "formal_pilot"
     elif unseen_transfer_ready:
         preflight_mode = "unseen_transfer"
+    elif blind_val_loop_ready:
+        preflight_mode = "blind_val_loop"
     elif open_research_ready:
         preflight_mode = "open_research"
     else:
@@ -522,6 +553,7 @@ def run_preflight(
         "w0_tree_sha256": w0_info["tree_sha256"],
         "source_tree_sha256": source_info["tree_sha256"],
         "preflight_mode": preflight_mode,
+        "blind_val_cases": sorted(blind_val_bindings.keys()),
         "sealed_cases": sealed_plan_cases,
     })
     sealed_pair_plan = {
@@ -540,6 +572,7 @@ def run_preflight(
                 "protocol_digest": protocol_digest,
                 "trusted_dev_repair_dir": trusted_repair_resolved if len(dev_video_keys) <= 1 else None,
                 "dev_cases": dev_bindings,
+                "blind_val_cases": blind_val_bindings,
                 "sealed_cases": sealed_bindings,
                 "sealed_pair_plan": sealed_pair_plan,
             },
@@ -559,6 +592,8 @@ def run_preflight(
         "formal_pilot_blockers": formal_evidence_reasons,
         "ready_for_unseen_transfer": unseen_transfer_ready,
         "unseen_transfer_blockers": unseen_transfer_blockers,
+        "ready_for_blind_val_loop": blind_val_loop_ready,
+        "blind_val_loop_blockers": blind_val_loop_blockers,
         "calibration_positive_cases": sorted(calibration_positive_cases),
         "ready_for_open_research": open_research_ready,
         "ready_for_open_research_unisolated": open_research_ready_unisolated,
@@ -604,13 +639,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pre.add_argument("--out", required=True, help="Isolated lab output root")
     p_pre.add_argument("--allow-unisolated", action="store_true", help="Allow dry-run preflight on hosts without Landlock")
 
-    p_mat = sub.add_parser("stage-material", help="Stage verified DaP material or sanitized dev run history")
-    p_mat.add_argument("--kind", required=True, choices=("dap", "dev-run"))
-    p_mat.add_argument("--source", required=True, help="Source material directory or local .runs/<run> dir")
+    p_mat = sub.add_parser("export-dev-history", help="Export sanitized dual-source dev run history")
+    p_mat.add_argument("--source", required=True, help="Local .runs/<run> directory")
     p_mat.add_argument("--out", required=True, help="Destination read-only staged directory")
     p_mat.add_argument("--repair-dir", default=None, help="Optional authoritative repair/ directory for dual-source dev-run join")
     p_mat.add_argument("--source-family", default="family_0")
-    p_mat.add_argument("--no-pdf-extract", action="store_true")
 
     p_mcase = sub.add_parser("materialize-case", help="Trusted host-side dynamic dev case materialization from verified checkpoints")
     p_mcase.add_argument("--request", help="Request JSON path (reads stdin if omitted)")
@@ -643,6 +676,13 @@ def main(argv: list[str] | None = None) -> int:
     p_jdg.add_argument("--skip-visual", action="store_true")
     p_jdg.add_argument("--mechanism-only", action="store_true")
     p_jdg.add_argument("--session-stop-reason", default=None)
+
+    p_svb = sub.add_parser("solve-visual-bundle", help="Build SSOT pre-stop visual check bundle for a solve submission (never touches judge/)")
+    p_svb.add_argument("--root", required=True, help="Lab root containing private/cases/")
+    p_svb.add_argument("--case", required=True, help="Case ID")
+    p_svb.add_argument("--submission", required=True, help="Path to SUBMITTED_CONTROLS.npz")
+    p_svb.add_argument("--out", required=True, help="Isolated output directory under solve/")
+    p_svb.add_argument("--mechanism-only", action="store_true")
 
     p_vis = sub.add_parser("record-visual", help="Record bound host-side 1-round blind visual verdict")
     p_vis.add_argument("--judge-json", required=True, help="Path to JUDGE_RESULT.json")
@@ -686,6 +726,12 @@ def main(argv: list[str] | None = None) -> int:
     p_fb = sub.add_parser("loop-feedback", help="Compile anonymized Solver handoff feedback from an isolated eval-snapshot run")
     p_fb.add_argument("--request", default=None, help="JSON request file (reads stdin if omitted)")
 
+    p_gfb = sub.add_parser("loop-gate-feedback", help="Emit factual gate-rejection feedback event for a failed-gate research wave")
+    p_gfb.add_argument("--root", required=True, help="Lab root")
+    p_gfb.add_argument("--snapshot-id", required=True, help="Failed wave snapshot ID")
+    p_gfb.add_argument("--freeze-dir", required=True, help="Immutable freeze wave directory containing RESEARCH_SNAPSHOT.json")
+    p_gfb.add_argument("--no-emit", action="store_true")
+
     p_cur = sub.add_parser("loop-cursor", help="Rebuild and print <lab_root>/loop/cursor.json from events.jsonl")
     p_cur.add_argument("--root", required=True, help="Lab root")
 
@@ -702,9 +748,14 @@ def main(argv: list[str] | None = None) -> int:
     p_rsc.add_argument("--root", required=True, help="Lab root")
     p_rsc.add_argument("--cases", nargs="*", default=None, help="Explicit sealed/unseen case IDs to authorize and resolve")
 
+    p_rbv = sub.add_parser("resolve-blind-val-cases", help="Verify and resolve strictly held-out blind_val cases for blind_val_loop eval-snapshot")
+    p_rbv.add_argument("--root", required=True, help="Lab root")
+    p_rbv.add_argument("--cases", nargs="*", default=None, help="Explicit blind_val case IDs to authorize and resolve")
+
     p_card = sub.add_parser("render-ext-card", help="Render bounded compact opening ctx.ext card for a frozen A1 bundle")
     p_card.add_argument("--bundle-dir", required=True, help="Frozen A1 extension bundle directory")
     p_card.add_argument("--workbench-root", default=None, help="Optional frozen W1 workbench root for resolving workbench._research_* imports")
+    p_card.add_argument("--lab-root", default=None, help="Optional lab root for dynamic case-ID anti-memorization audit")
     p_card.add_argument("--max-bytes", type=int, default=4096, help="Maximum serialized card bytes")
     p_card.add_argument("--result-fd", type=int, default=None, help="Optional dedicated file descriptor for authoritative JSON output")
     p_card.add_argument("--no-ast-audit", action="store_true", help="Skip AST audit (debug only)")
@@ -712,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
     p_smoke = sub.add_parser("l0-ext-smoke", help="Run method-specific zero-LLM L0 smoke validation on an extension bundle")
     p_smoke.add_argument("--bundle-dir", required=True, help="Frozen A1 extension bundle directory")
     p_smoke.add_argument("--workbench-root", default=None, help="Optional frozen W1 workbench root for resolving workbench._research_* imports")
+    p_smoke.add_argument("--lab-root", default=None, help="Optional lab root for dynamic case-ID anti-memorization audit")
     p_smoke.add_argument("--max-bytes", type=int, default=4096, help="Maximum A1_CARD.json bytes")
     p_smoke.add_argument("--result-fd", type=int, default=None, help="Optional dedicated file descriptor for authoritative JSON output")
     p_smoke.add_argument("--no-ast-audit", action="store_true", help="Skip AST audit (debug only)")
@@ -736,16 +788,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0 if out["ok"] else 2
 
-    if args.cmd == "stage-material":
-        if args.kind == "dap":
-            out = stage_dap_research_material(args.source, args.out, extract_pdf=not bool(args.no_pdf_extract))
-        else:
-            out = export_dev_history_from_run(
-                args.source,
-                args.out,
-                repair_dir=args.repair_dir,
-                source_family_id=str(args.source_family),
-            )
+    if args.cmd == "export-dev-history":
+        out = export_complete_dev_history(
+            args.source,
+            args.out,
+            repair_dir=args.repair_dir,
+            source_family_id=str(args.source_family),
+        )
         print(json.dumps(out, ensure_ascii=False))
         return 0
 
@@ -765,15 +814,21 @@ def main(argv: list[str] | None = None) -> int:
         allowed_roles_raw = req.pop("allowed_roles", None)
         if allowed_roles_raw is not None:
             if not isinstance(allowed_roles_raw, (list, tuple, set)) or len(allowed_roles_raw) == 0:
-                raise ValueError(f"allowed_roles must be a non-empty list of roles ('dev'|'sealed'), got {allowed_roles_raw!r}")
+                raise ValueError(
+                    f"allowed_roles must be a non-empty list of roles ('dev'|'blind_val'|'sealed'), got {allowed_roles_raw!r}"
+                )
             allowed_roles = {str(r).strip().lower() for r in allowed_roles_raw if str(r).strip()}
-            invalid_roles = allowed_roles - {"dev", "sealed"}
+            invalid_roles = allowed_roles - {"dev", "blind_val", "sealed"}
             if not allowed_roles or invalid_roles:
                 raise ValueError(f"Unsupported allowed_roles values: {sorted(invalid_roles) or allowed_roles_raw!r}")
+            if req.get("mode") == "research" and (allowed_roles - {"dev"}):
+                raise PermissionError(
+                    f"Research mode strictly forbids held-out roles {sorted(allowed_roles - {'dev'})}"
+                )
             if not (lab_root_ref and case_ids_req is not None):
                 raise ValueError("allowed_roles requires lab_root and case_ids bound against PREFLIGHT_BINDING.json")
         else:
-            allowed_roles = {"dev", "sealed"} if req.get("mode") == "solve" else {"dev"}
+            allowed_roles = {"dev", "blind_val", "sealed"} if req.get("mode") == "solve" else {"dev"}
         if lab_root_ref and case_ids_req is not None:
             bind_p = Path(lab_root_ref).resolve() / "private" / "PREFLIGHT_BINDING.json"
             if not bind_p.is_file():
@@ -782,6 +837,8 @@ def main(argv: list[str] | None = None) -> int:
             pool: dict[str, Any] = {}
             if "dev" in allowed_roles:
                 pool.update(bind_doc.get("dev_cases") or {})
+            if "blind_val" in allowed_roles and req.get("mode") == "solve":
+                pool.update(bind_doc.get("blind_val_cases") or {})
             if "sealed" in allowed_roles and req.get("mode") == "solve":
                 pool.update(bind_doc.get("sealed_cases") or {})
             resolved_cases: dict[str, Any] = {}
@@ -893,6 +950,18 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0
 
+    if args.cmd == "loop-gate-feedback":
+        from harness.research.loop_events import emit_gate_rejection_feedback
+
+        out = emit_gate_rejection_feedback(
+            args.root,
+            snapshot_id=args.snapshot_id,
+            freeze_dir=args.freeze_dir,
+            emit=not bool(args.no_emit),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
     if args.cmd == "loop-cursor":
         out = rebuild_loop_cursor(args.root)
         print(json.dumps(out, ensure_ascii=False))
@@ -919,6 +988,13 @@ def main(argv: list[str] | None = None) -> int:
         from harness.research.cases import resolve_authorized_sealed_cases
 
         out = resolve_authorized_sealed_cases(args.root, args.cases if args.cases else None)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "resolve-blind-val-cases":
+        from harness.research.cases import resolve_authorized_blind_val_cases
+
+        out = resolve_authorized_blind_val_cases(args.root, args.cases if args.cases else None)
         print(json.dumps(out, ensure_ascii=False))
         return 0
 
@@ -957,6 +1033,15 @@ def main(argv: list[str] | None = None) -> int:
             _audit_workbench_tree(wb_res, _build_trusted_w0_workbench_baselines())
             ro_roots.append(str(wb_res))
 
+        from harness.research._deliverable_audit import collect_forbidden_case_tokens
+
+        # Collect dynamic case tokens BEFORE Landlock locks the process out of lab_root/sealed.
+        forbidden_tokens = (
+            collect_forbidden_case_tokens(args.lab_root)
+            if getattr(args, "lab_root", None)
+            else None
+        )
+
         if preflight_isolation().get("landlock_available"):
             apply_linux_landlock(ro_roots=ro_roots, rw_roots=[], include_system=True)
 
@@ -985,6 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
                     b_res,
                     max_card_bytes=int(args.max_bytes),
                     enforce_ast_audit=not bool(args.no_ast_audit),
+                    forbidden_tokens=forbidden_tokens,
                 )
             out = {
                 "has_methods": bool(card_text),
@@ -1005,6 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
                 b_res,
                 max_card_bytes=int(args.max_bytes),
                 enforce_ast_audit=not bool(args.no_ast_audit),
+                forbidden_tokens=forbidden_tokens,
             )
         _emit_cli_json(out)
         return 0 if out["passed"] else 2
@@ -1039,6 +1126,56 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, ensure_ascii=False))
         return 0 if out["ok"] else 2
+
+    if args.cmd == "solve-visual-bundle":
+        from harness.research.isolation import assert_path_within
+        from harness.research.judge import build_solve_visual_check_bundle
+
+        # Keep raw args.root for assert_path_within so macOS /var -> /private/var symlink prefixes work seamlessly.
+        lab_raw = Path(args.root)
+        lab_r = lab_raw.resolve()
+        cid = str(args.case).strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            raise ValueError(f"Invalid case ID for solve-visual-bundle: {args.case!r}")
+        priv_json = assert_path_within(lab_r / "private" / "cases", f"{cid}/CASE_PRIVATE.json")
+        if not priv_json.is_file() or priv_json.is_symlink():
+            raise FileNotFoundError(f"Private case descriptor not found: {priv_json}")
+        sub_p = assert_path_within(lab_raw, args.submission)
+        if not sub_p.is_file() or sub_p.is_symlink():
+            raise FileNotFoundError(f"Submission controls file not found under lab_root: {args.submission}")
+        out_p = assert_path_within(lab_raw, args.out)
+        # Strict whitelist confinement: --out MUST live strictly under solve/<cell>/<check_dir> or eval/<id>/solve/<cell>/<check_dir>
+        # and NEVER inside scratch/, desk/, judge/, private/, public/, w0_base/, freeze/, freeze_waves/, or lab_root itself!
+        rel_parts = out_p.relative_to(lab_r).parts
+        rel_lower = tuple(part.lower() for part in rel_parts)
+        forbidden_parts = {"judge", "private", "public", "w0_base", "freeze", "freeze_waves", "scratch", "desk"}
+        if set(rel_lower) & forbidden_parts:
+            raise PermissionError(f"solve-visual-bundle refuses to write into protected subtree: {out_p}")
+        is_allowed_solve_out = (
+            (len(rel_lower) >= 3 and rel_lower[0] == "solve")
+            or (len(rel_lower) >= 5 and rel_lower[0] == "eval" and rel_lower[2] == "solve")
+        )
+        if not is_allowed_solve_out:
+            raise PermissionError(
+                f"solve-visual-bundle --out must live strictly under solve/<cell>/<subdir> or eval/<id>/solve/<cell>/<subdir>: {out_p}"
+            )
+        # Refuse any pre-existing symlink inside out_p (prevents pre-planted JUDGE_RESULT.json symlink writes into judge/)
+        if out_p.exists():
+            if out_p.is_symlink():
+                raise PermissionError(f"solve-visual-bundle refuses symlink output directory: {out_p}")
+            for root_d, dirnames, filenames in os.walk(out_p, followlinks=False):
+                rp = Path(root_d)
+                for nm in (*dirnames, *filenames):
+                    if (rp / nm).is_symlink():
+                        raise PermissionError(f"solve-visual-bundle refuses pre-existing symlink inside out_dir: {rp / nm}")
+        out = build_solve_visual_check_bundle(
+            private_case_json=priv_json,
+            controls_npz=sub_p,
+            out_dir=out_p,
+            mechanism_only=bool(args.mechanism_only),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
 
     return 1
 

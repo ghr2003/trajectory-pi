@@ -65,6 +65,7 @@ def validate(config):
         "progress_resolution_s", "error_resolution", "ranking", "integration_measure",
         "target_clip_ref", "semantic_observers", "repair_predicates",
         "coupling_relations", "enforce_coupling_modes", "phase_interaction_contract",
+        "passive_joints",
     }
     if not isinstance(cfg, dict) or cfg.get("schema") != SCHEMA or set(cfg) - allowed:
         raise ValueError("Expected " + SCHEMA)
@@ -99,6 +100,18 @@ def validate(config):
     from core.sim.contact_tracking import validate_relations
 
     validate_relations(cfg["contact_relations"])
+    passive_cfg = cfg.get("passive_joints")
+    if passive_cfg is not None:
+        if not isinstance(passive_cfg, dict):
+            raise ValueError("passive_joints must be a mapping of {joint_name: {tolerance, enforce?}}")
+        for jname, jrow in passive_cfg.items():
+            if not isinstance(jname, str) or not jname.strip():
+                raise ValueError("passive_joints keys must be non-empty joint names")
+            if not isinstance(jrow, dict) or not ({"tolerance"} <= set(jrow) <= {"tolerance", "enforce"}):
+                raise ValueError(f"passive_joints[{jname!r}] requires 'tolerance' and optional 'enforce'")
+            _pos(jrow["tolerance"], f"passive_joints:{jname}:tolerance")
+            if "enforce" in jrow and type(jrow["enforce"]) is not bool:
+                raise ValueError(f"passive_joints:{jname}:enforce must be a boolean")
     return cfg
 
 
@@ -174,6 +187,33 @@ def prepare(clip, config, start_reference_s, *, scene):
     )
     if isinstance(reference_layers, dict):
         spec["reference_layers"] = copy.deepcopy(reference_layers)
+    passive_cfg = cfg.get("passive_joints")
+    if passive_cfg:
+        from core.sim.passive_joints import build_passive_joint_kinematics
+
+        monitored = getattr(scene.b, "monitored", {}) or {}
+        contract_pnames = list(contract.get("passive_joint_names") or ())
+        if "reference_passive_qpos" not in values:
+            raise ValueError("passive_joints tracking requires reference_passive_qpos in coupling contract")
+        cap_map = contract.get("capture_entities") or getattr(scene, "capture_entities", None) or {}
+        passive_bindings = []
+        for jname, jrow in passive_cfg.items():
+            if jname not in monitored:
+                raise ValueError(f"Declared passive joint {jname!r} is not in scene.b.monitored")
+            if jname not in contract_pnames:
+                raise ValueError(f"Declared passive joint {jname!r} missing from coupling passive_joint_names")
+            jid = int(monitored[jname])
+            kin = build_passive_joint_kinematics(scene.m, jid, cap_map)
+            passive_bindings.append(
+                dict(
+                    kin,
+                    name=jname,
+                    slot=int(contract_pnames.index(jname)),
+                    tolerance=float(jrow["tolerance"]),
+                    enforce=bool(jrow.get("enforce", True)),
+                )
+            )
+        spec["passive_joint_bindings"] = passive_bindings
     return spec
 
 
@@ -303,7 +343,28 @@ def _sample_limits(torch, clock, valid_steps):
     return steps.long(), indices <= steps[:, None]
 
 
-def _evaluate(actual, spec, reference_times, contact_loads, *, device, coupling_observation=None, actual_times=None, valid_steps=None):
+def _interp_scalar_track(values_1d, times, clock):
+    import torch
+
+    right = torch.searchsorted(times, clock.contiguous(), right=True).clamp(1, len(times) - 1)
+    left = right - 1
+    denom = (times[right] - times[left]).clamp_min(torch.finfo(clock.dtype).eps)
+    u = ((clock - times[left]) / denom).clamp(0, 1)
+    return values_1d[left] + u * (values_1d[right] - values_1d[left])
+
+
+def _evaluate(
+    actual,
+    spec,
+    reference_times,
+    contact_loads,
+    *,
+    device,
+    coupling_observation=None,
+    actual_times=None,
+    valid_steps=None,
+    passive_joint_actual=None,
+):
     import torch
 
     x = torch.as_tensor(actual, device=device, dtype=torch.float64)
@@ -512,6 +573,52 @@ def _evaluate(actual, spec, reference_times, contact_loads, *, device, coupling_
         condition_ok.append(ok)
         condition_known.append(observed)
         active.append(core)
+    passive_bindings = spec.get("passive_joint_bindings") or []
+    passive_values = {}
+    if passive_bindings:
+        ref_pq = torch.as_tensor(reference["reference_passive_qpos"], device=device, dtype=x.dtype)
+        pq_act = (
+            None
+            if passive_joint_actual is None
+            else torch.as_tensor(passive_joint_actual, device=device, dtype=x.dtype)
+        )
+        if pq_act is not None and pq_act.shape != (B, T, len(passive_bindings)):
+            raise ValueError(
+                f"Expected passive_joint_actual shape {(B, T, len(passive_bindings))}, got {tuple(pq_act.shape)}"
+            )
+        for pi, pb in enumerate(passive_bindings):
+            jname = pb["name"]
+            tol_val = float(pb["tolerance"])
+            ref_q = _interp_scalar_track(ref_pq[:, int(pb["slot"])], times, clock)
+            if pq_act is None:
+                err_q = torch.full((B, T), float("nan"), device=device, dtype=x.dtype)
+                obs_q = torch.zeros((B, T), device=device, dtype=torch.bool)
+                ok_q = torch.zeros((B, T), device=device, dtype=torch.bool)
+            else:
+                q_cur = pq_act[:, :, pi]
+                err_q = (q_cur - ref_q).abs()
+                obs_q = torch.isfinite(q_cur) & torch.isfinite(err_q)
+                ok_q = obs_q & (err_q <= tol_val)
+            cid = f"joint:{jname}:position_error"
+            condition_ids.append(cid)
+            condition_values.append(err_q)
+            condition_thresholds.append(tol_val)
+            condition_ok.append(ok_q)
+            condition_known.append(obs_q)
+            active.append(within)
+            if pb.get("enforce", True):
+                mode_ok &= (~within) | ok_q
+                known &= known_window(obs_q)
+                worst = torch.maximum(worst, torch.where(obs_q & within, err_q / tol_val, 0.0))
+            passive_values[jname] = dict(
+                known=known_window(obs_q),
+                error_rms=mean(torch.where(obs_q, err_q.square(), 0.0)).sqrt(),
+                error_peak=peak(torch.where(obs_q, err_q, 0.0)),
+                error_end=endpoint(torch.where(obs_q, err_q, 0.0)),
+                unit=pb["unit"],
+                tolerance=tol_val,
+                enforced=bool(pb.get("enforce", True)),
+            )
     phase_metadata = dict(condition_active=torch.stack(active, -1))
     good = (worst <= 1) & mode_ok & known[:, None]
     prefix = (good | ~within).to(torch.int32).cumprod(1).bool() & within
@@ -548,6 +655,23 @@ def _evaluate(actual, spec, reference_times, contact_loads, *, device, coupling_
                 for n, vals in entities.items()
             }
         )
+        if passive_values:
+            row["passive_joints"] = {
+                jn: (
+                    dict(
+                        status="available",
+                        error_rms=float(pvals["error_rms"][i].item()),
+                        error_peak=float(pvals["error_peak"][i].item()),
+                        error_end=float(pvals["error_end"][i].item()),
+                        unit=pvals["unit"],
+                        tolerance=pvals["tolerance"],
+                        enforced=pvals["enforced"],
+                    )
+                    if bool(pvals["known"][i].item())
+                    else dict(status="unavailable", unit=pvals["unit"], tolerance=pvals["tolerance"], enforced=pvals["enforced"])
+                )
+                for jn, pvals in passive_values.items()
+            }
         if row["metrics"].get("first_deviation_local_step") == T:
             row["metrics"]["first_deviation_local_step"] = None
             row["metrics"]["first_deviation_reference_s"] = None
@@ -559,6 +683,7 @@ def _evaluate(actual, spec, reference_times, contact_loads, *, device, coupling_
     if semantic_observers:
         raise ValueError("semantic_observers require full semantic tracking evaluator")
     required_surface = {"surface:" + row["id"] + ":load" for row in bindings if row["enforce"]}
+    required_passive = {"joint:" + row["name"] + ":position_error" for row in passive_bindings if row.get("enforce", True)}
     return rows, dict(
         **phase_metadata,
         semantic_metric_names=np.asarray([]),
@@ -579,7 +704,11 @@ def _evaluate(actual, spec, reference_times, contact_loads, *, device, coupling_
             [
                 ":contact:" not in name
                 if name.startswith("phase:")
-                else (not name.startswith("surface:") or name in required_surface)
+                else (
+                    name in required_passive
+                    if name.startswith("joint:")
+                    else (not name.startswith("surface:") or name in required_surface)
+                )
                 for name in condition_ids
             ],
             dtype=bool,
@@ -613,6 +742,7 @@ def evaluate(
     coupling_observation=None,
     actual_times=None,
     valid_steps=None,
+    passive_joint_actual=None,
 ):
     dev = resolve_device(device)
     return _evaluate(
@@ -624,6 +754,7 @@ def evaluate(
         coupling_observation=coupling_observation,
         actual_times=actual_times,
         valid_steps=valid_steps,
+        passive_joint_actual=passive_joint_actual,
     )
 
 
@@ -762,6 +893,7 @@ def save_batch(
     hand_self_contact_n=None,
     grasp_opposition_ratio=None,
     hand_object_normal_n=None,
+    passive_joint_actual=None,
     write_npz=True,
     in_memory_out=None,
     _eval_fn=None,
@@ -769,15 +901,20 @@ def save_batch(
     del search_scope, video_cost, surface_gaps, object_pair_gaps
     dev = resolve_device(device)
     eval_fn = evaluate if _eval_fn is None else _eval_fn
+    eval_kwargs = dict(
+        device=dev,
+        coupling_observation=coupling_observation,
+        actual_times=actual_times,
+        valid_steps=valid_steps,
+    )
+    if passive_joint_actual is not None:
+        eval_kwargs["passive_joint_actual"] = passive_joint_actual
     summaries, arrays = eval_fn(
         actual,
         spec,
         reference_times,
         contact_loads,
-        device=dev,
-        coupling_observation=coupling_observation,
-        actual_times=actual_times,
-        valid_steps=valid_steps,
+        **eval_kwargs,
     )
     scalar_signals = _extract_batch_scalar_signals(arrays, valid_steps)
     if scalar_signals is not None and len(scalar_signals) == len(summaries):
@@ -907,6 +1044,23 @@ def annotate_execution(root, spec, *, trace_name="trace.jsonl.gz", device=None):
         device=dev,
     )[None]
     loads = _native_loads(trace, spec["contact_bindings"], device=dev) if spec.get("contact_bindings") else None
+    passive_bindings = spec.get("passive_joint_bindings") or []
+    passive_actual = None
+    if passive_bindings:
+        from core.sim.passive_joints import extract_passive_joint_state
+
+        prev_qs: list[float | None] = [None] * len(passive_bindings)
+        p_rows = []
+        for s in trace:
+            obs_s = s.get("observation")
+            row_vals = []
+            for bi, pb in enumerate(passive_bindings):
+                qv, _ = extract_passive_joint_state(obs_s, pb, prev_q=prev_qs[bi])
+                if math.isfinite(qv):
+                    prev_qs[bi] = qv
+                row_vals.append(qv)
+            p_rows.append(row_vals)
+        passive_actual = torch.as_tensor([p_rows], device=dev, dtype=torch.float64)
     summary = save_batch(
         root,
         "REFERENCE_TRACE.npz",
@@ -918,6 +1072,7 @@ def annotate_execution(root, spec, *, trace_name="trace.jsonl.gz", device=None):
         device=dev,
         actual_times=torch.as_tensor([[s["observation"]["time_s"] for s in trace]], device=dev, dtype=torch.float64),
         coupling_observation=native_observation(trace, spec),
+        passive_joint_actual=passive_actual,
     )["actual_prefix"]
     summary.update(
         prefix_fully_qualified=summary.get("status") == "available" and summary.get("metrics", {}).get("first_deviation_local_step") is None,

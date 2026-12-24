@@ -582,6 +582,7 @@ def _extract_hand_kinematic_arrays_from_trace(hand: str, T: int, trace_rows: Seq
     w_cmd_pos = np.full((T, 3), np.nan, dtype=np.float64)
     w_cmd_quat = np.full((T, 4), np.nan, dtype=np.float64)
     wrist_force_norm_n = np.full((T,), np.nan, dtype=np.float64)
+    wrist_torque_norm_nm = np.full((T,), np.nan, dtype=np.float64)
     jq_by_step: dict[int, np.ndarray] = {}
     jc_by_step: dict[int, np.ndarray] = {}
 
@@ -630,21 +631,52 @@ def _extract_hand_kinematic_arrays_from_trace(hand: str, T: int, trace_rows: Seq
                     pass
             ww = obs_h.get('weld_wrench')
             if isinstance(ww, Mapping):
+                def _vec3_norm_no_bool(raw_v: Any) -> float | None:
+                    if not isinstance(raw_v, (list, tuple, np.ndarray)):
+                        return None
+                    if isinstance(raw_v, np.ndarray):
+                        if raw_v.dtype == np.bool_:
+                            return None
+                        if raw_v.dtype == object and any(isinstance(el, (bool, np.bool_)) for el in raw_v.flat):
+                            return None
+                    elif any(isinstance(el, (bool, np.bool_)) for el in raw_v):
+                        return None
+                    try:
+                        arr_v = np.asarray(raw_v, dtype=np.float64)
+                    except (TypeError, ValueError):
+                        return None
+                    if arr_v.shape == (3,) and bool(np.all(np.isfinite(arr_v))):
+                        return float(np.linalg.norm(arr_v))
+                    return None
+
                 fn_w = ww.get('force_norm_n')
-                if fn_w is not None:
+                fn_set = False
+                if fn_w is not None and not isinstance(fn_w, (bool, np.bool_)):
                     try:
                         fv = float(fn_w)
                         if math.isfinite(fv):
                             wrist_force_norm_n[ti] = fv
+                            fn_set = True
                     except (TypeError, ValueError):
                         pass
-                elif isinstance(ww.get('force_world_n'), (list, tuple, np.ndarray)):
+                if not fn_set:
+                    fn_vec = _vec3_norm_no_bool(ww.get('force_world_n'))
+                    if fn_vec is not None:
+                        wrist_force_norm_n[ti] = fn_vec
+                tn_w = ww.get('torque_norm_nm')
+                tn_set = False
+                if tn_w is not None and not isinstance(tn_w, (bool, np.bool_)):
                     try:
-                        fw = np.asarray(ww['force_world_n'], dtype=np.float64)
-                        if fw.shape == (3,) and np.all(np.isfinite(fw)):
-                            wrist_force_norm_n[ti] = float(np.linalg.norm(fw))
+                        tv = float(tn_w)
+                        if math.isfinite(tv):
+                            wrist_torque_norm_nm[ti] = tv
+                            tn_set = True
                     except (TypeError, ValueError):
                         pass
+                if not tn_set:
+                    tn_vec = _vec3_norm_no_bool(ww.get('torque_world_nm'))
+                    if tn_vec is not None:
+                        wrist_torque_norm_nm[ti] = tn_vec
 
         applied = row.get('applied_command')
         if isinstance(applied, Mapping):
@@ -742,6 +774,7 @@ def _extract_hand_kinematic_arrays_from_trace(hand: str, T: int, trace_rows: Seq
         wrist_cmd_quat=w_cmd_quat,
         joint_cmd=_assemble(jc_by_step),
         wrist_force_norm_n=wrist_force_norm_n,
+        wrist_torque_norm_nm=wrist_torque_norm_nm,
     )
 
 
@@ -1490,6 +1523,8 @@ def compute_segment_telemetry(
             wrist_drift_vs_video={},
             wrist_max_force_by_hand={},
             wrist_max_force_n=UNMEASURED,
+            wrist_max_torque_by_hand={},
+            wrist_max_torque_nm=UNMEASURED,
             palm_table_max_force_n=0.0,
             max_self_pen_mm=0.0,
             max_obj_table_pen_mm=0.0,
@@ -1592,6 +1627,8 @@ def compute_segment_telemetry(
 
     wrist_max_force_by_hand: dict[str, float | str] = {}
     wrist_forces_finite: list[float] = []
+    wrist_max_torque_by_hand: dict[str, float | str] = {}
+    wrist_torques_finite: list[float] = []
     for h_side in hands_list:
         kin = kin_by_hand[h_side]
         wfn = kin.get('wrist_force_norm_n')
@@ -1601,6 +1638,13 @@ def compute_segment_telemetry(
             wrist_forces_finite.append(w_peak)
         else:
             wrist_max_force_by_hand[h_side] = UNMEASURED
+        wtn = kin.get('wrist_torque_norm_nm')
+        if isinstance(wtn, np.ndarray) and wtn.size and np.any(np.isfinite(wtn)):
+            t_peak = round(float(np.max(wtn[np.isfinite(wtn)])), 4)
+            wrist_max_torque_by_hand[h_side] = t_peak
+            wrist_torques_finite.append(t_peak)
+        else:
+            wrist_max_torque_by_hand[h_side] = UNMEASURED
 
     drift_by_hand = _compute_wrist_drift_against_tracks(
         kin_by_hand, hands_list, ref_times, ref_tracks, reference_source='stage3_retarget'
@@ -1640,6 +1684,8 @@ def compute_segment_telemetry(
         wrist_drift_vs_video=drift_vs_video,
         wrist_max_force_by_hand=wrist_max_force_by_hand,
         wrist_max_force_n=round(max(wrist_forces_finite), 4) if wrist_forces_finite else UNMEASURED,
+        wrist_max_torque_by_hand=wrist_max_torque_by_hand,
+        wrist_max_torque_nm=round(max(wrist_torques_finite), 4) if wrist_torques_finite else UNMEASURED,
         palm_table_max_force_n=contact_telemetry.get('palm_table_max_force_n', 0.0),
         max_self_pen_mm=contact_telemetry.get('max_self_pen_mm', 0.0),
         max_obj_table_pen_mm=contact_telemetry.get('max_obj_table_pen_mm', 0.0),
@@ -1679,6 +1725,7 @@ def detect_slice_phase_transitions_and_extrema(
     ct = slice_telemetry.get('contact_telemetry') or {}
     evo_all = ct.get('primary_contact_evolution') or {}
     wforce_by_hand = slice_telemetry.get('wrist_max_force_by_hand') or {}
+    wtorque_by_hand = slice_telemetry.get('wrist_max_torque_by_hand') or {}
 
     by_hand_acc: dict[str, Any] = {}
     pos_drifts: list[float] = []
@@ -1707,6 +1754,7 @@ def detect_slice_phase_transitions_and_extrema(
             max_wrist_pos_drift=pd,
             max_wrist_rot_drift=rd,
             wrist_max_force_n=wforce_by_hand.get(hs, UNMEASURED),
+            wrist_max_torque_nm=wtorque_by_hand.get(hs, UNMEASURED),
             primary_contact_evolution=list(evo_all.get(hs) or ()),
         )
 
@@ -1722,6 +1770,7 @@ def detect_slice_phase_transitions_and_extrema(
             max_wrist_pos_drift=round(max(pos_drifts), 3) if pos_drifts else UNMEASURED,
             max_wrist_rot_drift=round(max(rot_drifts), 3) if rot_drifts else UNMEASURED,
             wrist_max_force_n=slice_telemetry.get('wrist_max_force_n', UNMEASURED),
+            wrist_max_torque_nm=slice_telemetry.get('wrist_max_torque_nm', UNMEASURED),
             palm_table_max_force_n=slice_telemetry.get('palm_table_max_force_n', 0.0),
             max_self_pen_mm=slice_telemetry.get('max_self_pen_mm', 0.0),
             max_obj_table_pen_mm=slice_telemetry.get('max_obj_table_pen_mm', 0.0),

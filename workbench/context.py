@@ -38,6 +38,7 @@ from .native_eval import (
     get_or_compile_base_prefix_plan,
     load_batch as _load_batch_impl,
     load_candidate_controls,
+    resolve_candidate_dir_strict,
 )
 from .renderer import PersistentRenderer, ShowReceipt
 from .sandbox import MAX_CODE_CHARS, _FrozenProxyMeta, clone_readonly_model, execute_sandboxed, model_physics_fingerprint
@@ -236,6 +237,9 @@ def _show_receipt_timing_meta(rec: Any) -> dict[str, Any]:
 # WorkbenchContext
 # ---------------------------------------------------------------------------
 
+_CTX_DATA_STATE_SPEC: int = int(mujoco.mjtState.mjSTATE_INTEGRATION)
+
+
 class _CandidateRuntimeHook:
     """Thin read-only hook bound to ``Candidate`` instances for frame lookup & logging."""
 
@@ -295,32 +299,38 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
             raise ValueError('WorkbenchContext requires a MuJoCo model or live scene.m')
         self._scene = scene
         self.model: mujoco.MjModel = clone_readonly_model(eff_model)
-        self.data: mujoco.MjData = mujoco.MjData(self.model)
-        int_sz = int(mujoco.mj_stateSize(self.model, mujoco.mjtState.mjSTATE_INTEGRATION))
+        # Double-buffered MjData: self._data is the private authoritative state read by all
+        # internal primitives (contact_frame, snapshot_state, ctx.kin, show); self._public_data
+        # is the isolated mirror exposed via ctx.data so arbitrary user writes can never corrupt
+        # internal workbench queries.
+        self._data: mujoco.MjData = mujoco.MjData(self.model)
+        self._public_data: mujoco.MjData = mujoco.MjData(self.model)
+        int_sz = int(mujoco.mj_stateSize(self.model, _CTX_DATA_STATE_SPEC))
         exact_init: np.ndarray | None = None
         if data is not None:
             buf = np.empty(int_sz, dtype=np.float64)
-            mujoco.mj_getState(eff_model, data, buf, mujoco.mjtState.mjSTATE_INTEGRATION)
-            mujoco.mj_setState(self.model, self.data, buf, mujoco.mjtState.mjSTATE_INTEGRATION)
+            mujoco.mj_getState(eff_model, data, buf, _CTX_DATA_STATE_SPEC)
+            mujoco.mj_setState(self.model, self._data, buf, _CTX_DATA_STATE_SPEC)
             exact_init = buf
         elif start_state is not None:
             arr_s = np.asarray(start_state, dtype=np.float64).reshape(-1)
-            self._apply_flat_state(self.data, arr_s)
+            self._apply_flat_state(self._data, arr_s)
             if arr_s.size == int_sz:
                 exact_init = arr_s.copy()
         elif hasattr(scene, 'reset') and getattr(scene, 'reset') is not None:
             arr_r = np.asarray(getattr(scene, 'reset'), dtype=np.float64).reshape(-1)
-            self._apply_flat_state(self.data, arr_r)
+            self._apply_flat_state(self._data, arr_r)
             if arr_r.size == int_sz:
                 exact_init = arr_r.copy()
-        mujoco.mj_forward(self.model, self.data)
+        mujoco.mj_forward(self.model, self._data)
         if exact_init is not None:
             # Preserve exact mjSTATE_INTEGRATION bytes (including qacc_warmstart) without mj_forward drift.
-            mujoco.mj_setState(self.model, self.data, exact_init, mujoco.mjtState.mjSTATE_INTEGRATION)
+            mujoco.mj_setState(self.model, self._data, exact_init, _CTX_DATA_STATE_SPEC)
             self._initial_state = exact_init.copy()
         else:
             self._initial_state = np.empty(int_sz, dtype=np.float64)
-            mujoco.mj_getState(self.model, self.data, self._initial_state, mujoco.mjtState.mjSTATE_INTEGRATION)
+            mujoco.mj_getState(self.model, self._data, self._initial_state, _CTX_DATA_STATE_SPEC)
+        self._sync_public_data()
 
         self._window_s = (float(window_s[0]), float(window_s[1]))
         self._base_source = str(base_source or 'pass1_ref')
@@ -377,10 +387,6 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
                     'signature': 'ctx.kin.arm_reachability(side, wrist_pos, wrist_quat, prev_arm_q=None, *, include_wrist_camera=None) -> dict',
                     'returns': ['status', 'same_frame', 'enforced', 'reachable', 'pose_ok', 'clearance_ok', 'needs_reconfigure', 'arm_q', 'nearest_reachable_pose', 'min_clearance_m', 'clearance_pair', 'joint_margin_rad', 'pos_err_m', 'rot_err_rad'],
                 },
-                'surface_alignment': {
-                    'signature': 'ctx.kin.surface_alignment(link_ids, obj_id, *, distmax_m=5.0) -> list[dict] (also accepts (model, data, link_ids, obj_id))',
-                    'returns': ['status', 'link_body_id', 'link_name', 'obj_body_id', 'obj_name', 'signed_distance_m', 'link_center_world_m', 'obj_center_world_m', 'point_link_world_m', 'point_obj_world_m', 'link_outward_normal_world', 'obj_outward_normal_world', 'separation_dir_world', 'normal_dot', 'normal_angle_rad', 'normal_angle_deg'],
-                },
                 'all_chain_fidelity': {
                     'signature': 'ctx.kin.all_chain_fidelity(row_or_dense, t0=None, t1=None, *, max_fk_samples=None) -> dict',
                     'returns': ['chains', 'worst_idle_chain', 'worst_active_chain', 'contact_partition_status', 'status'],
@@ -389,13 +395,93 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
                     'signature': 'ctx.kin.object_reference_track(obj_id, *, t0=None, t1=None) -> dict',
                     'returns': ['entity_id', 'body_id', 'body_name', 'times_s', 'pos_world_m', 'quat_wxyz'],
                 },
-                'contact_lag': {
-                    'signature': 'ctx.kin.contact_lag(row="actual", t=None, *, t_range=None, times_s=None, side=None) -> dict',
-                    'returns': ['schema', 'times_s', 'by_chain', 'by_object'],
+                'fit_contact_keyframe': {
+                    'signature': 'ctx.kin.fit_contact_keyframe(side, obj_id, obj_pose, prior_key, *, goals=None, gaps=None, pins=None, init_key=None, clear_m=0.0015, digit_clear_m=None, floor_z_m=0.0, ...) -> dict',
+                    'returns': ['t_s', 'pos_m', 'quat_wxyz', 'ctrl', 'converged', 'wrist_delta_mm', 'wrist_delta_deg', 'joint_rms_deg', 'geom_reports'],
                 },
-                'follow_object_contacts': {
-                    'signature': 'ctx.kin.follow_object_contacts(cand, obj_id, chain_ids, *, t_range, anchor_t=None, normal_preload_m=0.0, ramp_s=0.05, move_wrist=True, move_joints=True, damping=1e-2, max_joint_step_rad=0.25, sample_dt_s=None, return_info=False) -> Candidate',
+                'apply_contact_preload': {
+                    'signature': 'ctx.kin.apply_contact_preload(side, obj_id, obj_pose, keyframe, normal_forces_n, *, clip_to_bounds=True) -> dict',
+                    'returns': ['t_s', 'pos_m', 'quat_wxyz', 'ctrl', 'preload_report'],
+                },
+                'interpolate_hand_path': {
+                    'signature': 'ctx.kin.interpolate_hand_path(cand, side, keyframes, *, obj_track=None, smooth_s=0.03, ramp_in_s=0.15, end_s=None, ramp_out_s=0.0) -> Candidate',
                     'returns': ['Candidate'],
+                },
+                'review_rollout': {
+                    'signature': 'ctx.kin.review_rollout(row, side, t_range, *, obj_id=None, n_samples=61, include_trace=False, force_threshold_n=0.05, onset_fraction=1/3, pre_onset_window_s=0.05) -> dict',
+                    'returns': ['wrist_pos_mm', 'wrist_dz_mean_mm', 'wrist_rot_deg', 'joint_rms_deg', 'posture_mm', 'tips_world_mm', 'obj_pos_mm', 'obj_rot_deg', 'obj_tilt_deg', 'chain_mean_load_n', 'load_span_s', 'onset_backtrace'],
+                },
+                'polish_trajectory': {
+                    'signature': 'ctx.kin.polish_trajectory(row, side, t_range, *, strengths=(0.2, 0.45, 0.8), chains=None, ...) -> list[Candidate]',
+                    'returns': ['list[Candidate]'],
+                },
+                'trim_carry_pose': {
+                    'signature': 'ctx.kin.trim_carry_pose(row, side, obj_id, t_range, *, gains=(0.35, 0.65, 0.95), relative_to=None, ...) -> list[Candidate]',
+                    'returns': ['list[Candidate]'],
+                },
+                'detect_rotation_strokes': {
+                    'signature': 'ctx.kin.detect_rotation_strokes(obj_id, *, t_range=None, axis_world=None, min_speed_deg_s=30.0, min_arc_deg=8.0, merge_gap_s=0.18, smooth_s=0.032, side=None) -> dict',
+                    'returns': ['obj_id', 'axis_world', 'net_arc_deg', 'total_abs_arc_deg', 'strokes', 'interaction_windows_s'],
+                },
+                'plan_axial_gait': {
+                    'signature': 'ctx.kin.plan_axial_gait(cand, side, obj_id, strokes, *, axis_world=None, contact_geoms=None, counter_side=None, counter_angle_gain=0.0, normal_force_n=4.0, tangential_force_n=0.0, open_margin_m=0.004, axial_lift_m=0.0, stroke_axial_relief_m=0.0, unwind_fraction=1.0, stroke_scale=1.0, stroke_overrides=None, lead_s=0.0, compensate_damping=True, exit_window_s=None, ...) -> Candidate',
+                    'returns': ['Candidate'],
+                },
+                'synthesize_contact_span': {
+                    'signature': 'ctx.kin.synthesize_contact_span(cand, side, obj_id, t_span, keyframe, *, normal_forces=None, entry_s=0.30, exit_s=0.30, entry_lift_m=0.010, clear_m=0.005, digit_clear_m=0.0008, lead_s=0.12, smooth_s=0.030, ...) -> Candidate | list[Candidate]',
+                    'returns': ['Candidate | list[Candidate]'],
+                },
+                'discover_contact_spans': {
+                    'signature': 'ctx.kin.discover_contact_spans(cand=None, *, entities=None, sides=None, near_margin_m=0.018, tip_bias_m=0.002, accel_smooth_s=0.04, safety_factor=2.0, min_carry_force_n=3.0, contact_force_n=1.0, inertial_accel_cap_g=2.0) -> list[dict]',
+                    'returns': ['list[{span_idx, entity_id, body_id, kinematic_mode, is_whole_free_rigid, side, carry, t_span_s, active_span_s, seed_t_s, pads, chain_ids, partner_sides, mass_kg, friction_mu, accel_p90_m_s2, est_normal_force_n, min_gap_mm}]'],
+                },
+                'balance_contact_forces': {
+                    'signature': 'ctx.kin.balance_contact_forces(obj_id, obj_pose, contacts, *, balance_ratio=0.92, gravity_comp=1.0, external_wrench_world=None, wrench_reg=0.01, wrist_feedforward=True, max_wrist_ff_m=0.03, max_wrist_ff_rad=0.25, clip_to_bounds=True) -> dict',
+                    'returns': ['obj_id', 'obj_pose', 'mass_kg', 'characteristic_arm_m', 'keyframes', 'per_hand', 'net_raw_wrench', 'net_internal_wrench_residual', 'target_load_wrench', 'achieved_load_wrench', 'wrench_counterexample?'],
+                },
+                'compile_contact_spans': {
+                    'signature': 'ctx.kin.compile_contact_spans(cand=None, spans=None, *, overrides=None, force_scales=1.0, balance_ratio=0.92, gravity_comp=1.0, wrist_feedforward=True, entry_s=0.25, exit_s=0.25, entry_lift_m=0.0, exit_lift_m=0.0, clear_m=0.005, lead_s=0.015, smooth_s=0.025, follow_excursion=0.0, restore_idle=0.0, guard_after_release=False, return_report=False, ...) -> Candidate | list[Candidate] | dict',
+                    'returns': ['Candidate | list[Candidate] | dict'],
+                },
+                'discover_passive_mechanisms': {
+                    'signature': 'ctx.kin.discover_passive_mechanisms() -> list[dict]',
+                    'returns': ['list[{joint_id, joint_name, joint_type, body_id, body_name, root_entity_id, root_is_free, range, limit_margin, physical_range, stiffness, damping, frictionloss, child_collision_geoms}]'],
+                },
+                'passive_joint_reference_track': {
+                    'signature': 'ctx.kin.passive_joint_reference_track(joint_or_part, *, t0=None, t1=None) -> dict | None',
+                    'returns': ['joint_name', 'times_s', 'qpos', 'source'],
+                },
+                'mechanism_generalized_demand': {
+                    'signature': 'ctx.kin.mechanism_generalized_demand(joint_or_part, *, q_target=None, qdot=0.0, qddot=0.0, motion_dir=None, base_pose=None) -> dict',
+                    'returns': ['joint_id', 'joint_name', 'joint_type', 'tau_bias', 'tau_inertial', 'tau_passive', 'tau_inverse', 'tau_friction_margin', 'tau_required', 'unit'],
+                },
+                'mechanism_demand_profile': {
+                    'signature': 'ctx.kin.mechanism_demand_profile(joint_or_part, t_span=None, *, n_samples=25, base_pose=None) -> dict',
+                    'returns': ['joint_id', 'joint_name', 'times_s', 'q_ref', 'tau_bias', 'tau_required', 'gravity_assisted', 'sign_flip_times_s', 'motion_onset_s', 'motion_end_s', 'peak_resist_tau', 'peak_assist_tau'],
+                },
+                'body_local_surface_frame': {
+                    'signature': 'ctx.kin.body_local_surface_frame(body_or_part, *, t_s=None, q_passive=None, base_pose=None) -> dict',
+                    'returns': ['body_id', 'body_name', 'pos_world_m', 'rot_world_3x3', 'bbox_local_min_m', 'bbox_local_max_m', 'extents_local_m', 'thickness_m', 'thin_axis_world', 'principal_axes_world_3x3', 'surface_faces_world', 'joint_axis_world?'],
+                },
+                'audit_mechanism_rollout': {
+                    'signature': 'ctx.kin.audit_mechanism_rollout(row, joint_or_part, t_span=None, *, n_samples=41, divergence_tol=None, contact_threshold_n=0.05) -> dict',
+                    'returns': ['joint_id', 'joint_name', 'q_err_max_abs', 'q_err_rms', 'q_err_terminal', 'peak_error', 'first_divergence', 'base_drift_max_mm', 'base_rot_drift_max_deg', 'hand_child_contact_n'],
+                },
+                'solve_mechanism_drive': {
+                    'signature': 'ctx.kin.solve_mechanism_drive(side, joint_or_part, keyframe, *, target_tau_q=None, target_q_delta=None, q_current=None, qdot=0.0, qddot=0.0, base_pose=None, contact_geoms=None, safety_factor=1.5, min_drive_effort=0.0, assist_mode="brake", wrist_feedforward=True, ...) -> dict',
+                    'returns': ['ok', 'reason', 'tau_required', 'tau_achieved', 'gravity_assisted', 'realization_ratio', 'keyframe', 'net_applied_wrench_on_assembly_world', 'counterexample?'],
+                },
+                'solve_base_stabilization': {
+                    'signature': 'ctx.kin.solve_base_stabilization(hold_side, root_entity, hold_keyframe, applied_wrench_world, *, base_pose=None, passive_qpos=None, support_normal_world=None, support_friction_mu=None, contact_geoms=None, safety_factor=1.5, wrist_feedforward=True, ...) -> dict',
+                    'returns': ['ok', 'reason', 'required_hold_normal_n', 'achieved_hold_normal_n', 'realization_ratio', 'before_support', 'after_support', 'keyframe'],
+                },
+                'compile_mechanism_drive': {
+                    'signature': 'ctx.kin.compile_mechanism_drive(cand=None, *, joint_or_part, drive_side, t_span, hold_side=None, force_scales=(1.0,), assist_mode="brake", n_knots=5, return_report=False, ...) -> Candidate | list[Candidate] | dict',
+                    'returns': ['Candidate | list[Candidate] | dict'],
+                },
+                'support_balance': {
+                    'signature': 'ctx.kin.support_balance(obj_id, *, applied_wrench_world=(0,0,0,0,0,0), applied_point_world_m=None, base_pose=None, passive_qpos=None, support_normal_world=None, support_point_world_m=None, support_friction_mu=None, pivot_axis_world=None, contact_friction_mu=None) -> dict',
+                    'returns': ['normal_load_n', 'tangential_load_n', 'friction_capacity_n', 'sliding_margin_n', 'supported', 'no_slip', 'body_name', 'subtree_mass_kg'],
                 },
                 'eval_diagnostics': {
                     'schema': 'trajectory.eval_diagnostics.v1',
@@ -454,6 +540,68 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
         self._op_timing_batch_refs: list[str] = []
         self._op_timing_seen_brefs: set[str] = set()
         self._opening_summary: dict[str, Any] | None = None
+        self._initialized: bool = True
+
+    @property
+    def data(self) -> mujoco.MjData:
+        """Isolated public mirror of authoritative ``self._data`` (mutations never affect internal primitives)."""
+        pub = self.__dict__.get('_public_data')
+        if pub is None:
+            m = self.__dict__.get('model')
+            d = self.__dict__.get('_data')
+            if m is not None and d is not None:
+                self._sync_public_data()
+                pub = self.__dict__.get('_public_data')
+        return pub if pub is not None else self._data
+
+    @data.setter
+    def data(self, value: mujoco.MjData) -> None:
+        if self.__dict__.get('_initialized') or '_data' in self.__dict__:
+            raise AttributeError('ctx.data is read-only; use ctx.set_state(...) instead')
+        if not isinstance(value, mujoco.MjData):
+            raise TypeError(f'ctx.data must be a mujoco.MjData, got {type(value).__name__}')
+        m = self.__dict__.get('model')
+        if m is not None:
+            if int(value.qpos.size) != int(m.nq) or int(value.qvel.size) != int(m.nv) or int(value.ctrl.size) != int(m.nu):
+                raise ValueError(
+                    f'ctx.data dimensions (nq={value.qpos.size}, nv={value.qvel.size}, nu={value.ctrl.size}) '
+                    f'do not match ctx.model (nq={m.nq}, nv={m.nv}, nu={m.nu})'
+                )
+        object.__setattr__(self, '_data', value)
+        if m is not None:
+            self._sync_public_data()
+
+    def _sync_public_data(self) -> None:
+        """Mirror authoritative ``self._data`` state into isolated ``self._public_data``."""
+        m = self.__dict__.get('model')
+        d = self.__dict__.get('_data')
+        if m is None or d is None:
+            return
+        if int(d.qpos.size) != int(m.nq) or int(d.qvel.size) != int(m.nv) or int(d.ctrl.size) != int(m.nu):
+            raise ValueError(
+                f'ctx.data dimensions (nq={d.qpos.size}, nv={d.qvel.size}, nu={d.ctrl.size}) '
+                f'do not match ctx.model (nq={m.nq}, nv={m.nv}, nu={m.nu})'
+            )
+        pub = self.__dict__.get('_public_data')
+        if pub is None:
+            pub = mujoco.MjData(m)
+            self._public_data = pub
+        sz = int(mujoco.mj_stateSize(m, _CTX_DATA_STATE_SPEC))
+        buf = np.empty(sz, dtype=np.float64)
+        mujoco.mj_getState(m, d, buf, _CTX_DATA_STATE_SPEC)
+        mujoco.mj_resetData(m, pub)
+        mujoco.mj_setState(m, pub, buf, _CTX_DATA_STATE_SPEC)
+        mujoco.mj_forward(m, pub)
+        mujoco.mj_setState(m, pub, buf, _CTX_DATA_STATE_SPEC)
+
+    def _set_internal_state_bytes(self, raw_state_bytes: bytes) -> None:
+        """Reset and apply exact ``mjSTATE_INTEGRATION`` bytes to authoritative ``self._data`` and mirror to ``ctx.data``."""
+        arr = np.frombuffer(raw_state_bytes, dtype=np.float64).copy()
+        mujoco.mj_resetData(self.model, self._data)
+        mujoco.mj_setState(self.model, self._data, arr, _CTX_DATA_STATE_SPEC)
+        mujoco.mj_forward(self.model, self._data)
+        mujoco.mj_setState(self.model, self._data, arr, _CTX_DATA_STATE_SPEC)
+        self._sync_public_data()
 
     def set_opening_summary(self, summary: Mapping[str, Any] | None) -> None:
         self._opening_summary = unfreeze_for_json(dict(summary)) if isinstance(summary, Mapping) else None
@@ -519,16 +667,17 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
     ) -> None:
         """Refresh mutable session state across ``commit`` / ``rewind`` without rebuilding renderer."""
         if initial_state is not None:
-            int_sz = int(mujoco.mj_stateSize(self.model, mujoco.mjtState.mjSTATE_INTEGRATION))
+            int_sz = int(mujoco.mj_stateSize(self.model, _CTX_DATA_STATE_SPEC))
             arr_s = np.asarray(initial_state, dtype=np.float64).reshape(-1)
-            self._apply_flat_state(self.data, arr_s)
-            mujoco.mj_forward(self.model, self.data)
             if arr_s.size == int_sz:
-                mujoco.mj_setState(self.model, self.data, arr_s, mujoco.mjtState.mjSTATE_INTEGRATION)
                 self._initial_state = arr_s.copy()
             else:
+                mujoco.mj_resetData(self.model, self._data)
+                self._apply_flat_state(self._data, arr_s)
+                mujoco.mj_forward(self.model, self._data)
                 self._initial_state = np.empty(int_sz, dtype=np.float64)
-                mujoco.mj_getState(self.model, self.data, self._initial_state, mujoco.mjtState.mjSTATE_INTEGRATION)
+                mujoco.mj_getState(self.model, self._data, self._initial_state, _CTX_DATA_STATE_SPEC)
+            self._set_internal_state_bytes(self._initial_state.tobytes())
             self._start_state_digest = str(start_state_digest or self._compute_state_digest(self._initial_state))
             self._sim_cache.clear()
         elif start_state_digest is not None:
@@ -687,11 +836,17 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
     def __setattr__(self, name: str, value: Any) -> None:
         if name == 'eval_native' and self.__dict__.get('_eval_native_locked'):
             raise AttributeError('ctx.eval_native is locked by the metered worker harness')
+        if self.__dict__.get('_initialized') and name in ('model', 'workspace', '_data', '_public_data', '_initialized'):
+            raise AttributeError(f'ctx.{name} is read-only')
         object.__setattr__(self, name, value)
 
     def __delattr__(self, name: str) -> None:
         if name == 'eval_native' and self.__dict__.get('_eval_native_locked'):
             raise AttributeError('ctx.eval_native is locked by the metered worker harness')
+        if name in ('model', 'workspace', 'data', '_data', '_public_data', '_initialized') and (
+            self.__dict__.get('_initialized') or '_data' in self.__dict__
+        ):
+            raise AttributeError(f'ctx.{name} is read-only')
         object.__delattr__(self, name)
 
     def _bind_instance_extension(self, name: str, value: Any) -> None:
@@ -757,11 +912,10 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
         b_hands = getattr(b, 'hands', None) if b is not None else None
         if isinstance(b_hands, (list, tuple)) and b_hands:
             by_side = {str(h['side']): int(h['mocap_id']) for h in b_hands if isinstance(h, Mapping) and 'mocap_id' in h}
-            if hand_order:
-                ids = [by_side[h] for h in hand_order if h in by_side]
-                if ids:
-                    return ids
-            return [int(h['mocap_id']) for h in b_hands if isinstance(h, Mapping) and 'mocap_id' in h]
+            if by_side:
+                if hand_order:
+                    return [by_side.get(str(h), -1) for h in hand_order]
+                return [int(h['mocap_id']) for h in b_hands if isinstance(h, Mapping) and 'mocap_id' in h]
         return list(range(int(self.model.nmocap)))
 
     def _resolve_frame_poses(self, frame: str, frame_source: str, times_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -782,8 +936,8 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
                         bid = int(h['body_id'])
                         break
         if bid >= 0:
-            pos = np.broadcast_to(np.asarray(self.data.xpos[bid], dtype=np.float64)[None, :], (T, 3)).copy()
-            mat = np.broadcast_to(np.asarray(self.data.xmat[bid], dtype=np.float64).reshape(3, 3)[None, :, :], (T, 3, 3)).copy()
+            pos = np.broadcast_to(np.asarray(self._data.xpos[bid], dtype=np.float64)[None, :], (T, 3)).copy()
+            mat = np.broadcast_to(np.asarray(self._data.xmat[bid], dtype=np.float64).reshape(3, 3)[None, :, :], (T, 3, 3)).copy()
             return pos, mat
         raise ValueError(f'Unknown frame {frame!r}')
 
@@ -819,15 +973,61 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
         from ._primitives import unwrap_candidate
         return resolve_data_for_ref(self, unwrap_candidate(ref), t, native_step=native_step)
 
+    def _load_observed_rollout_states(self, row: Any) -> dict[str, Any]:
+        """Strictly load saved native ``STEP_SERIES`` / ``STATES.npz`` integration states (ZERO hidden ``mj_step``)."""
+        from ._primitives import unwrap_candidate
+        from ._state_query import _load_states_npz_cached
+
+        ref = unwrap_candidate(row)
+        if not isinstance(ref, RolloutResult) or not ref.batch_ref:
+            raise ValueError(
+                'Requires a materialized native RolloutResult from ctx.eval_native(...) '
+                f'(got {type(row).__name__})'
+            )
+        # Strict single-segment batch_root containment + registration gate before any cache/disk read.
+        resolve_candidate_dir_strict(self._batch_root, ref.batch_ref, ref.cid, require_registered=True)
+        ss = _load_step_series_cached(self, ref.batch_ref, ref.cid)
+        si = ss.get('state_integration') if isinstance(ss, Mapping) else None
+        sc = ss.get('state_ctrl') if isinstance(ss, Mapping) else None
+        rt = (
+            np.asarray(ss.get('reference_times_s', ()), dtype=np.float64).reshape(-1)
+            if isinstance(ss, Mapping)
+            else np.zeros((0,), dtype=np.float64)
+        )
+        if not (isinstance(si, np.ndarray) and si.ndim == 2 and len(si) > 0):
+            st_doc = _load_states_npz_cached(self, ref.batch_ref, ref.cid)
+            if isinstance(st_doc, Mapping) and isinstance(st_doc.get('state_integration'), np.ndarray):
+                si = st_doc['state_integration']
+                sc = st_doc.get('state_ctrl')
+                if rt.size == 0 and st_doc.get('reference_times_s') is not None:
+                    rt = np.asarray(st_doc['reference_times_s'], dtype=np.float64).reshape(-1)
+        int_sz = int(mujoco.mj_stateSize(self.model, mujoco.mjtState.mjSTATE_INTEGRATION))
+        if not (isinstance(si, np.ndarray) and si.ndim == 2 and len(si) > 0 and si.shape[1] == int_sz):
+            raise ValueError(
+                f'RolloutResult {ref.cid!r} has no materialized integration states on disk; '
+                're-evaluate with top_k_materialize >= 1 (zero hidden simulation allowed)'
+            )
+        if rt.size != len(si):
+            if rt.size > len(si):
+                rt = rt[: len(si)]
+            else:
+                raise ValueError(
+                    f'RolloutResult {ref.cid!r} reference_times_s length ({rt.size}) < state_integration ({len(si)})'
+                )
+        return {
+            'reference_times_s': rt,
+            'state_integration': si,
+            'state_ctrl': sc if (isinstance(sc, np.ndarray) and sc.ndim == 2) else None,
+        }
+
     @_timed_primitive('set_state')
     def set_state(self, ref: Any = 'actual', t: float | None = None, *, native_step: int | None = None, replay: bool = False) -> dict[str, Any]:
-        """Set internal ``ctx.data`` to the requested state and run ``mj_forward``."""
+        """Set internal ``ctx._data`` to the requested state, run ``mj_forward``, and mirror to ``ctx.data``."""
         d_new = self._resolve_data_for_ref(ref, t, native_step=native_step)
-        int_sz = int(mujoco.mj_stateSize(self.model, mujoco.mjtState.mjSTATE_INTEGRATION))
+        int_sz = int(mujoco.mj_stateSize(self.model, _CTX_DATA_STATE_SPEC))
         buf = np.empty(int_sz, dtype=np.float64)
-        mujoco.mj_getState(self.model, d_new, buf, mujoco.mjtState.mjSTATE_INTEGRATION)
-        mujoco.mj_setState(self.model, self.data, buf, mujoco.mjtState.mjSTATE_INTEGRATION)
-        mujoco.mj_forward(self.model, self.data)
+        mujoco.mj_getState(self.model, d_new, buf, _CTX_DATA_STATE_SPEC)
+        self._set_internal_state_bytes(buf.tobytes())
         snap = self.snapshot_state()
         snap['replay'] = bool(replay)
         return snap
@@ -964,11 +1164,20 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
             cv_in = control_valid
             hand_order = list(self._default_hand_names())
 
+        from .native_eval import _has_nonreal_clock_dtype
+
+        for cname_fd, craw_fd in (('actual_time_s', act_t_in), ('reference_time_s', ref_t_in)):
+            if craw_fd is not None:
+                if _has_nonreal_clock_dtype(craw_fd):
+                    raise TypeError(f'{cname_fd} must be real numeric float64, not bool or complex')
+                arr_chk = np.asarray(craw_fd, dtype='<f8')
+                if arr_chk.ndim != 1:
+                    raise ValueError(f'{cname_fd} must be a 1D array, got shape {tuple(arr_chk.shape)}')
         pos = np.asarray(pos_in, dtype=np.float64)
         quat = np.asarray(quat_in, dtype=np.float64)
         ctrl = np.asarray(ctrl_in, dtype=np.float64)
-        act_t = np.asarray(act_t_in, dtype='<f8').reshape(-1)
-        ref_t = np.asarray(ref_t_in, dtype='<f8').reshape(-1)
+        act_t = np.asarray(act_t_in, dtype='<f8') if act_t_in is not None else np.zeros((0,), dtype='<f8')
+        ref_t = np.asarray(ref_t_in, dtype='<f8') if ref_t_in is not None else np.zeros((0,), dtype='<f8')
 
         if pos.ndim == 2 and pos.shape[1] == 3:
             pos = pos[:, None, :]
@@ -2214,7 +2423,7 @@ def run_workbench_python(
     before_seq = ctx._receipt_seq
 
     def _tracked_diff_contacts(plan: Any, state_source: Any, **kwargs: Any) -> dict[str, Any]:
-        res = diff_contacts(plan, state_source, model=ctx.model, data=ctx.data, lookup=ctx._lookup, **kwargs)
+        res = diff_contacts(plan, state_source, model=ctx.model, data=getattr(ctx, '_data', ctx.data), lookup=ctx._lookup, **kwargs)
         regimes = res.get('regimes') or {}
         t_obs = None
         src_trust = 'kinematic_forecast'
@@ -2299,7 +2508,7 @@ def run_workbench_python(
             stdout_write=_write,
             timeout_s=timeout_s,
             allow_pass2_rollout=allow_p2_rollout,
-            protected_datas=(ctx.data,),
+            protected_datas=(ctx.data, ctx._data),
         )
     except ValueError as exc:
         return dict(

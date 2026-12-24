@@ -246,8 +246,36 @@ def compute_in_hand_stability(
             'worst_osc_joint_index': worst_ji,
         }
 
-    status = 'measured' if (by_object or by_hand) else UNMEASURED
-    return {'by_object': by_object, 'by_hand': by_hand, 'status': status}
+    # Per-passive-joint raw excursion and speed observations (zero pass/fail thresholds).
+    by_passive_joint: dict[str, dict[str, Any]] = {}
+    pj_map = step_series.get('passive_joints') if isinstance(step_series.get('passive_joints'), Mapping) else {}
+    for jname in sorted(pj_map.keys()):
+        entry = pj_map.get(jname)
+        if not isinstance(entry, Mapping):
+            continue
+        qp = entry.get('qpos')
+        if not isinstance(qp, np.ndarray) or qp.size == 0:
+            continue
+        fin_q = qp[np.isfinite(qp)]
+        if fin_q.size == 0:
+            continue
+        qv = entry.get('qvel')
+        fin_v = qv[np.isfinite(qv)] if (isinstance(qv, np.ndarray) and qv.size > 0) else np.zeros((0,), dtype=np.float64)
+        by_passive_joint[str(jname)] = {
+            'joint_type': str(entry.get('joint_type') or 'unknown'),
+            'qpos_start': round(float(fin_q[0]), 6),
+            'qpos_end': round(float(fin_q[-1]), 6),
+            'qpos_min': round(float(np.min(fin_q)), 6),
+            'qpos_max': round(float(np.max(fin_q)), 6),
+            'qpos_delta': round(float(fin_q[-1] - fin_q[0]), 6),
+            'peak_abs_qvel': round(float(np.max(np.abs(fin_v))), 6) if fin_v.size > 0 else UNMEASURED,
+        }
+
+    status = 'measured' if (by_object or by_hand or by_passive_joint) else UNMEASURED
+    out: dict[str, Any] = {'by_object': by_object, 'by_hand': by_hand, 'status': status}
+    if by_passive_joint:
+        out['by_passive_joint'] = by_passive_joint
+    return out
 
 
 __all__ = ['compute_in_hand_stability', 'resolve_object_weight_n']

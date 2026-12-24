@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from core.sim.passive_joints import enrich_observation_passive_joints
 from .candidate import (
     UNMEASURED,
     BatchResult,
@@ -329,10 +331,20 @@ def _dense_digest(dense: Mapping[str, Any], window_s: tuple[float, float], tail_
     h.update(f'{round(float(window_s[0]), 6)}:{round(float(window_s[1]), 6)}:{tail_mode}'.encode('utf-8'))
     for k in ('reference_time_s', 'actual_time_s', 'wrist_position_world_m', 'wrist_quaternion_wxyz', 'actuator_target'):
         arr = dense.get(k)
+        if arr is None:
+            h.update(f'{k}:NONE|'.encode('utf-8'))
+            continue
+        has_nonreal = _has_nonreal_clock_dtype(arr)
         if isinstance(arr, np.ndarray):
-            h.update(k.encode('utf-8'))
-            dt = '<f8' if 'time' in k else '<f4'
-            h.update(np.ascontiguousarray(arr, dtype=dt).tobytes())
+            h.update(f'{k}:ND:{arr.dtype.str}:{arr.shape}:NR={int(has_nonreal)}|'.encode('utf-8'))
+            if has_nonreal or arr.dtype.kind not in ('i', 'u', 'f'):
+                h.update(repr(arr.tolist()).encode('utf-8'))
+            else:
+                dt = '<f8' if 'time' in k else '<f4'
+                h.update(np.ascontiguousarray(arr, dtype=dt).tobytes())
+        else:
+            h.update(f'{k}:RAW:{type(arr).__name__}:NR={int(has_nonreal)}|'.encode('utf-8'))
+            h.update(repr(arr).encode('utf-8'))
     return h.hexdigest()
 
 
@@ -350,12 +362,61 @@ def _compute_state_sha256(state: np.ndarray) -> str:
     return hashlib.sha256(np.ascontiguousarray(state, dtype='<f8').tobytes()).hexdigest()
 
 
+def _has_nonreal_clock_dtype(obj: Any) -> bool:
+    """Recursively detect bool, complex, structured-void, or datetime/timedelta clock types inside sequences/ndarrays."""
+    if isinstance(obj, (bool, np.bool_, complex, np.complexfloating, np.void, np.datetime64, np.timedelta64)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype.kind in ('b', 'c', 'V', 'M', 'm'):
+            return True
+        if obj.dtype == object:
+            return any(_has_nonreal_clock_dtype(el) for el in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple, Sequence)) and not isinstance(obj, (str, bytes, bytearray)):
+        return any(_has_nonreal_clock_dtype(el) for el in obj)
+    if hasattr(obj, '__iter__') and not isinstance(obj, (str, bytes, bytearray, Mapping)):
+        if isinstance(obj, (set, frozenset)) or type(obj).__name__ == 'deque':
+            return any(_has_nonreal_clock_dtype(el) for el in obj)
+    return False
+
+
+def _contains_bool_element(obj: Any) -> bool:
+    """Recursively detect bool / np.bool_ scalars inside nested Python sequences (incl. deque) or object ndarrays."""
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.bool_:
+            return True
+        if obj.dtype == object:
+            return any(_contains_bool_element(el) for el in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple, Sequence)) and not isinstance(obj, (str, bytes, bytearray)):
+        return any(_contains_bool_element(el) for el in obj)
+    if hasattr(obj, '__iter__') and not isinstance(obj, (str, bytes, bytearray, Mapping)):
+        # Catch non-Sequence iterables such as collections.deque (which is Sequence on 3.12) or custom collections
+        if isinstance(obj, (set, frozenset)) or type(obj).__name__ == 'deque':
+            return any(_contains_bool_element(el) for el in obj)
+    return False
+
+
 def _slice_dense_to_window(dense: Mapping[str, Any], window_s: tuple[float, float]) -> dict[str, Any]:
     """Slice ``dense`` arrays to ``window_s[1]`` preserving original dtypes and ``(T,)`` vs ``(T+1,)`` layout."""
     raw_ref = dense.get('reference_time_s')
     if raw_ref is None:
         raw_ref = dense.get('reference_times_s', ())
-    ref_t = np.asarray(raw_ref, dtype='<f8').reshape(-1)
+    raw_act = dense.get('actual_time_s')
+    # Never coerce bool, complex, or non-1D clock arrays into float64 here: preserve untouched for SSOT clock validator!
+    if _has_nonreal_clock_dtype(raw_ref) or (raw_act is not None and _has_nonreal_clock_dtype(raw_act)):
+        return dict(dense)
+    try:
+        ref_arr = np.asarray(raw_ref, dtype='<f8')
+        if ref_arr.ndim != 1:
+            return dict(dense)
+        if raw_act is not None and np.asarray(raw_act, dtype='<f8').ndim != 1:
+            return dict(dense)
+    except (TypeError, ValueError):
+        return dict(dense)
+    ref_t = ref_arr
     n_ref = len(ref_t)
     if n_ref == 0 or float(ref_t[-1]) <= float(window_s[1]) + 1e-9:
         return dict(dense)
@@ -394,6 +455,93 @@ def _slice_dense_to_window(dense: Mapping[str, Any], window_s: tuple[float, floa
     return out
 
 
+def validate_dense_clock_invariants(
+    dense: Mapping[str, Any],
+    *,
+    planned_ctrl_steps: int | None = None,
+    dt_s: float | None = None,
+    require_present: bool = True,
+) -> tuple[str | None, str | None]:
+    """SSOT fail-closed clock invariant validator shared by ``eval_native`` and research ``_worker``.
+
+    Rejects missing/length-mismatched/non-finite/non-monotonic/accelerated clocks (including 1-step
+    raw-dict jumps where ``len(actual_time_s) != T + 1`` or ``diff(ref) > diff(act)``).
+    """
+    if not isinstance(dense, Mapping):
+        return 'invalid_dense_mapping', 'dense command payload must be a mapping'
+    if planned_ctrl_steps is None:
+        raw_ctrl = dense.get('actuator_target')
+        if isinstance(raw_ctrl, (np.ndarray, list, tuple)):
+            arr_c = np.asarray(raw_ctrl)
+            T = int(arr_c.shape[0]) if arr_c.ndim >= 1 else 0
+        else:
+            T = 0
+    else:
+        T = int(planned_ctrl_steps)
+
+    raw_act = dense.get('actual_time_s')
+    raw_ref = dense.get('reference_time_s')
+    has_act = raw_act is not None
+    has_ref = raw_ref is not None
+    if T < 1:
+        if not has_act and not has_ref:
+            return None, None
+        expected_len = 1
+    else:
+        if not has_act and not has_ref:
+            if require_present:
+                return 'missing_clock_arrays', 'actual_time_s and reference_time_s are required for non-empty commands'
+            return None, None
+        if has_ref and not has_act:
+            return 'missing_actual_clock', 'actual_time_s is required whenever reference_time_s is supplied'
+        if has_act and not has_ref:
+            return 'missing_reference_clock', 'reference_time_s is required whenever actual_time_s is supplied'
+        expected_len = T + 1
+
+    for cname, craw in (('actual_time_s', raw_act), ('reference_time_s', raw_ref)):
+        if _has_nonreal_clock_dtype(craw):
+            return 'invalid_clock_dtype', f'{cname} must be real numeric float64, not bool or complex'
+    try:
+        act_arr = np.asarray(raw_act, dtype=np.float64)
+        ref_arr = np.asarray(raw_ref, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        return 'invalid_clock_values', f'Clock arrays could not be converted to float64: {exc}'
+    if act_arr.ndim != 1 or ref_arr.ndim != 1:
+        return (
+            'invalid_clock_shape',
+            f'actual_time_s (shape={tuple(act_arr.shape)}) and reference_time_s (shape={tuple(ref_arr.shape)}) must be 1D arrays',
+        )
+    act = act_arr
+    ref = ref_arr
+
+    if act.size != expected_len or ref.size != expected_len:
+        return (
+            'clock_length_mismatch',
+            f'actual_time_s (len={act.size}) and reference_time_s (len={ref.size}) must both have length {expected_len}',
+        )
+    if not (bool(np.isfinite(act).all()) and bool(np.isfinite(ref).all())):
+        return 'nonfinite_clock', 'actual_time_s and reference_time_s must contain only finite values'
+    if act.size >= 2:
+        da = np.diff(act)
+        dr = np.diff(ref)
+        if bool(np.any(da <= 0.0)):
+            return 'nonincreasing_actual_clock', 'actual_time_s must be strictly increasing'
+        if dt_s is not None and math.isfinite(float(dt_s)) and float(dt_s) > 0.0:
+            if bool(np.any(da > float(dt_s) + 1e-6)):
+                return (
+                    'forged_actual_clock_step',
+                    f'actual_time_s step ({float(np.max(da)):.6f}s) exceeds simulation dt_s ({float(dt_s):.6f}s)',
+                )
+        if bool(np.any(dr < -1e-12)):
+            return 'nonmonotone_reference_clock', 'reference_time_s must be monotonically non-decreasing'
+        if bool(np.any(dr > da + 1e-6)):
+            return (
+                'forged_accelerated_clock',
+                'Clock invariant violated (forged_accelerated_clock): reference_time_s must not advance faster than actual_time_s',
+            )
+    return None, None
+
+
 def _default_simulate_dense(
     *,
     scene: Any,
@@ -409,6 +557,7 @@ def _default_simulate_dense(
     if scene is not None and hasattr(scene, 'run') and hasattr(scene, 'snapshot'):
         import mujoco
         from core.sim.command_plan import VERSION as COMPILER_VERSION, compile_dense
+        from core.sim.common import GateError
 
         state = np.array(start_state, copy=True) if start_state is not None else np.array(scene.snapshot(), copy=True)
         saved = scene.snapshot()
@@ -418,22 +567,27 @@ def _default_simulate_dense(
             quat = np.asarray(dense['wrist_quaternion_wxyz'], dtype='<f4')
             ctrl_raw = np.asarray(dense['actuator_target'], dtype='<f4')
             T = len(ctrl_raw)
-            ref_t_raw = np.asarray(dense.get('reference_time_s', ()), dtype='<f8').reshape(-1)
-            act_t_raw = np.asarray(dense.get('actual_time_s', ref_t_raw), dtype='<f8').reshape(-1)
+            has_ref = dense.get('reference_time_s') is not None
+            has_act = dense.get('actual_time_s') is not None
+            ref_t_raw = np.asarray(dense.get('reference_time_s', ()), dtype='<f8').reshape(-1) if has_ref else np.zeros((0,), dtype='<f8')
+            act_t_raw = np.asarray(dense.get('actual_time_s', ()), dtype='<f8').reshape(-1) if has_act else np.zeros((0,), dtype='<f8')
 
             dt_s = float(getattr(scene, 'dt', 0.0)) or (float(act_t_raw[1] - act_t_raw[0]) if len(act_t_raw) >= 2 else 0.002)
-            if len(act_t_raw) == T + 1:
-                act_t = act_t_raw
-            else:
+            if not has_act and not has_ref:
                 t0_act = float(scene.d.time)
                 act_t = t0_act + np.arange(T + 1, dtype='<f8') * dt_s
-            if len(ref_t_raw) == T + 1:
-                ref_t = ref_t_raw
-            elif len(ref_t_raw) == T and T >= 1:
-                ref_step = float(ref_t_raw[-1] - ref_t_raw[-2]) if T >= 2 else dt_s
-                ref_t = np.concatenate([ref_t_raw, np.array([float(ref_t_raw[-1]) + ref_step], dtype='<f8')])
-            else:
                 ref_t = act_t.copy()
+            else:
+                clk_err, clk_reason = validate_dense_clock_invariants(
+                    dense,
+                    planned_ctrl_steps=T,
+                    dt_s=dt_s,
+                    require_present=True,
+                )
+                if clk_err is not None:
+                    raise GateError(f'invalid_command:{clk_err}:{clk_reason}')
+                act_t = act_t_raw
+                ref_t = ref_t_raw
 
             model = getattr(scene, 'm', None)
             binding_obj = getattr(scene, 'b', None)
@@ -636,6 +790,7 @@ def _default_simulate_dense(
                         for local_i, row in enumerate(tail_gen):
                             if local_i == 0:
                                 continue
+                            enrich_observation_passive_joints(row.get('observation'), scene)
                             ac = row.get('applied_command')
                             if isinstance(ac, dict):
                                 ac['compiled_digest'] = plan.digest
@@ -651,6 +806,7 @@ def _default_simulate_dense(
             else:
                 rows_gen = scene.run(state, int(start_step), int(T), plan, plan.clock)
                 for ti, row in enumerate(rows_gen):
+                    enrich_observation_passive_joints(row.get('observation'), scene)
                     rows_out.append(row)
                     if capture_states:
                         states_int.append(np.asarray(scene.snapshot(), dtype=np.float64))
@@ -726,10 +882,22 @@ def _default_simulate_dense(
 
 
 def _write_json_atomic(path: Path, doc: Any) -> None:
+    if path.parent.is_symlink() or path.is_symlink():
+        raise PermissionError(f'Symlink forbidden for atomic write target: {path}')
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     clean = unfreeze_for_json(doc)
     tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _savez_atomic_no_symlink(path: Path, **arrays: Any) -> None:
+    if path.parent.is_symlink() or path.is_symlink():
+        raise PermissionError(f'Symlink forbidden for npz write target: {path}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    with open(tmp, 'wb') as fh:
+        np.savez(fh, **arrays)
     os.replace(tmp, path)
 
 
@@ -810,9 +978,10 @@ def _evaluate_single_candidate_impl(payload: dict[str, Any]) -> dict[str, Any]:
     materialize_features = bool(payload.get('materialize_features', True))
     use_prefix_cache = bool(payload.get('use_prefix_cache', True))
 
+    _ctrl_raw_top = dense.get('actuator_target')
     planned_ctrl_steps = (
-        int(np.asarray(dense['actuator_target']).shape[0])
-        if isinstance(dense.get('actuator_target'), np.ndarray)
+        int(np.asarray(_ctrl_raw_top).shape[0])
+        if isinstance(_ctrl_raw_top, (np.ndarray, list, tuple)) and np.asarray(_ctrl_raw_top).ndim >= 1
         else 0
     )
     worker_cold_start = False
@@ -829,7 +998,44 @@ def _evaluate_single_candidate_impl(payload: dict[str, Any]) -> dict[str, Any]:
     prefix_reused_steps = 0
 
     with worker_timer.stage("sim_and_contract_s"):
-        if worker_eval_fn is not None:
+        _scene_dt_chk: float | None = None
+        _dt_candidates = (
+            getattr(scene, 'dt', None) if scene is not None else None,
+            getattr(getattr(getattr(scene, 'm', None), 'opt', None), 'timestep', None) if scene is not None else None,
+            (payload.get('model_meta') or {}).get('dt_s') if isinstance(payload.get('model_meta'), Mapping) else None,
+        )
+        for _raw_sdt in _dt_candidates:
+            if isinstance(_raw_sdt, (int, float)) and not isinstance(_raw_sdt, bool) and math.isfinite(float(_raw_sdt)) and float(_raw_sdt) > 0.0:
+                _scene_dt_chk = float(_raw_sdt)
+                break
+        _clock_err, _clock_reason = validate_dense_clock_invariants(
+            dense,
+            planned_ctrl_steps=planned_ctrl_steps,
+            dt_s=_scene_dt_chk,
+            require_present=True,
+        )
+
+        if _clock_err is not None:
+            _ref_raw_err = dense.get('reference_time_s')
+            try:
+                _ref_chk_err = np.asarray(_ref_raw_err, dtype=np.float64).reshape(-1) if _ref_raw_err is not None else np.zeros((0,), dtype=np.float64)
+            except Exception:
+                _ref_chk_err = np.zeros((0,), dtype=np.float64)
+            trace_rows = []
+            qualified = False
+            horizon_complete = False
+            max_valid_time_s = float(_ref_chk_err[0]) if _ref_chk_err.size > 0 and math.isfinite(float(_ref_chk_err[0])) else float(window_s[0])
+            first_failure = dict(
+                status='invalid_command',
+                condition_id=_clock_err,
+                reason=_clock_reason or f'Clock invariant violated ({_clock_err})',
+                reference_time_s=round(max_valid_time_s, 6),
+            )
+            checkpoints_list = []
+            best_checkpoint_id = None
+            metrics_extra = {'status': 'failed'}
+            features_arrs = {}
+        elif worker_eval_fn is not None:
             raw_res = _call_worker_eval_fn(
                 worker_eval_fn,
                 dense,
@@ -958,11 +1164,11 @@ def _evaluate_single_candidate_impl(payload: dict[str, Any]) -> dict[str, Any]:
     with worker_timer.stage("disk_persist_s"):
         save_step_series_npz(step_series, cand_dir)
         ctrl_arrs = {k: np.asarray(v) for k, v in dense.items() if isinstance(v, np.ndarray)}
-        np.savez(cand_dir / 'CONTROLS.npz', **ctrl_arrs)
+        _savez_atomic_no_symlink(cand_dir / 'CONTROLS.npz', **ctrl_arrs)
         if features_arrs and materialize_features:
             np_feats = {k: np.asarray(v) for k, v in features_arrs.items() if isinstance(v, np.ndarray)}
             if np_feats:
-                np.savez(cand_dir / 'FEATURES.npz', **np_feats)
+                _savez_atomic_no_symlink(cand_dir / 'FEATURES.npz', **np_feats)
 
         _write_json_atomic(
             cand_dir / 'COMMAND.json',
@@ -992,6 +1198,7 @@ def _evaluate_single_candidate_impl(payload: dict[str, Any]) -> dict[str, Any]:
     metrics_doc['max_self_pen_mm'] = tel.get('max_self_pen_mm', 0.0)
     metrics_doc['max_obj_table_pen_mm'] = tel.get('max_obj_table_pen_mm', 0.0)
     metrics_doc['wrist_max_force_n'] = tel.get('wrist_max_force_n', UNMEASURED)
+    metrics_doc['wrist_max_torque_nm'] = tel.get('wrist_max_torque_nm', UNMEASURED)
     metrics_doc['palm_table_max_force_n'] = tel.get('palm_table_max_force_n', 0.0)
     metrics_doc['diagnostics'] = diag
     tel['diagnostics'] = diag
@@ -1022,6 +1229,7 @@ def _evaluate_single_candidate_impl(payload: dict[str, Any]) -> dict[str, Any]:
         max_self_pen_mm=tel.get('max_self_pen_mm', 0.0),
         max_obj_table_pen_mm=tel.get('max_obj_table_pen_mm', 0.0),
         wrist_max_force_n=tel.get('wrist_max_force_n', UNMEASURED),
+        wrist_max_torque_nm=tel.get('wrist_max_torque_nm', UNMEASURED),
         palm_table_max_force_n=tel.get('palm_table_max_force_n', 0.0),
         smoothness=tel.get('smoothness') or {},
         contact_telemetry=ct,
@@ -1131,7 +1339,7 @@ def eval_native_batch(
 
     custom_ids: list[str] | None = None
     if ids is not None:
-        custom_ids = [str(x) for x in ids]
+        custom_ids = [_validate_single_path_segment('cid', x) for x in ids]
         if len(custom_ids) != len(raw_list):
             raise ValueError(f'ids length {len(custom_ids)} does not match candidates length {len(raw_list)}')
 
@@ -1139,10 +1347,11 @@ def eval_native_batch(
     batch_timer = StageTimer(
         expected_stages=("prep_and_dedup_s", "dispatch_and_sim_s", "assemble_and_persist_s"),
     )
-    bref = batch_ref or f'batch_{int(time.time() * 1000)}_{os.getpid()}'
-    root = Path(batch_root).resolve()
-    batch_dir = root / bref
-    (batch_dir / 'candidates').mkdir(parents=True, exist_ok=True)
+    bref = _validate_single_path_segment('batch_ref', batch_ref or f'batch_{int(time.time() * 1000)}_{os.getpid()}')
+    raw_root = Path(batch_root)
+    batch_dir = _assert_no_symlink_under(raw_root, (bref,))
+    cands_dir = _assert_no_symlink_under(raw_root, (bref, 'candidates'))
+    cands_dir.mkdir(parents=True, exist_ok=True)
 
     with batch_timer.stage("prep_and_dedup_s"):
         cand_objs = [_coerce_candidate(c, window_s=window_s, tail_mode=tail_mode) for c in raw_list]
@@ -1156,6 +1365,7 @@ def eval_native_batch(
             eff_model_digest = model_physics_fingerprint(scene.m)
         unique_payloads: list[dict[str, Any]] = []
         digest_to_row: dict[str, int] = {}
+        seen_cids: set[str] = set()
         req_to_row = np.zeros((len(cand_objs),), dtype=np.int32)
         req_indices_by_row: list[list[int]] = []
 
@@ -1180,6 +1390,10 @@ def eval_native_batch(
                 req_to_row[req_idx] = r_idx
                 req_indices_by_row.append([req_idx])
                 cid = custom_ids[req_idx] if custom_ids is not None else f'cand_{r_idx:03d}_{cdig[:8]}'
+                if cid in seen_cids:
+                    raise ValueError(f'Duplicate candidate id {cid!r} for distinct candidates in eval_native_batch')
+                seen_cids.add(cid)
+                cand_dir_resolved = _assert_no_symlink_under(raw_root, (bref, 'candidates', cid))
                 mat_flag = True if top_k_materialize is None else (r_idx < max(0, int(top_k_materialize)))
                 clip_rep = cand.provenance.get('clip_report') if isinstance(cand.provenance, Mapping) else None
                 n_clamped = int(clip_rep.get('clipped_elements', 0)) if isinstance(clip_rep, Mapping) else 0
@@ -1192,7 +1406,7 @@ def eval_native_batch(
                     tail_mode=cand.tail_mode,
                     compiled_digest=cdig,
                     clamped_count=n_clamped,
-                    cand_dir=str(batch_dir / 'candidates' / cid),
+                    cand_dir=str(cand_dir_resolved),
                     start_step=int(start_step),
                     start_state=np.array(start_state, copy=True) if start_state is not None else None,
                     stop_on_failure=bool(stop_on_failure),
@@ -1275,6 +1489,9 @@ def eval_native_batch(
                 best_checkpoint_id=r_doc.get('best_checkpoint_id'),
                 max_self_pen_mm=r_doc.get('max_self_pen_mm', UNMEASURED),
                 max_obj_table_pen_mm=r_doc.get('max_obj_table_pen_mm', UNMEASURED),
+                wrist_max_force_n=r_doc.get('wrist_max_force_n', UNMEASURED),
+                wrist_max_torque_nm=r_doc.get('wrist_max_torque_nm', UNMEASURED),
+                palm_table_max_force_n=r_doc.get('palm_table_max_force_n', UNMEASURED),
                 diagnostics=r_doc.get('diagnostics'),
             )
             rows_out.append(RolloutResult(
@@ -1295,6 +1512,9 @@ def eval_native_batch(
                 metrics=r_doc['metrics'],
                 max_self_pen_mm=r_doc.get('max_self_pen_mm', UNMEASURED),
                 max_obj_table_pen_mm=r_doc.get('max_obj_table_pen_mm', UNMEASURED),
+                wrist_max_force_n=r_doc.get('wrist_max_force_n', UNMEASURED),
+                wrist_max_torque_nm=r_doc.get('wrist_max_torque_nm', UNMEASURED),
+                palm_table_max_force_n=r_doc.get('palm_table_max_force_n', UNMEASURED),
                 wrist_pos_drift_mm=r_doc.get('wrist_pos_drift_mm', UNMEASURED),
                 wrist_rot_drift_deg=r_doc.get('wrist_rot_drift_deg', UNMEASURED),
                 joint_drift_deg=r_doc.get('joint_drift_deg', UNMEASURED),
@@ -1434,29 +1654,110 @@ def eval_native_batch(
 # Fast scalar-index load_batch(load_features=False) + GC validation & disk recovery
 # ---------------------------------------------------------------------------
 
-def _resolve_batch_dir(batch_ref_or_path: str | Path, *, batch_root: str | Path | None = None) -> Path:
+def _validate_single_path_segment(name: str, value: Any) -> str:
+    """Validate that ``value`` is a single safe relative path component (no '/', '\\\\', '..', NUL, or absolute root)."""
+    s = str(value or '')
+    if not s or s in ('.', '..') or '/' in s or '\\' in s or '\x00' in s or Path(s).is_absolute():
+        raise PermissionError(f'Unsafe {name!r} path segment rejected: {value!r}')
+    return s
+
+
+def _assert_no_symlink_under(root: Path, rel_parts: Sequence[str]) -> Path:
+    """Walk ``root / rel_parts`` strictly rejecting any symlink or escape outside ``root.resolve()``."""
+    if root.is_symlink():
+        raise PermissionError(f'Symlink forbidden for batch_root: {root}')
+    root_res = root.resolve()
+    cur = root
+    for part in rel_parts:
+        seg = _validate_single_path_segment('path_part', part)
+        cur = cur / seg
+        if cur.is_symlink():
+            raise PermissionError(f'Symlink forbidden inside batch tree: {cur}')
+    cur_res = cur.resolve()
+    try:
+        cur_res.relative_to(root_res)
+    except ValueError as exc:
+        raise PermissionError(f'Path escape rejected: {cur_res} is outside {root_res}') from exc
+    return cur_res
+
+
+def resolve_batch_dir_strict(
+    batch_ref_or_path: str | Path,
+    *,
+    batch_root: str | Path | None = None,
+    allow_external_path: bool = False,
+) -> Path:
+    """Resolve a batch directory with strict ``batch_root`` containment unless explicitly allowed."""
+    if batch_root is not None and not allow_external_path:
+        bref = _validate_single_path_segment('batch_ref', str(batch_ref_or_path))
+        return _assert_no_symlink_under(Path(batch_root), (bref,))
     p = Path(batch_ref_or_path)
+    if p.is_symlink():
+        raise PermissionError(f'Symlink forbidden for batch_dir: {p}')
     if (p / 'BATCH_HANDLE.json').is_file():
         return p.resolve()
     if batch_root is not None:
-        cand = Path(batch_root) / str(batch_ref_or_path)
-        if cand.exists() or not p.is_absolute():
-            return cand.resolve()
+        bref = _validate_single_path_segment('batch_ref', str(batch_ref_or_path))
+        return _assert_no_symlink_under(Path(batch_root), (bref,))
     return p.resolve()
 
 
+def resolve_candidate_dir_strict(
+    batch_root: str | Path | None,
+    batch_ref: str | Path,
+    cid: str,
+    *,
+    require_registered: bool = True,
+) -> Path:
+    """Strictly confine ``(batch_ref, cid)`` inside ``batch_root``, forbidding symlinks & unregistered forged rows."""
+    if batch_root is None:
+        raise PermissionError('batch_root is required for strict candidate resolution')
+    bdir = resolve_batch_dir_strict(batch_ref, batch_root=batch_root, allow_external_path=False)
+    cid_s = _validate_single_path_segment('cid', cid)
+    cdir = _assert_no_symlink_under(bdir, ('candidates', cid_s))
+    if require_registered:
+        handle_path = bdir / 'BATCH_HANDLE.json'
+        if handle_path.is_symlink() or not handle_path.is_file():
+            raise PermissionError(f'Batch {str(batch_ref)!r} has no authoritative BATCH_HANDLE.json under batch_root')
+        handle_doc = json.loads(handle_path.read_text(encoding='utf-8'))
+        scalar_idx = handle_doc.get('scalar_index') or {}
+        ids_list = handle_doc.get('ids') or ()
+        if cid_s not in scalar_idx and cid_s not in ids_list:
+            raise PermissionError(f'Candidate {cid_s!r} is not registered in batch {str(batch_ref)!r}')
+    return cdir
+
+
+def _resolve_batch_dir(batch_ref_or_path: str | Path, *, batch_root: str | Path | None = None) -> Path:
+    return resolve_batch_dir_strict(batch_ref_or_path, batch_root=batch_root, allow_external_path=False)
+
+
+def _assert_regular_file_not_symlink(path: Path, *, required: bool = False, label: str | None = None) -> bool:
+    """Reject any symlink leaf with ``PermissionError``; return True iff regular non-symlink file exists."""
+    if path.is_symlink():
+        raise PermissionError(f'Symlink forbidden for {label or path.name}: {path}')
+    if path.is_file():
+        return True
+    if required:
+        raise FileNotFoundError(f'Required file missing or garbage-collected: {path}')
+    return False
+
+
 def validate_batch_materialized(batch_dir: Path, handle_doc: Mapping[str, Any], *, require_payloads: bool = False) -> None:
-    """Pre-validate that batch & candidate artifacts have not been GC-evicted."""
+    """Pre-validate that batch & candidate artifacts have not been GC-evicted or symlinked."""
     if bool(handle_doc.get('gc_evicted', False)):
         raise FileNotFoundError(f"Batch {handle_doc.get('batch_ref')!r} has been garbage-collected (gc_evicted=True)")
+    _assert_regular_file_not_symlink(batch_dir / 'ROWS.json', required=False, label='ROWS.json')
     scalar_idx = handle_doc.get('scalar_index') or {}
     for cid, meta in scalar_idx.items():
         if isinstance(meta, Mapping) and bool(meta.get('gc_evicted', False)):
             raise FileNotFoundError(f'Candidate {cid!r} in batch {handle_doc.get("batch_ref")!r} was garbage-collected')
-        if require_payloads and isinstance(meta, Mapping):
-            cdir = Path(str(meta.get('candidate_dir') or (batch_dir / 'candidates' / str(cid))))
-            if not (cdir / 'STEP_SERIES.npz').is_file() or not (cdir / 'STEP_SERIES_META.json').is_file():
-                raise FileNotFoundError(f'Candidate {cid!r} STEP_SERIES missing or garbage-collected at {cdir}')
+        if isinstance(meta, Mapping):
+            cid_s = _validate_single_path_segment('cid', str(cid))
+            cdir = _assert_no_symlink_under(batch_dir, ('candidates', cid_s))
+            for leaf_name in ('CONTROLS.npz', 'FEATURES.npz', 'OBSERVATION.json', 'STATES.npz'):
+                _assert_regular_file_not_symlink(cdir / leaf_name, required=False, label=leaf_name)
+            _assert_regular_file_not_symlink(cdir / 'STEP_SERIES.npz', required=bool(require_payloads), label='STEP_SERIES.npz')
+            _assert_regular_file_not_symlink(cdir / 'STEP_SERIES_META.json', required=bool(require_payloads), label='STEP_SERIES_META.json')
 
 
 def load_candidate_controls(
@@ -1467,27 +1768,26 @@ def load_candidate_controls(
 ) -> dict[str, Any]:
     """Load persisted ``CONTROLS.npz`` + ``OBSERVATION.json`` metadata directly from disk without recursion."""
     bdir = _resolve_batch_dir(batch_ref, batch_root=batch_root)
+    cid_s = _validate_single_path_segment('cid', cid)
     handle_path = bdir / 'BATCH_HANDLE.json'
-    if not handle_path.is_file():
-        raise FileNotFoundError(f'Batch not found or garbage-collected: {handle_path}')
+    _assert_regular_file_not_symlink(handle_path, required=True, label='BATCH_HANDLE.json')
     handle_doc = json.loads(handle_path.read_text(encoding='utf-8'))
     validate_batch_materialized(bdir, handle_doc, require_payloads=False)
     scalar_idx = handle_doc.get('scalar_index') or {}
-    meta = scalar_idx.get(cid)
+    meta = scalar_idx.get(cid_s)
     if meta is None:
-        raise KeyError(f'Unknown candidate cid {cid!r} in batch {handle_doc.get("batch_ref")!r}')
+        raise KeyError(f'Unknown candidate cid {cid_s!r} in batch {handle_doc.get("batch_ref")!r}')
     if bool(meta.get('gc_evicted', False)):
-        raise FileNotFoundError(f'Candidate {cid!r} was garbage-collected')
-    cdir = Path(str(meta.get('candidate_dir') or (bdir / 'candidates' / cid)))
+        raise FileNotFoundError(f'Candidate {cid_s!r} was garbage-collected')
+    cdir = _assert_no_symlink_under(bdir, ('candidates', cid_s))
     ctrl_path = cdir / 'CONTROLS.npz'
-    if not ctrl_path.is_file():
-        raise FileNotFoundError(f'Candidate {cid!r} CONTROLS.npz missing at {ctrl_path}')
+    _assert_regular_file_not_symlink(ctrl_path, required=True, label='CONTROLS.npz')
     with np.load(ctrl_path, allow_pickle=False) as z:
         dense = {k: np.array(z[k], copy=True) for k in z.files}
     obs_path = cdir / 'OBSERVATION.json'
-    obs_doc = json.loads(obs_path.read_text(encoding='utf-8')) if obs_path.is_file() else {}
+    obs_doc = json.loads(obs_path.read_text(encoding='utf-8')) if _assert_regular_file_not_symlink(obs_path, required=False, label='OBSERVATION.json') else {}
     return dict(
-        cid=cid,
+        cid=cid_s,
         batch_ref=str(handle_doc.get('batch_ref', bdir.name)),
         candidate_dir=str(cdir),
         dense_commands=dense,
@@ -1507,35 +1807,36 @@ def load_batch(
     """Load persisted batch; ``load_features=False`` reads scalar_index/ROWS only (fast path)."""
     bdir = _resolve_batch_dir(batch_ref, batch_root=batch_root)
     handle_path = bdir / 'BATCH_HANDLE.json'
-    if not handle_path.is_file():
-        raise FileNotFoundError(f'Batch not found or garbage-collected: {handle_path}')
+    _assert_regular_file_not_symlink(handle_path, required=True, label='BATCH_HANDLE.json')
     handle_doc = json.loads(handle_path.read_text(encoding='utf-8'))
     validate_batch_materialized(bdir, handle_doc, require_payloads=bool(load_features))
 
     rows_path = bdir / 'ROWS.json'
-    row_docs = json.loads(rows_path.read_text(encoding='utf-8')) if rows_path.is_file() else []
+    row_docs = json.loads(rows_path.read_text(encoding='utf-8')) if _assert_regular_file_not_symlink(rows_path, required=False, label='ROWS.json') else []
     scalar_idx = handle_doc.get('scalar_index') or {}
     if not row_docs and scalar_idx:
         row_docs = [dict(scalar_idx[cid]) for cid in (handle_doc.get('ids') or sorted(scalar_idx.keys()))]
 
     rows_out: list[RolloutResult] = []
+    bref_str = str(handle_doc.get('batch_ref', bdir.name))
     for r_doc in row_docs:
-        cid = str(r_doc['cid'])
-        cdir = Path(str(r_doc.get('candidate_dir') or (bdir / 'candidates' / cid)))
+        cid = _validate_single_path_segment('cid', str(r_doc['cid']))
+        cdir = _assert_no_symlink_under(bdir, ('candidates', cid))
         feats_loaded: dict[str, Any] = {}
         dense_loaded: dict[str, Any] | None = None
         if load_features:
             fpath = cdir / 'FEATURES.npz'
-            if fpath.is_file():
+            if _assert_regular_file_not_symlink(fpath, required=False, label='FEATURES.npz'):
                 with np.load(fpath, allow_pickle=False) as z:
                     feats_loaded = {k: np.array(z[k], copy=True) for k in z.files}
             cpath = cdir / 'CONTROLS.npz'
-            if cpath.is_file():
+            if _assert_regular_file_not_symlink(cpath, required=False, label='CONTROLS.npz'):
                 with np.load(cpath, allow_pickle=False) as z:
                     dense_loaded = {k: np.array(z[k], copy=True) for k in z.files}
 
-        def _default_disk_as_candidate(row_obj: RolloutResult, tail: str | None = None, _bdir=bdir, _root=batch_root):
-            loaded = load_candidate_controls(_bdir, row_obj.cid, batch_root=_root)
+        def _default_disk_as_candidate(row_obj: RolloutResult, tail: str | None = None, _bref=bref_str, _bdir=bdir, _root=batch_root):
+            ref_arg = _bref if _root is not None else _bdir
+            loaded = load_candidate_controls(ref_arg, row_obj.cid, batch_root=_root)
             return Candidate(
                 base_cid=row_obj.cid,
                 tail_mode=str(tail or loaded['tail_mode'] or 'pass1_ref'),
@@ -1562,6 +1863,9 @@ def load_batch(
             metrics=r_doc.get('metrics') or {},
             max_self_pen_mm=r_doc.get('max_self_pen_mm', UNMEASURED),
             max_obj_table_pen_mm=r_doc.get('max_obj_table_pen_mm', UNMEASURED),
+            wrist_max_force_n=r_doc.get('wrist_max_force_n', UNMEASURED),
+            wrist_max_torque_nm=r_doc.get('wrist_max_torque_nm', UNMEASURED),
+            palm_table_max_force_n=r_doc.get('palm_table_max_force_n', UNMEASURED),
             wrist_pos_drift_mm=r_doc.get('wrist_pos_drift_mm', UNMEASURED),
             wrist_rot_drift_deg=r_doc.get('wrist_rot_drift_deg', UNMEASURED),
             joint_drift_deg=r_doc.get('joint_drift_deg', UNMEASURED),
@@ -1608,24 +1912,24 @@ def admit_candidate(
 ) -> dict[str, Any]:
     """Validate non-GC'd candidate artifacts and recompute strict ``[:commit_steps]`` telemetry."""
     bdir = _resolve_batch_dir(batch_ref, batch_root=batch_root)
+    cid_s = _validate_single_path_segment('cid', cid)
     handle_path = bdir / 'BATCH_HANDLE.json'
-    if not handle_path.is_file():
-        raise FileNotFoundError(f'Batch not found or garbage-collected: {handle_path}')
+    _assert_regular_file_not_symlink(handle_path, required=True, label='BATCH_HANDLE.json')
     handle_doc = json.loads(handle_path.read_text(encoding='utf-8'))
     validate_batch_materialized(bdir, handle_doc, require_payloads=True)
     scalar_idx = handle_doc.get('scalar_index') or {}
-    if cid not in scalar_idx:
-        raise KeyError(f'Unknown candidate cid {cid!r} in batch {handle_doc.get("batch_ref")!r}')
-    meta = scalar_idx[cid]
+    if cid_s not in scalar_idx:
+        raise KeyError(f'Unknown candidate cid {cid_s!r} in batch {handle_doc.get("batch_ref")!r}')
+    meta = scalar_idx[cid_s]
     row_metrics: dict[str, Any] = {}
     if any(k not in meta for k in ('early_stopped', 'first_deviation_local_step', 'stopped_step', 'metrics_status')):
         rows_path = bdir / 'ROWS.json'
-        if rows_path.is_file():
+        if _assert_regular_file_not_symlink(rows_path, required=False, label='ROWS.json'):
             for r_item in json.loads(rows_path.read_text(encoding='utf-8')):
-                if isinstance(r_item, Mapping) and str(r_item.get('cid')) == cid:
+                if isinstance(r_item, Mapping) and str(r_item.get('cid')) == cid_s:
                     row_metrics = dict(r_item.get('metrics') or {})
                     break
-    cdir = Path(str(meta.get('candidate_dir') or (bdir / 'candidates' / cid)))
+    cdir = _assert_no_symlink_under(bdir, ('candidates', cid_s))
     step_series = load_step_series(cdir)
     tel = slice_step_series_and_compute_telemetry(step_series, commit_steps, include_lookahead_tail=include_lookahead_tail)
     early_stopped = bool(meta.get('early_stopped', row_metrics.get('early_stopped', False)))
@@ -1635,7 +1939,7 @@ def admit_candidate(
     if early_stopped and not metrics_status:
         metrics_status = 'failed'
     return dict(
-        cid=cid,
+        cid=cid_s,
         batch_ref=str(handle_doc.get('batch_ref', bdir.name)),
         compiled_digest=meta.get('compiled_digest'),
         qualified=bool(meta.get('qualified', False)),
@@ -1651,6 +1955,7 @@ def admit_candidate(
         max_self_pen_mm=tel.get('max_self_pen_mm', 0.0),
         max_obj_table_pen_mm=tel.get('max_obj_table_pen_mm', 0.0),
         wrist_max_force_n=tel.get('wrist_max_force_n', UNMEASURED),
+        wrist_max_torque_nm=tel.get('wrist_max_torque_nm', UNMEASURED),
         palm_table_max_force_n=tel.get('palm_table_max_force_n', 0.0),
         telemetry=tel,
         candidate_dir=str(cdir),
@@ -1669,6 +1974,8 @@ __all__ = [
     'register_worker_trace_compressor',
     'register_worker_trace_compressor_spec',
     'register_worker_trace_result_handler',
+    'resolve_batch_dir_strict',
+    'resolve_candidate_dir_strict',
     'unregister_worker_trace_compressor',
     'unregister_worker_trace_compressor_spec',
     'unregister_worker_trace_result_handler',

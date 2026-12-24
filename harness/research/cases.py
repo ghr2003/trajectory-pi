@@ -323,7 +323,7 @@ def slice_step_series_strict(
         if not isinstance(spec, list) or len(spec) < 1:
             continue
         kind = str(spec[0])
-        if kind in ("wk", "obj"):
+        if kind in ("wk", "obj", "pj"):
             if ak not in raw_arrays:
                 raise ValueError(f"STEP_SERIES missing array {ak!r} declared in array_index")
             arr = raw_arrays[ak]
@@ -334,7 +334,7 @@ def slice_step_series_strict(
             out_arrays[ak] = arr[:k_states]
             out_index[ak] = list(spec)
     for ak, arr in raw_arrays.items():
-        if ak.startswith(("wk_", "obj_")) and ak not in out_arrays:
+        if ak.startswith(("wk_", "obj_", "pj_")) and ak not in out_arrays:
             if arr.ndim < 1 or arr.shape[0] < k_states:
                 raise ValueError(
                     f"STEP_SERIES array {ak!r} has shape {arr.shape}, shorter than required {k_states}"
@@ -414,6 +414,10 @@ def slice_step_series_strict(
         "array_index": out_index,
         "contact_strings": ct_strings_out,
     }
+    if isinstance(meta.get("passive_joint_types"), Mapping):
+        clean_meta["passive_joint_types"] = {
+            str(k): str(v) for k, v in meta["passive_joint_types"].items()
+        }
     meta_dst = dst_dir / "STEP_SERIES_META.json"
     _write_json_atomic(meta_dst, clean_meta)
     return {
@@ -444,7 +448,7 @@ _STEP_SERIES_EXACT_ALLOWED_KEYS = frozenset({
 
 
 def _is_allowed_step_series_key(key: str) -> bool:
-    return key in _STEP_SERIES_EXACT_ALLOWED_KEYS or key.startswith(("wk_", "obj_", "ct__"))
+    return key in _STEP_SERIES_EXACT_ALLOWED_KEYS or key.startswith(("wk_", "obj_", "pj_", "ct__"))
 
 
 def verify_no_tail_leakage(
@@ -517,7 +521,7 @@ def verify_no_tail_leakage(
                                     "times_s",
                                     "step_max_self_pen_mm",
                                     "step_max_obj_table_pen_mm",
-                                ) or sk.startswith(("wk_", "obj_")):
+                                ) or sk.startswith(("wk_", "obj_", "pj_")):
                                     s_arr = np.asarray(z[sk])
                                     if s_arr.ndim < 1 or int(s_arr.shape[0]) != n_st:
                                         violations.append(f"unclipped_series_array:{rel}:{sk}={s_arr.shape}!={n_st}")
@@ -1191,13 +1195,14 @@ def resolve_authorized_dev_cases(
             if isinstance(loaded_b, dict):
                 binding_doc = loaded_b
 
-    sealed_ids: set[str] = {
+    heldout_ids: set[str] = {
         str(k)
         for k, v in static_cases.items()
-        if isinstance(v, Mapping) and str(v.get("role") or "").strip().lower() == "sealed"
+        if isinstance(v, Mapping) and str(v.get("role") or "").strip().lower() in ("sealed", "blind_val")
     }
-    if isinstance(binding_doc.get("sealed_cases"), Mapping):
-        sealed_ids.update(str(k) for k in binding_doc["sealed_cases"].keys())
+    for bucket_key in ("sealed_cases", "blind_val_cases"):
+        if isinstance(binding_doc.get(bucket_key), Mapping):
+            heldout_ids.update(str(k) for k in binding_doc[bucket_key].keys())
     dyn_dev_map = binding_doc.get("dev_cases") if isinstance(binding_doc.get("dev_cases"), Mapping) else {}
 
     req_ids = [str(c) for c in case_ids] if case_ids is not None else list(static_dev_ids)
@@ -1209,13 +1214,13 @@ def resolve_authorized_dev_cases(
     for cid in req_ids:
         if not _SAFE_CASE_ID_RE.fullmatch(cid) or ".." in cid:
             raise ValueError(f"eval-snapshot refuses invalid case_id {cid!r}")
-        if cid in sealed_ids:
-            raise PermissionError(f"eval-snapshot refuses unauthorized or non-dev case {cid!r} (sealed)")
+        if cid in heldout_ids:
+            raise PermissionError(f"eval-snapshot refuses unauthorized or non-dev case {cid!r} (held-out)")
         if cid in static_dev_ids:
             resolved[cid] = dict(static_cases[cid])
             continue
         if cid not in dyn_dev_map or not isinstance(dyn_dev_map[cid], Mapping):
-            avail = sorted(set(static_dev_ids) | (set(str(k) for k in dyn_dev_map.keys()) - sealed_ids))
+            avail = sorted(set(static_dev_ids) | (set(str(k) for k in dyn_dev_map.keys()) - heldout_ids))
             raise PermissionError(
                 f"eval-snapshot refuses unauthorized or non-dev case {cid!r} (authorized dev_cases={avail})"
             )
@@ -1250,11 +1255,15 @@ def resolve_authorized_dev_cases(
     return resolved
 
 
-def resolve_authorized_sealed_cases(
+def _resolve_authorized_heldout_cases(
     lab_root: str | Path,
-    case_ids: Sequence[str] | None = None,
+    case_ids: Sequence[str] | None,
+    *,
+    target_role: str,
+    binding_key: str,
+    other_binding_keys: tuple[str, ...],
 ) -> dict[str, dict[str, Any]]:
-    """Verify and resolve strictly non-dev sealed/unseen cases from trusted PREFLIGHT artifacts."""
+    """SSOT verifier for strictly held-out non-dev cases (``sealed`` or ``blind_val``)."""
     from .isolation import assert_path_within
 
     root_p = Path(lab_root).resolve()
@@ -1273,64 +1282,67 @@ def resolve_authorized_sealed_cases(
             if isinstance(loaded_b, dict):
                 binding_doc = loaded_b
 
-    dev_ids: set[str] = {
+    forbidden_ids: set[str] = {
         str(k)
         for k, v in static_cases.items()
-        if isinstance(v, Mapping) and str(v.get("role") or "").strip().lower() in ("dev", "facility_check")
+        if isinstance(v, Mapping) and str(v.get("role") or "").strip().lower() != target_role
     }
-    if isinstance(binding_doc.get("dev_cases"), Mapping):
-        dev_ids.update(str(k) for k in binding_doc["dev_cases"].keys())
+    for obk in other_binding_keys:
+        if isinstance(binding_doc.get(obk), Mapping):
+            forbidden_ids.update(str(k) for k in binding_doc[obk].keys())
 
-    sealed_map = binding_doc.get("sealed_cases") if isinstance(binding_doc.get("sealed_cases"), Mapping) else {}
-    static_sealed_ids = [
+    target_map = binding_doc.get(binding_key) if isinstance(binding_doc.get(binding_key), Mapping) else {}
+    static_target_ids = [
         str(k)
         for k, v in static_cases.items()
-        if isinstance(v, Mapping) and str(v.get("role") or "").strip().lower() == "sealed"
+        if isinstance(v, Mapping) and str(v.get("role") or "").strip().lower() == target_role
     ]
-    req_ids = [str(c) for c in case_ids] if case_ids is not None else list(static_sealed_ids)
+    req_ids = [str(c) for c in case_ids] if case_ids is not None else list(static_target_ids)
     if not req_ids:
-        raise ValueError("eval-snapshot has no authorized sealed/unseen cases to evaluate")
+        raise ValueError(f"eval-snapshot has no authorized {target_role} cases to evaluate")
 
     priv_root = (root_p / "private").resolve()
     resolved: dict[str, dict[str, Any]] = {}
     for cid in req_ids:
         if not _SAFE_CASE_ID_RE.fullmatch(cid) or ".." in cid:
             raise ValueError(f"eval-snapshot refuses invalid case_id {cid!r}")
-        if cid in dev_ids:
-            raise PermissionError(f"eval-snapshot refuses dev/non-unseen case {cid!r} in unseen/sealed scope")
-        if cid not in sealed_map or not isinstance(sealed_map[cid], Mapping):
+        if cid in forbidden_ids:
+            if target_role == "sealed":
+                raise PermissionError(f"eval-snapshot refuses dev/non-unseen case {cid!r} in unseen/sealed scope")
+            raise PermissionError(f"eval-snapshot refuses non-{target_role} case {cid!r} in {target_role} scope")
+        if cid not in target_map or not isinstance(target_map[cid], Mapping):
             raise PermissionError(
-                f"eval-snapshot refuses unauthorized case {cid!r} (authorized sealed_cases={sorted(sealed_map.keys())})"
+                f"eval-snapshot refuses unauthorized case {cid!r} (authorized {binding_key}={sorted(target_map.keys())})"
             )
-        b_entry = sealed_map[cid]
+        b_entry = target_map[cid]
         pub_raw = str(b_entry.get("public_case_json") or "").strip()
         exp_sha = str(b_entry.get("public_case_sha256") or "").strip().lower()
         if not pub_raw or not _HEX64_RE.fullmatch(exp_sha):
-            raise ValueError(f"eval-snapshot sealed case {cid!r} missing valid public_case_json/public_case_sha256")
+            raise ValueError(f"eval-snapshot {target_role} case {cid!r} missing valid public_case_json/public_case_sha256")
         pub_p = assert_path_within(root_p, pub_raw)
         if pub_p.is_relative_to(priv_root):
-            raise PermissionError(f"eval-snapshot sealed case {cid!r} public_case_json must not reside under private/")
+            raise PermissionError(f"eval-snapshot {target_role} case {cid!r} public_case_json must not reside under private/")
         if not pub_p.is_file():
-            raise FileNotFoundError(f"eval-snapshot sealed case {cid!r} missing public_case_json: {pub_p}")
+            raise FileNotFoundError(f"eval-snapshot {target_role} case {cid!r} missing public_case_json: {pub_p}")
         raw_bytes = pub_p.read_bytes()
         actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
         if actual_sha != exp_sha:
-            raise ValueError(f"eval-snapshot sealed case {cid!r} public_case_sha256 mismatch ({actual_sha} != {exp_sha})")
+            raise ValueError(f"eval-snapshot {target_role} case {cid!r} public_case_sha256 mismatch ({actual_sha} != {exp_sha})")
         pub_doc = json.loads(raw_bytes.decode("utf-8"))
         if (
             not isinstance(pub_doc, Mapping)
-            or str(pub_doc.get("role") or "").strip().lower() != "sealed"
+            or str(pub_doc.get("role") or "").strip().lower() != target_role
             or str(pub_doc.get("case_id") or "") != cid
         ):
-            raise ValueError(f"eval-snapshot sealed case {cid!r} failed role/case_id verification")
+            raise ValueError(f"eval-snapshot {target_role} case {cid!r} failed role/case_id verification")
         if pub_doc.get("has_dev_reference_solution") is True or pub_doc.get("dev_reference_controls_npz"):
-            raise PermissionError(f"eval-snapshot sealed case {cid!r} must not carry dev_reference_solution fields")
+            raise PermissionError(f"eval-snapshot {target_role} case {cid!r} must not carry dev_reference_solution fields")
         priv_case_p = assert_path_within(root_p, root_p / "private" / "cases" / cid / "CASE_PRIVATE.json")
         if priv_case_p.is_symlink() or not priv_case_p.is_file():
-            raise FileNotFoundError(f"eval-snapshot sealed case {cid!r} missing valid CASE_PRIVATE.json: {priv_case_p}")
+            raise FileNotFoundError(f"eval-snapshot {target_role} case {cid!r} missing valid CASE_PRIVATE.json: {priv_case_p}")
         priv_doc = json.loads(priv_case_p.read_text(encoding="utf-8"))
-        if not isinstance(priv_doc, Mapping) or str(priv_doc.get("role") or "").strip().lower() != "sealed":
-            raise PermissionError(f"eval-snapshot sealed case {cid!r} CASE_PRIVATE.json role is not 'sealed'")
+        if not isinstance(priv_doc, Mapping) or str(priv_doc.get("role") or "").strip().lower() != target_role:
+            raise PermissionError(f"eval-snapshot {target_role} case {cid!r} CASE_PRIVATE.json role is not {target_role!r}")
         ev_raw = priv_doc.get("evaluation_contract_path")
         if ev_raw:
             from .eval_contract import verify_evaluation_contract_file
@@ -1348,11 +1360,40 @@ def resolve_authorized_sealed_cases(
     return resolved
 
 
+def resolve_authorized_sealed_cases(
+    lab_root: str | Path,
+    case_ids: Sequence[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Verify and resolve strictly non-dev sealed/unseen cases from trusted PREFLIGHT artifacts."""
+    return _resolve_authorized_heldout_cases(
+        lab_root,
+        case_ids,
+        target_role="sealed",
+        binding_key="sealed_cases",
+        other_binding_keys=("dev_cases", "blind_val_cases"),
+    )
+
+
+def resolve_authorized_blind_val_cases(
+    lab_root: str | Path,
+    case_ids: Sequence[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Verify and resolve strictly held-out blind validation cases for loop-internal blind evaluation."""
+    return _resolve_authorized_heldout_cases(
+        lab_root,
+        case_ids,
+        target_role="blind_val",
+        binding_key="blind_val_cases",
+        other_binding_keys=("dev_cases", "sealed_cases"),
+    )
+
+
 __all__ = [
     "decode_clip_rgb_frame_with_meta",
     "export_sanitized_case",
     "load_verified_checkpoint",
     "probe_clip_rgb_decode",
+    "resolve_authorized_blind_val_cases",
     "resolve_authorized_dev_cases",
     "resolve_authorized_sealed_cases",
     "resolve_clip_camera_track_files",

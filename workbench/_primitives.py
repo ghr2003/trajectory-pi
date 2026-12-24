@@ -33,17 +33,9 @@ from .candidate import (
     unfreeze_for_json,
 )
 from ._kin_comotion import (
-    _DLS_DEFAULT_DAMPING,
-    _DLS_DEFAULT_MAX_JOINT_STEP_RAD,
-    _PRESS_IK_CONVERGE_TOL_M,
-    _PRESS_IK_MAX_ITERS,
-    _apply_kinematic_state,
     _build_actuator_qpos_map,
     _clip_f4_safe_1d,
     _interp_pose_track,
-    _resolve_requested_chains,
-    _unit_vec,
-    resolve_object_reference_track,
 )
 from .kinematics_math import (
     mat3_to_quat_wxyz,
@@ -57,9 +49,7 @@ from .kinematics_math import (
 
 # Public physical/diagnostic reporting constants (never hard physical gates):
 # - CONTACT_GAP_REPORT_MM = 0.5 mm: strictly inside hardware POS_TOL_M = 0.8 mm (hardware/arm_hand_kinematics.py).
-# - IK_OK_RESIDUAL_MM = 3.0 mm: diagnostic status threshold flagging high kinematic residual in EditOutcome.ok.
 CONTACT_GAP_REPORT_MM: float = 0.5
-IK_OK_RESIDUAL_MM: float = 3.0
 
 
 def _require_finite_float(val: Any, name: str) -> float:
@@ -220,21 +210,6 @@ class EditOutcome:
             scope=scope,
         )
 
-    def translate(self, *args: Any, **kwargs: Any) -> Candidate:
-        return self.cand.translate(*args, **kwargs)
-
-    def rotate(self, *args: Any, **kwargs: Any) -> Candidate:
-        return self.cand.rotate(*args, **kwargs)
-
-    def set_pose(self, *args: Any, **kwargs: Any) -> Candidate:
-        return self.cand.set_pose(*args, **kwargs)
-
-    def add_joints(self, *args: Any, **kwargs: Any) -> Candidate:
-        return self.cand.add_joints(*args, **kwargs)
-
-    def set_joints(self, *args: Any, **kwargs: Any) -> Candidate:
-        return self.cand.set_joints(*args, **kwargs)
-
     def __str__(self) -> str:
         return self.summary_line or f"[edit] ok={self.ok} reason={self.reason}"
 
@@ -330,32 +305,6 @@ def _resolve_target_actuators(
         return aids_all, lbls_all
 
     return cand._resolve_actuator_indices_fallback(target, dense)
-
-
-def _resolve_scalar_or_per_chain(
-    chains: Sequence[Mapping[str, Any]],
-    raw: float | Mapping[str, float] | Sequence[float],
-    *,
-    name: str,
-) -> dict[str, float]:
-    cids = [str(c['chain_id']) for c in chains]
-    if isinstance(raw, (bool, np.bool_)):
-        raise TypeError(f'{name} must be numeric (not bool), got {type(raw).__name__}')
-    if isinstance(raw, (int, float, np.number)):
-        v = _require_finite_float(raw, name)
-        return {cid: v for cid in cids}
-    if isinstance(raw, Mapping):
-        out: dict[str, float] = {}
-        for cid in cids:
-            val = raw.get(cid, 0.0)
-            out[cid] = _require_finite_float(val, f'{name}[{cid!r}]')
-        return out
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        vals = [_require_finite_float(x, f'{name}[{pos_i}]') for pos_i, x in enumerate(raw)]
-        if len(vals) != len(cids):
-            raise ValueError(f'{name} sequence must have length {len(cids)}, got {len(vals)}')
-        return {cid: v for cid, v in zip(cids, vals)}
-    raise TypeError(f'Unsupported {name} type {type(raw).__name__}')
 
 
 def _parse_wrist_delta_spec(spec: Any) -> tuple[np.ndarray | None, np.ndarray | None, str, str, np.ndarray | None]:
@@ -565,6 +514,29 @@ def _resolve_blend_source_dense(
     avail_acts: set[int] = set()
 
     # 1) SSOT primary source: ctx._video_ref_tracks (populated by workbench/telemetry.py with exact actuator_ids)
+    eff_model = getattr(ctx, 'model', None)
+
+    def _q_to_ctrl(ai: int, q_arr: np.ndarray) -> np.ndarray | None:
+        if eff_model is not None and 0 <= ai < int(eff_model.nu):
+            if int(eff_model.actuator_trntype[ai]) != int(mujoco.mjtTrn.mjTRN_JOINT):
+                return None
+            jid = int(eff_model.actuator_trnid[ai, 0])
+            if not (0 <= jid < int(eff_model.njnt)):
+                return None
+            from ._kin_hand_geom import resolve_affine_position_servo_map
+
+            try:
+                smap = resolve_affine_position_servo_map(
+                    eff_model,
+                    np.array([int(ai)], dtype=np.int32),
+                    np.array([int(jid)], dtype=np.int32),
+                    'blend_video',
+                )
+                return (q_arr - float(smap['q_offset'][0])) / float(smap['dq_du'][0])
+            except ValueError:
+                return None
+        return q_arr
+
     vtracks = getattr(ctx, '_video_ref_tracks', None)
     if isinstance(vtracks, Mapping) and vtracks:
         vtracks_ci = {str(k).strip().lower(): v for k, v in vtracks.items()}
@@ -585,7 +557,9 @@ def _resolve_blend_source_dense(
                 clamped_t = np.clip(target_times, tr_t[0], tr_t[-1])
                 for ji, ai in enumerate(aids_s):
                     if 0 <= ai < nu and ji < j_arr.shape[1]:
-                        u_al[:, ai] = np.interp(clamped_t, tr_t, j_arr[:, ji])
+                        u_conv = _q_to_ctrl(ai, np.interp(clamped_t, tr_t, j_arr[:, ji]))
+                        if u_conv is not None:
+                            u_al[:, ai] = u_conv
                         avail_acts.add(ai)
 
     # 2) Fallback: ctx._scene (strictly aligned by side name via scene.b.hands / scene.hands and actuator map scene.b.aids)
@@ -624,12 +598,16 @@ def _resolve_blend_source_dense(
                 for col_i, ai_raw in enumerate(sc_aids):
                     ai = int(ai_raw)
                     if 0 <= ai < nu and ai not in avail_acts:
-                        u_al[:, ai] = np.interp(clamped_t, sc_t, qv[:, col_i])
+                        u_conv = _q_to_ctrl(ai, np.interp(clamped_t, sc_t, qv[:, col_i]))
+                        if u_conv is not None:
+                            u_al[:, ai] = u_conv
                         avail_acts.add(ai)
             elif sc_b is None and qv.shape[1] == nu:
                 for ai in range(nu):
                     if ai not in avail_acts:
-                        u_al[:, ai] = np.interp(clamped_t, sc_t, qv[:, ai])
+                        u_conv = _q_to_ctrl(ai, np.interp(clamped_t, sc_t, qv[:, ai]))
+                        if u_conv is not None:
+                            u_al[:, ai] = u_conv
                         avail_acts.add(ai)
 
     missing_w = [hand_order[s] for s in req_wrist_slots if s not in avail_wrists]
@@ -793,7 +771,7 @@ def compute_clearance_map(
     for qt in query_times:
         d_tmp = ctx._resolve_data_for_ref(ref, qt)
         mujoco.mj_forward(ctx.model, d_tmp)
-        al_list = kin.surface_alignment(
+        al_list = kin._surface_alignment(
             ctx.model, d_tmp, [int(c['endpoint_body_id']) for c in chains], obj_bid
         )
 
@@ -811,13 +789,17 @@ def compute_clearance_map(
             fn = max(0.0, float(wrench[0]))
             force_by_body[other_b] = force_by_body.get(other_b, 0.0) + fn
 
+        from ._kin_contact_ik import _chain_endpoint_collision_geom
+
         chain_rows: list[dict[str, Any]] = []
         for ch, al in zip(chains, al_list):
+            ep_gid = _chain_endpoint_collision_geom(ctx.model, ch)
             if al.get('status') != 'measured':
                 chain_rows.append({
                     'chain_id': str(ch['chain_id']),
                     'side': str(ch['side']),
                     'endpoint_body': str(ch['endpoint_body_name']),
+                    'endpoint_geom_id': ep_gid,
                     'status': UNMEASURED,
                 })
                 continue
@@ -826,11 +808,27 @@ def compute_clearance_map(
             fn_n = round(sum(force_by_body.get(b, 0.0) for b in chain_bodies), 3)
 
             lags_deg: list[float] = []
+            from ._kin_hand_geom import resolve_affine_position_servo_map
+
+            trn_joint = int(mujoco.mjtTrn.mjTRN_JOINT)
             for aid in ch.get('actuator_ids', ()):
                 ai = int(aid)
                 qadr = act_to_qadr.get(ai)
-                if qadr is not None and 0 <= ai < int(ctx.model.nu):
-                    lags_deg.append(abs(math.degrees(float(d_tmp.ctrl[ai]) - float(d_tmp.qpos[qadr]))))
+                if qadr is not None and 0 <= ai < int(ctx.model.nu) and int(ctx.model.actuator_trntype[ai]) == trn_joint:
+                    jid = int(ctx.model.actuator_trnid[ai, 0])
+                    if 0 <= jid < int(ctx.model.njnt):
+                        try:
+                            smap = resolve_affine_position_servo_map(
+                                ctx.model,
+                                np.array([ai], dtype=np.int32),
+                                np.array([jid], dtype=np.int32),
+                                'clearance_map',
+                            )
+                            q_eq = float(d_tmp.ctrl[ai]) * float(smap['dq_du'][0]) + float(smap['q_offset'][0])
+                            lags_deg.append(abs(math.degrees(q_eq - float(d_tmp.qpos[qadr]))))
+                        except ValueError:
+                            # Non-position actuator (e.g. torque motor): ctrl is not in joint-angle units.
+                            continue
             max_lag = round(max(lags_deg), 2) if lags_deg else UNMEASURED
 
             in_c = (clr_mm <= CONTACT_GAP_REPORT_MM) or (fn_n > 1e-4)
@@ -843,6 +841,7 @@ def compute_clearance_map(
                 'chain_id': str(ch['chain_id']),
                 'side': str(ch['side']),
                 'endpoint_body': str(ch['endpoint_body_name']),
+                'endpoint_geom_id': ep_gid,
                 'clearance_mm': clr_mm,
                 'normal_force_n': fn_n,
                 'max_joint_lag_deg': max_lag,
@@ -865,11 +864,12 @@ def compute_clearance_map(
         data: dict[str, Any] = snap
         lines = [f"[clearance_map] obj={obj_id} t={snap['t_s']:.3f}s reason={reason}"]
         for row in snap['chains']:
+            g_tag = f", g={row['endpoint_geom_id']}" if row.get('endpoint_geom_id') is not None else ''
             if row.get('status') == UNMEASURED:
-                lines.append(f"  {row['chain_id']} ({row['side']}): unmeasured")
+                lines.append(f"  {row['chain_id']} ({row['side']}{g_tag}): unmeasured")
             else:
                 lines.append(
-                    f"  {row['chain_id']} ({row['side']}): clr={row['clearance_mm']:+.2f}mm "
+                    f"  {row['chain_id']} ({row['side']}{g_tag}): clr={row['clearance_mm']:+.2f}mm "
                     f"Fn={row['normal_force_n']:.2f}N lag={row['max_joint_lag_deg']}deg"
                 )
         summary = '\n'.join(lines)
@@ -880,527 +880,10 @@ def compute_clearance_map(
     return PrimitiveOutcome(ok=True, reason=reason, data=freeze_readonly(data), summary_line=summary)
 
 
-def align_and_preload_chains(
-    ctx: Any,
-    kin: Any,
-    cand: Candidate | RolloutResult | EditOutcome,
-    obj_id: Any,
-    chain_ids: Any,
-    t_range: Sequence[float],
-    preload_n: float | Mapping[str, float] | Sequence[float] = 2.0,
-    *,
-    clearance_m: float | Mapping[str, float] | Sequence[float] = 0.0,
-    track_object: bool = False,
-    anchor_t: float | None = None,
-    ramp_s: float = 0.05,
-) -> EditOutcome:
-    """Align selected chains onto ``obj_id``'s surface and apply exact physical virtual-work preload.
-
-    - Default ``track_object=False`` keeps hand root poses strictly locked to ``cand`` (preserving
-      Real-RGB wrist orientation) while solving per-chain bounded DLS IK onto ``obj_id``'s closest
-      surface point + ``clearance_m * n_obj`` at each knot.
-    - When ``track_object=True``, anchors each chain (and the participating hand root) in
-      object-local coordinates at ``anchor_t`` (using actual simulated state when ``cand`` is a
-      ``RolloutResult``!) and transports them rigidly along ``obj_id``'s reference trajectory.
-    - Converts ``preload_n`` (Newtons, inward along ``-n_obj``) to exact actuator offset
-      ``dq = clip(J^T (-preload_n * n_obj), forcerange) / actuator_gainprm``, clipped to physical
-      ``ctrlrange``/``jnt_range`` with transparent per-chain saturation & force estimates.
-    - Non-requested chains remain bit-for-bit untouched.
-    """
-    src_rollout = cand if isinstance(cand, RolloutResult) else None
-    cand_eff = unwrap_candidate(cand)
-    if isinstance(cand_eff, RolloutResult):
-        cand_eff = cand_eff.as_candidate()
-    if not isinstance(cand_eff, Candidate):
-        raise TypeError(f'cand must be Candidate, EditOutcome, or RolloutResult, got {type(cand).__name__}')
-
-    if len(t_range) != 2:
-        raise ValueError(f't_range must be (t0, t1), got {t_range!r}')
-    t0 = _require_finite_float(t_range[0], 't_range[0]')
-    t1 = _require_finite_float(t_range[1], 't_range[1]')
-    if t1 <= t0:
-        raise ValueError(f'Invalid t_range=({t0}, {t1}); require finite t1 > t0')
-    r_s = _require_finite_float(ramp_s, 'ramp_s')
-    if r_s < 0.0:
-        raise ValueError(f'ramp_s must be finite and >= 0, got {ramp_s!r}')
-
-    dense = _copy_mutable_dense(cand_eff.dense_commands)
-    step_t = cand_eff._command_times(dense)
-    if step_t.size == 0:
-        raise ValueError('Candidate has empty dense command trajectory')
-    t_anc = t0 if anchor_t is None else _require_finite_float(anchor_t, 'anchor_t')
-    if t_anc < float(step_t[0]) - 1e-6 or t_anc > float(step_t[-1]) + 1e-6:
-        raise ValueError(
-            f'anchor_t={t_anc:.4f}s outside candidate time range [{float(step_t[0]):.4f}, {float(step_t[-1]):.4f}]s'
-        )
-
-    chains = _resolve_requested_chains(ctx.model, kin.chains, chain_ids, model_meta=ctx._static_meta)
-    preload_map = _resolve_scalar_or_per_chain(chains, preload_n, name='preload_n')
-    for cid_k, pn_v in preload_map.items():
-        if pn_v < 0.0:
-            raise ValueError(
-                f'preload_n[{cid_k!r}] must be >= 0.0 (got {pn_v}); use positive clearance_m to back off'
-            )
-    clearance_map_m = _resolve_scalar_or_per_chain(chains, clearance_m, name='clearance_m')
-    obj_track = resolve_object_reference_track(ctx, obj_id)
-    obj_bid = int(obj_track['body_id'])
-
-    pos_base = np.asarray(dense['wrist_position_world_m'], dtype=np.float64)
-    quat_base = np.asarray(dense['wrist_quaternion_wxyz'], dtype=np.float64)
-    ctrl_base = np.asarray(dense['actuator_target'], dtype=np.float64)
-    n_steps, n_hands, _ = pos_base.shape
-    nu = ctrl_base.shape[1]
-    hand_order = list(dense.get('hand_order') or ctx._default_hand_names())
-    if len(hand_order) != n_hands:
-        raise ValueError(f'hand_order length ({len(hand_order)}) != wrist array hands ({n_hands})')
-    hand_mocap_ids = ctx._hand_mocap_ids(hand_order)
-
-    def _match_hand_order_side(ch: Mapping[str, Any]) -> str | None:
-        raw_s = str(ch.get('side', '')).strip().lower()
-        rb_n = str(ch.get('root_body_name', '')).strip().lower()
-        for h_name in hand_order:
-            hl = str(h_name).strip().lower()
-            if raw_s == hl or rb_n.startswith(f'{hl}_') or raw_s.startswith(f'{hl}_'):
-                return str(h_name)
-        return None
-
-    hand_root_bids: dict[str, int] = {}
-    for h_meta in (ctx._static_meta.get('hands') or ()):
-        if isinstance(h_meta, Mapping) and h_meta.get('side') is not None and h_meta.get('body_id') is not None:
-            hand_root_bids[str(h_meta['side'])] = int(h_meta['body_id'])
-    active_sides_set: set[str] = set()
-    for ch in chains:
-        matched_h = _match_hand_order_side(ch)
-        if matched_h is not None:
-            active_sides_set.add(matched_h)
-            hand_root_bids.setdefault(matched_h, int(ch['root_body_id']))
-        else:
-            hand_root_bids.setdefault(str(ch['side']), int(ch['root_body_id']))
-
-    active_sides = sorted(active_sides_set)
-    side_to_slot = {s: next(i for i, h in enumerate(hand_order) if h == s) for s in active_sides}
-    act_to_qadr = _build_actuator_qpos_map(ctx.model)
-    lo_hw, hi_hw = _actuator_hardware_bounds(ctx.model, nu)
-
-    # Knot grid: native object reference knots inside (t0, t1) + exact {t0, t1, t_anc}.
-    obj_rt = obj_track['times_s']
-    inner = obj_rt[(obj_rt > t0 + 1e-9) & (obj_rt < t1 - 1e-9)]
-    knot_t = np.unique(np.concatenate([[t0, t1, t_anc], inner]))
-    if knot_t.size < 2:
-        knot_t = np.array([t0, t1], dtype=np.float64)
-    anchor_k = int(np.argmin(np.abs(knot_t - t_anc)))
-    n_knots = int(knot_t.size)
-
-    pos_knot_base = np.zeros((n_knots, n_hands, 3), dtype=np.float64)
-    quat_knot_base = np.zeros((n_knots, n_hands, 4), dtype=np.float64)
-    for hi in range(n_hands):
-        pos_knot_base[:, hi, :], quat_knot_base[:, hi, :] = _interp_pose_track(
-            step_t, pos_base[:, hi, :], quat_base[:, hi, :], knot_t
-        )
-    ctrl_knot_base = np.zeros((n_knots, nu), dtype=np.float64)
-    clamped_kt = np.clip(knot_t, step_t[0], step_t[-1])
-    for ai in range(nu):
-        ctrl_knot_base[:, ai] = np.interp(clamped_kt, step_t, ctrl_base[:, ai])
-
-    obj_pos_knot, obj_quat_knot = _interp_pose_track(
-        obj_track['times_s'], obj_track['pos_world_m'], obj_track['quat_wxyz'], knot_t
-    )
-
-    # Build isolated MjData at anchor_t (preserving actual simulated state if cand is a RolloutResult!).
-    if src_rollout is not None and track_object:
-        d_anc = ctx._resolve_data_for_ref(src_rollout, t_anc)
-        mujoco.mj_forward(ctx.model, d_anc)
-        p_obj0 = np.asarray(d_anc.xpos[obj_bid], dtype=np.float64).copy()
-        R_obj0 = np.asarray(d_anc.xmat[obj_bid], dtype=np.float64).reshape(3, 3).copy()
-        d_tmp = d_anc
-    else:
-        d_tmp = mujoco.MjData(ctx.model)
-        ctx._apply_flat_state(d_tmp, ctx._initial_state)
-        _apply_kinematic_state(
-            ctx,
-            d_tmp,
-            hand_order=hand_order,
-            hand_mocap_ids=hand_mocap_ids,
-            hand_root_bids=hand_root_bids,
-            wrist_pos=pos_knot_base[anchor_k],
-            wrist_quat=quat_knot_base[anchor_k],
-            ctrl_vec=ctrl_knot_base[anchor_k],
-            act_to_qadr=act_to_qadr,
-            obj_bid=obj_bid,
-            obj_pos=obj_pos_knot[anchor_k],
-            obj_quat=obj_quat_knot[anchor_k],
-        )
-        p_obj0 = obj_pos_knot[anchor_k]
-        R_obj0 = quat_wxyz_to_mat3(obj_quat_knot[anchor_k])
-        actual_obj_pos = np.asarray(d_tmp.xpos[obj_bid], dtype=np.float64)
-        actual_obj_mat = np.asarray(d_tmp.xmat[obj_bid], dtype=np.float64).reshape(3, 3)
-        if float(np.linalg.norm(actual_obj_pos - p_obj0)) > 1e-4 or float(np.max(np.abs(actual_obj_mat - R_obj0))) > 1e-4:
-            raise ValueError(
-                f'Object {obj_id!r} (body_id={obj_bid}) could not be positioned at anchor_t={t_anc:.4f}s'
-            )
-
-    al_anc = kin.surface_alignment(ctx.model, d_tmp, [int(ch['endpoint_body_id']) for ch in chains], obj_bid)
-
-    chain_specs: list[dict[str, Any]] = []
-    active_aids_set: set[int] = set()
-    for ch, al in zip(chains, al_anc):
-        if al.get('status') != 'measured':
-            raise ValueError(f"surface_alignment unmeasured for chain {ch['chain_id']!r} against {obj_id!r}")
-        l_bid = int(ch['endpoint_body_id'])
-        p_obj_w = np.asarray(al['point_obj_world_m'], dtype=np.float64)
-        n_obj_w = _unit_vec(np.asarray(al['obj_outward_normal_world'], dtype=np.float64))
-        p_link_w = np.asarray(al['point_link_world_m'], dtype=np.float64)
-        p_link0 = np.asarray(d_tmp.xpos[l_bid], dtype=np.float64).copy()
-        R_link0 = np.asarray(d_tmp.xmat[l_bid], dtype=np.float64).reshape(3, 3).copy()
-
-        act_pairs: list[tuple[int, int, int, float, float, str]] = []
-        for jid, aid, lo, hi in zip(ch['joint_ids'], ch['actuator_ids'], ch['lower'], ch['upper']):
-            ai = int(aid)
-            if 0 <= ai < nu:
-                ji = int(jid)
-                dof_i = int(ctx.model.jnt_dofadr[ji])
-                qadr_i = int(ctx.model.jnt_qposadr[ji])
-                # Stage 1 IK bounds live in joint-angle space (jnt_range), independent of actuator gear.
-                j_lo = float(ctx.model.jnt_range[ji, 0]) if bool(ctx.model.jnt_limited[ji]) else -math.inf
-                j_hi = float(ctx.model.jnt_range[ji, 1]) if bool(ctx.model.jnt_limited[ji]) else math.inf
-                lo_eff = max(float(lo), j_lo)
-                hi_eff = min(float(hi), j_hi)
-                aname = str(mujoco.mj_id2name(ctx.model, mujoco.mjtObj.mjOBJ_ACTUATOR, ai) or f'act_{ai}')
-                act_pairs.append((ai, qadr_i, dof_i, lo_eff, hi_eff, aname))
-                active_aids_set.add(ai)
-        if not act_pairs:
-            raise ValueError(f"Chain {ch['chain_id']!r} has no actuated joints")
-
-        chain_specs.append({
-            'chain_id': str(ch['chain_id']),
-            'side': str(ch['side']),
-            'endpoint_body_id': l_bid,
-            'p_obj_loc': R_obj0.T @ (p_obj_w - p_obj0),
-            'n_obj_loc': R_obj0.T @ n_obj_w,
-            'p_link_loc': R_link0.T @ (p_link_w - p_link0),
-            'preload_n': float(preload_map[str(ch['chain_id'])]),
-            'clearance_m': float(clearance_map_m[str(ch['chain_id'])]),
-            'act_pairs': act_pairs,
-        })
-
-    wrist_rel_by_slot: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    if track_object:
-        for side_s, slot in side_to_slot.items():
-            if src_rollout is not None:
-                rb = hand_root_bids[side_s]
-                p_w0 = np.asarray(d_tmp.xpos[rb], dtype=np.float64).copy()
-                R_w0 = np.asarray(d_tmp.xmat[rb], dtype=np.float64).reshape(3, 3).copy()
-            else:
-                p_w0 = pos_knot_base[anchor_k, slot]
-                R_w0 = quat_wxyz_to_mat3(quat_knot_base[anchor_k, slot])
-            wrist_rel_by_slot[slot] = (R_obj0.T @ (p_w0 - p_obj0), R_obj0.T @ R_w0)
-
-    pos_knot_sol = pos_knot_base.copy()
-    quat_knot_sol = quat_knot_base.copy()
-    ctrl_knot_sol = ctrl_knot_base.copy()
-    jacp = np.zeros((3, int(ctx.model.nv)), dtype=np.float64)
-
-    # Telemetry accumulators per chain
-    per_chain_errs_m: dict[str, list[float]] = {s['chain_id']: [] for s in chain_specs}
-    per_chain_est_f: dict[str, list[float]] = {s['chain_id']: [] for s in chain_specs}
-    per_chain_fsat: dict[str, set[str]] = {s['chain_id']: set() for s in chain_specs}
-    per_chain_csat: dict[str, set[str]] = {s['chain_id']: set() for s in chain_specs}
-    per_chain_zgain: dict[str, set[str]] = {s['chain_id']: set() for s in chain_specs}
-
-    d_work = mujoco.MjData(ctx.model)
-    ctx._apply_flat_state(d_work, ctx._initial_state)
-
-    forward_order = list(range(anchor_k, n_knots))
-    backward_order = list(range(anchor_k - 1, -1, -1))
-    lam_sq = _DLS_DEFAULT_DAMPING * _DLS_DEFAULT_DAMPING
-
-    anchor_q_aligned: dict[str, np.ndarray] | None = None
-    for seq in (forward_order, backward_order):
-        prev_q_aligned: dict[str, np.ndarray] | None = (
-            {cid_k: arr.copy() for cid_k, arr in anchor_q_aligned.items()}
-            if (seq is backward_order and anchor_q_aligned is not None)
-            else None
-        )
-        for k in seq:
-            p_obj_k = obj_pos_knot[k]
-            q_obj_k = obj_quat_knot[k]
-            R_obj_k = quat_wxyz_to_mat3(q_obj_k)
-
-            if track_object:
-                for slot, (p_rel, R_rel) in wrist_rel_by_slot.items():
-                    pos_knot_sol[k, slot] = p_obj_k + R_obj_k @ p_rel
-                    q_co = mat3_to_quat_wxyz(R_obj_k @ R_rel)
-                    if float(np.dot(q_co, quat_knot_base[k, slot])) < 0.0:
-                        q_co = -q_co
-                    quat_knot_sol[k, slot] = q_co
-
-            ctrl_k = ctrl_knot_base[k].copy()
-            _apply_kinematic_state(
-                ctx,
-                d_work,
-                hand_order=hand_order,
-                hand_mocap_ids=hand_mocap_ids,
-                hand_root_bids=hand_root_bids,
-                wrist_pos=pos_knot_sol[k],
-                wrist_quat=quat_knot_sol[k],
-                ctrl_vec=ctrl_k,
-                act_to_qadr=act_to_qadr,
-                obj_bid=obj_bid,
-                obj_pos=p_obj_k,
-                obj_quat=q_obj_k,
-            )
-
-            next_q_aligned: dict[str, np.ndarray] = {}
-            for spec in chain_specs:
-                cid = spec['chain_id']
-                pairs = spec['act_pairs']
-                aids_c = [p[0] for p in pairs]
-                qadrs_c = [p[1] for p in pairs]
-                dofs_c = [p[2] for p in pairs]
-                lo_c = np.array([p[3] for p in pairs], dtype=np.float64)
-                hi_c = np.array([p[4] for p in pairs], dtype=np.float64)
-                names_c = [p[5] for p in pairs]
-                l_bid = spec['endpoint_body_id']
-
-                if prev_q_aligned is not None and cid in prev_q_aligned:
-                    q_c = np.clip(prev_q_aligned[cid].copy(), lo_c, hi_c)
-                else:
-                    q_seed_list: list[float] = []
-                    for qi, ai in enumerate(aids_c):
-                        is_pos_s, kp_s, b0_s, b1_s, gear_s = _position_servo_params(ctx.model, ai)
-                        if is_pos_s:
-                            # Invert zero-force equilibrium: kp * ctrl + b0 + b1 * gear * q = 0
-                            q_eq = -(kp_s * float(ctrl_k[ai]) + b0_s) / (b1_s * gear_s)
-                            q_seed_list.append(q_eq)
-                        else:
-                            q_seed_list.append(float(d_work.qpos[qadrs_c[qi]]))
-                    q_c = np.clip(np.array(q_seed_list, dtype=np.float64), lo_c, hi_c)
-                for qi, qadr in enumerate(qadrs_c):
-                    d_work.qpos[qadr] = float(q_c[qi])
-                mujoco.mj_kinematics(ctx.model, d_work)
-                mujoco.mj_comPos(ctx.model, d_work)
-
-                if track_object:
-                    p_surf_w = p_obj_k + R_obj_k @ spec['p_obj_loc']
-                    n_surf_w = _unit_vec(R_obj_k @ spec['n_obj_loc'])
-                    p_link_loc = spec['p_link_loc']
-                else:
-                    al_k = kin.surface_alignment(ctx.model, d_work, [l_bid], obj_bid)[0]
-                    if al_k.get('status') != 'measured':
-                        p_surf_w = p_obj_k + R_obj_k @ spec['p_obj_loc']
-                        n_surf_w = _unit_vec(R_obj_k @ spec['n_obj_loc'])
-                        p_link_loc = spec['p_link_loc']
-                    else:
-                        p_surf_w = np.asarray(al_k['point_obj_world_m'], dtype=np.float64)
-                        n_surf_w = _unit_vec(np.asarray(al_k['obj_outward_normal_world'], dtype=np.float64))
-                        p_lk_w = np.asarray(al_k['point_link_world_m'], dtype=np.float64)
-                        p_lk0 = np.asarray(d_work.xpos[l_bid], dtype=np.float64)
-                        R_lk0 = np.asarray(d_work.xmat[l_bid], dtype=np.float64).reshape(3, 3)
-                        p_link_loc = R_lk0.T @ (p_lk_w - p_lk0)
-
-                p_tgt_w = p_surf_w + spec['clearance_m'] * n_surf_w
-                eye_m = lam_sq * np.eye(len(aids_c), dtype=np.float64)
-
-                # Stage 1: Bounded DLS IK onto surface + clearance target.
-                for _ in range(_PRESS_IK_MAX_ITERS):
-                    mujoco.mj_kinematics(ctx.model, d_work)
-                    mujoco.mj_comPos(ctx.model, d_work)
-                    p_cur_w = np.asarray(d_work.xpos[l_bid], dtype=np.float64) + (
-                        np.asarray(d_work.xmat[l_bid], dtype=np.float64).reshape(3, 3) @ p_link_loc
-                    )
-                    err = p_tgt_w - p_cur_w
-                    if float(np.linalg.norm(err)) <= _PRESS_IK_CONVERGE_TOL_M:
-                        break
-                    jacp.fill(0.0)
-                    mujoco.mj_jac(ctx.model, d_work, jacp, None, p_cur_w, l_bid)
-                    J_sub = jacp[:, dofs_c]
-                    dq = np.linalg.solve(J_sub.T @ J_sub + eye_m, J_sub.T @ err)
-                    dq = np.clip(dq, -_DLS_DEFAULT_MAX_JOINT_STEP_RAD, _DLS_DEFAULT_MAX_JOINT_STEP_RAD)
-                    q_next = np.clip(q_c + dq, lo_c, hi_c)
-                    if float(np.max(np.abs(q_next - q_c))) < 1e-7:
-                        q_c = q_next
-                        break
-                    q_c = q_next
-                    for qi, qadr in enumerate(qadrs_c):
-                        d_work.qpos[qadr] = float(q_c[qi])
-
-                mujoco.mj_kinematics(ctx.model, d_work)
-                mujoco.mj_comPos(ctx.model, d_work)
-                p_fin_w = np.asarray(d_work.xpos[l_bid], dtype=np.float64) + (
-                    np.asarray(d_work.xmat[l_bid], dtype=np.float64).reshape(3, 3) @ p_link_loc
-                )
-                per_chain_errs_m[cid].append(float(np.linalg.norm(p_tgt_w - p_fin_w)))
-                next_q_aligned[cid] = q_c.copy()
-
-                # Stage 2: Exact MuJoCo position-servo mapping + virtual-work preload (respecting gear & biastype).
-                f_req = spec['preload_n']
-                ctrl_c = np.array([float(ctrl_k[ai]) for ai in aids_c], dtype=np.float64)
-                want_preload = abs(f_req) > 1e-9 and spec['clearance_m'] <= 0.0
-                if want_preload:
-                    jacp.fill(0.0)
-                    mujoco.mj_jac(ctx.model, d_work, jacp, None, p_fin_w, l_bid)
-                    J_sub = jacp[:, dofs_c]
-                    # Unit moment-arm vector u_n = J^T (-n_obj_w); tau_des = f_req * u_n
-                    u_n = J_sub.T @ (-n_surf_w)
-                    tau_des = f_req * u_n
-                    tau_ach = np.zeros_like(tau_des)
-                else:
-                    u_n = np.zeros(len(aids_c), dtype=np.float64)
-                    tau_des = np.zeros(len(aids_c), dtype=np.float64)
-                    tau_ach = np.zeros(len(aids_c), dtype=np.float64)
-
-                for qi, (ai, aname) in enumerate(zip(aids_c, names_c)):
-                    is_pos_s, kp, b0, b1, gear = _position_servo_params(ctx.model, ai)
-                    if not is_pos_s:
-                        per_chain_zgain[cid].add(aname)
-                        continue
-                    f_act_eff = 0.0
-                    if want_preload:
-                        f_act_req = float(tau_des[qi]) / gear
-                        f_act_eff = f_act_req
-                        if bool(ctx.model.actuator_forcelimited[ai]):
-                            flo = float(ctx.model.actuator_forcerange[ai, 0])
-                            fhi = float(ctx.model.actuator_forcerange[ai, 1])
-                            f_clamped = min(max(f_act_req, flo), fhi)
-                            if abs(f_clamped - f_act_req) > 1e-6:
-                                per_chain_fsat[cid].add(aname)
-                            f_act_eff = f_clamped
-                    # Exact equilibrium control target: kp * ctrl + b0 + b1 * (gear * q_c) = f_act_eff
-                    u_raw = (f_act_eff - b0 - b1 * (gear * float(q_c[qi]))) / kp
-                    u_clamped = float(_clip_f4_safe_1d(np.array([u_raw]), float(lo_hw[ai]), float(hi_hw[ai]))[0])
-                    if abs(u_clamped - u_raw) > 1e-6:
-                        per_chain_csat[cid].add(aname)
-                    ctrl_c[qi] = u_clamped
-                    if want_preload:
-                        f_ach = kp * u_clamped + b0 + b1 * (gear * float(q_c[qi]))
-                        if bool(ctx.model.actuator_forcelimited[ai]):
-                            flo = float(ctx.model.actuator_forcerange[ai, 0])
-                            fhi = float(ctx.model.actuator_forcerange[ai, 1])
-                            f_ach = min(max(f_ach, flo), fhi)
-                        tau_ach[qi] = gear * f_ach
-
-                if want_preload:
-                    denom = float(np.dot(u_n, u_n))
-                    est_f = float(np.dot(tau_ach, u_n) / denom) if denom > 1e-12 else 0.0
-                    per_chain_est_f[cid].append(est_f)
-                else:
-                    per_chain_est_f[cid].append(0.0)
-
-                for qi, ai in enumerate(aids_c):
-                    ctrl_k[ai] = float(ctrl_c[qi])
-
-            ctrl_knot_sol[k] = ctrl_k
-            prev_q_aligned = next_q_aligned
-            if k == anchor_k and anchor_q_aligned is None:
-                anchor_q_aligned = {cid_k: arr.copy() for cid_k, arr in next_q_aligned.items()}
-
-    # Blend smoothly onto dense candidate grid; untouched chains remain bit-for-bit identical.
-    w = _window_ramp_weights(step_t, (t0, t1), r_s)
-    pos_out = pos_base.copy()
-    quat_out = quat_base.copy()
-    ctrl_out = ctrl_base.copy()
-
-    if track_object:
-        for slot in side_to_slot.values():
-            p_interp, q_interp = _interp_pose_track(knot_t, pos_knot_sol[:, slot, :], quat_knot_sol[:, slot, :], step_t)
-            pos_out[:, slot, :] = (1.0 - w[:, None]) * pos_base[:, slot, :] + w[:, None] * p_interp
-            q_base_n = quat_normalize_wxyz(quat_base[:, slot, :])
-            dots = np.sum(q_base_n * q_interp, axis=-1)
-            q_aligned = np.where(dots[:, None] < 0.0, -q_interp, q_interp)
-            quat_out[:, slot, :] = quat_hemisphere_align(quat_slerp_wxyz(q_base_n, q_aligned, w))
-
-    active_aids_sorted = sorted(active_aids_set)
-    step_t_clamped = np.clip(step_t, knot_t[0], knot_t[-1])
-    for ai in active_aids_sorted:
-        c_interp = np.interp(step_t_clamped, knot_t, ctrl_knot_sol[:, ai])
-        blended = (1.0 - w) * ctrl_base[:, ai] + w * c_interp
-        ctrl_out[:, ai] = _clip_f4_safe_1d(blended, float(lo_hw[ai]), float(hi_hw[ai]))
-
-    dense['wrist_position_world_m'] = pos_out.astype('<f4')
-    dense['wrist_quaternion_wxyz'] = quat_out.astype('<f4')
-    dense['actuator_target'] = ctrl_out.astype('<f4')
-
-    rec = {
-        'op': 'align_and_preload',
-        'obj_id': str(obj_track['entity_id']),
-        'chain_ids': [s['chain_id'] for s in chain_specs],
-        't_range': [round(t0, 6), round(t1, 6)],
-        'preload_n': {k: round(float(v), 4) for k, v in preload_map.items()},
-        'clearance_m': {k: round(float(v), 6) for k, v in clearance_map_m.items()},
-        'track_object': bool(track_object),
-        'ramp_s': round(r_s, 6),
-    }
-    cand_out = cand_eff.with_dense(dense, edit_record=rec)
-
-    per_chain_report: dict[str, dict[str, Any]] = {}
-    worst_err_mm = 0.0
-    any_sat = False
-    for spec in chain_specs:
-        cid = spec['chain_id']
-        errs = per_chain_errs_m[cid]
-        max_e = max(errs) * 1e3 if errs else 0.0
-        mean_e = float(np.mean(errs)) * 1e3 if errs else 0.0
-        worst_err_mm = max(worst_err_mm, max_e)
-        fsat = sorted(per_chain_fsat[cid])
-        csat = sorted(per_chain_csat[cid])
-        zgain = sorted(per_chain_zgain[cid])
-        if fsat or csat:
-            any_sat = True
-        est_fs = per_chain_est_f[cid]
-        eff_req_preload = 0.0 if spec['clearance_m'] > 0.0 else spec['preload_n']
-        per_chain_report[cid] = {
-            'max_err_mm': round(max_e, 3),
-            'mean_err_mm': round(mean_e, 3),
-            'requested_preload_n': round(eff_req_preload, 3),
-            'preload_skipped_positive_clearance': bool(spec['clearance_m'] > 0.0 and spec['preload_n'] > 0.0),
-            'est_achievable_force_n': round(float(np.mean(est_fs)), 3) if est_fs else 0.0,
-            'force_saturated_joints': fsat,
-            'ctrl_saturated_joints': csat,
-            'zero_gain_joints': zgain,
-        }
-
-    ok = worst_err_mm <= IK_OK_RESIDUAL_MM
-    any_unsupported = any(bool(v['zero_gain_joints']) for v in per_chain_report.values())
-    if not ok:
-        reason = 'high_ik_residual'
-    elif any_unsupported:
-        reason = 'unsupported_actuator_type'
-    elif any_sat:
-        reason = 'aligned_with_saturation'
-    elif any(abs(s['preload_n']) > 1e-9 and s['clearance_m'] <= 0.0 for s in chain_specs):
-        reason = 'aligned_and_preloaded'
-    else:
-        reason = 'aligned'
-
-    data = {
-        'obj_entity_id': obj_track['entity_id'],
-        't_range_s': [round(t0, 4), round(t1, 4)],
-        'track_object': bool(track_object),
-        'wrist_moved_sides': active_sides if track_object else [],
-        'idle_chains_untouched': True,
-        'worst_err_mm': round(worst_err_mm, 3),
-        'chains': per_chain_report,
-    }
-    sat_total = sum(len(v['force_saturated_joints']) + len(v['ctrl_saturated_joints']) for v in per_chain_report.values())
-    est_str = ', '.join(
-        f"{cid}:{v['est_achievable_force_n']:.1f}/{v['requested_preload_n']:.1f}N"
-        for cid, v in per_chain_report.items()
-    )
-    summary = (
-        f"[align_and_preload] ok={ok} reason={reason} obj={obj_track['entity_id']} "
-        f"t=[{t0:.3f},{t1:.3f}]s err={worst_err_mm:.2f}mm force=[{est_str}] "
-        f"sat={sat_total} wrist_locked={not track_object}"
-    )
-    cand_eff._emit_log(summary)
-    return EditOutcome(ok=ok, reason=reason, cand=cand_out, data=freeze_readonly(data), summary_line=summary)
-
-
 __all__ = [
     'CONTACT_GAP_REPORT_MM',
     'EditOutcome',
-    'IK_OK_RESIDUAL_MM',
     'PrimitiveOutcome',
-    'align_and_preload_chains',
     'blend_candidate_window',
     'compute_clearance_map',
     'edit_candidate_window',

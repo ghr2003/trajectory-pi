@@ -144,18 +144,38 @@ def _load_prepared_reference(bundle_path, operation_library=None):
 
 
 def _pose_reference_state(binding, ref, source, object_valid, object_geoms, original_alpha, index, *,
-                          rehearsal_state=None, run_forward=True):
+                          rehearsal_state=None, run_forward=True, passive_tracks=None):
     """Pose hands and objects at source index (or saved rehearsal state) with zero physics steps."""
     import mujoco
     from library.model import set_free
+    from core.sim.passive_joints import (
+        apply_reference_passive_joints,
+        resolve_reference_passive_joints,
+    )
 
     m, d = binding.model, binding.data
     if rehearsal_state is None:
         hand_poses = ref['root_pose'][index]
         joints = ref['q_command'][index]
         object_poses = source['object_pose'][index]
+        if passive_tracks is None:
+            _, pj_pos, pj_qadrs = resolve_reference_passive_joints(
+                m,
+                source,
+                expected_names=getattr(binding, 'monitored', None),
+                controlled_joint_ids={int(j) for j in binding.jids},
+                expected_frames=len(ref['timestamps']),
+                strict=True,
+            )
+        else:
+            pj_qadrs, pj_pos = passive_tracks
+        pj_row = pj_pos[index] if pj_qadrs else None
     else:
-        hand_poses, joints, object_poses = rehearsal_state
+        hand_poses, joints, object_poses = rehearsal_state[:3]
+        if len(rehearsal_state) > 3 and rehearsal_state[3] is not None:
+            pj_qadrs, pj_row = rehearsal_state[3]
+        else:
+            pj_qadrs, pj_row = [], None
     for hi, h in enumerate(binding.hands):
         set_free(m, d, h['free_id'], hand_poses[hi])
     d.qpos[binding.qadr] = joints
@@ -168,6 +188,8 @@ def _pose_reference_state(binding, ref, source, object_valid, object_geoms, orig
         m.geom_rgba[object_geoms[o['id']], 3] = original_alpha[object_geoms[o['id']]]
         if o['free_id'] is not None:
             set_free(m, d, o['free_id'], object_poses[o['source_index']])
+    if pj_qadrs:
+        apply_reference_passive_joints(m, d, pj_qadrs, pj_row)
     if run_forward:
         mujoco.mj_forward(m, d)
     else:
@@ -193,10 +215,22 @@ def _compute_reference_bounds(binding, ref, source, object_valid, object_geoms, 
     radii = m.geom_rbound[geom_ids, None]
     lower = np.full(3, np.inf, dtype=np.float64)
     upper = np.full(3, -np.inf, dtype=np.float64)
+    from core.sim.passive_joints import resolve_reference_passive_joints
+
+    _, pj_pos, pj_qadrs = resolve_reference_passive_joints(
+        m,
+        source,
+        expected_names=getattr(binding, 'monitored', None),
+        controlled_joint_ids={int(j) for j in binding.jids},
+        expected_frames=len(ref['timestamps']),
+        strict=True,
+    )
+    passive_tracks = (pj_qadrs, pj_pos)
     n_frames = len(source['source_frame'])
     for idx in range(n_frames):
         _pose_reference_state(
-            binding, ref, source, object_valid, object_geoms, original_alpha, idx, run_forward=False,
+            binding, ref, source, object_valid, object_geoms, original_alpha, idx,
+            run_forward=False, passive_tracks=passive_tracks,
         )
         vis = m.geom_rgba[geom_ids, 3] > 0
         if np.any(vis):
@@ -420,13 +454,23 @@ def _load_privileged_rehearsal_frames(receipt, binding, meta, relative, sel_indi
         )
     capture = list(coupling['capture_entities'])
     object_indices = [capture.index(name) for name in meta['objects']]
+    from core.sim.passive_joints import resolve_rehearsal_passive_joints
+
     hand_poses = matrices(samples['actual_wrist_root_pose'][native_frames])
     q_actual = samples['q_actual'][native_frames]
     obj_poses = matrices(samples['actual_body_pose'][native_frames][:, object_indices])
+    passive_joints = resolve_rehearsal_passive_joints(
+        binding.model,
+        getattr(binding, 'monitored', None),
+        coupling,
+        samples,
+        native_frames,
+    )
     return dict(
         hand_poses=hand_poses,
         q_actual=q_actual,
         object_poses=obj_poses,
+        passive_joints=passive_joints,
         native_frames=native_frames,
         native_times_s=native_clock[native_frames].tolist(),
         coupling_contract=coupling_record,
@@ -550,10 +594,13 @@ def render_preview_frames(bundle_path, frames, output, operation_library=None, *
                 reh_dir.mkdir(parents=True, exist_ok=True)
                 rendered_views.append('privileged_rehearsal')
                 for slot_idx, (fid, src_idx) in enumerate(zip(req_frames, sel_indices)):
+                    reh_pj = privileged.get('passive_joints')
+                    reh_pj_slot = (reh_pj[0], reh_pj[1][slot_idx]) if reh_pj is not None else None
                     reh_state = (
                         privileged['hand_poses'][slot_idx],
                         privileged['q_actual'][slot_idx],
                         privileged['object_poses'][slot_idx],
+                        reh_pj_slot,
                     )
                     missing = _pose_reference_state(
                         binding, ref, source, object_valid, object_geoms, original_alpha, src_idx,
@@ -786,6 +833,10 @@ def render_public_replay(request_path,episode,output):
     from library.bimanual import Scene
     from library.common import arrays,load_clip,write_json
     from library.model import set_free
+    from core.sim.passive_joints import (
+        apply_reference_passive_joints,
+        resolve_staged_passive_joint_tracks,
+    )
     request=read(request_path);bundle_path=checked(request['bundle']);bundle=read(bundle_path)
     clip,config,reference=inputs(bundle_path,None,None,None);scene=Scene(clip,config,reference)
     episode=Path(episode);result=read(episode/'RESULT.json')
@@ -803,6 +854,15 @@ def render_public_replay(request_path,episode,output):
     if not np.isfinite([*view['lookat'],view['distance'],view['azimuth'],view['elevation']]).all() or view['distance']<=0:raise ValueError('Invalid public display camera')
     ref=arrays(reference);meta,source=load_clip(clip);actual=arrays(transitions)
     times=actual['time_s'];clock=actual['reference_time_s'];reference_times=ref['timestamps']-ref['timestamps'][0]
+    _, prior_pj_pos, prior_pj_qadrs = resolve_staged_passive_joint_tracks(
+        scene.m,
+        source,
+        expected_names=getattr(scene.b, 'monitored', None),
+        controlled_joint_ids={int(j) for j in getattr(scene.b, 'jids', ())},
+        scene_t=reference_times,
+        coupling_contract=getattr(scene, 'coupling_contract', None),
+        coupling_arrays=getattr(scene, 'coupling_arrays', None),
+    )
     if len(times)!=result['replayed_steps']+1 or actual['qpos'].shape!=(len(times),scene.m.nq):raise ValueError('Incomplete saved replay states')
     sample_times=np.minimum(np.arange(int(np.ceil(times[-1]*fps))+1)/fps,times[-1])
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False)
@@ -817,6 +877,8 @@ def render_public_replay(request_path,episode,output):
                 prior.qpos[scene.b.qadr]=ref['q_command'][frame]
                 for obj in scene.b.objects:
                     if obj['free_id'] is not None:set_free(scene.m,prior,obj['free_id'],source['object_pose'][frame,obj['source_index']])
+                if prior_pj_qadrs:
+                    apply_reference_passive_joints(scene.m, prior, prior_pj_qadrs, prior_pj_pos[frame])
                 mujoco.mj_kinematics(scene.m,prior)
                 renderer.update_scene(prior,camera=camera);left=renderer.render().copy()
                 renderer.update_scene(native,camera=camera);right=renderer.render().copy()

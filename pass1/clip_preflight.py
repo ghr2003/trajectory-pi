@@ -456,7 +456,11 @@ def check_cross_split_source_isolation(
         p = _resolve_entry_prov(hist, tag)
         _register_dev_side(p, tag)
 
-    sealed_entries: list[tuple[str, dict[str, Any]]] = []
+    heldout_entries: list[tuple[str, str, dict[str, Any]]] = []
+    blind_val_seq_keys: dict[str, list[str]] = {}
+    blind_val_ann_shas: dict[str, list[str]] = {}
+    blind_val_src_paths: dict[str, list[str]] = {}
+    blind_val_families: dict[str, list[str]] = {}
     for cspec in cases:
         cid = str(cspec.get("case_id") or "")
         role = str(cspec.get("role") or "sealed").strip().lower()
@@ -464,19 +468,39 @@ def check_cross_split_source_isolation(
         provenance_by_case[cid] = p
         if role == "dev":
             _register_dev_side(p, cid)
-        elif role == "sealed":
-            sealed_entries.append((cid, p))
+        elif role in ("sealed", "blind_val"):
+            heldout_entries.append((cid, role, p))
+            if role == "blind_val":
+                for sk in p.get("source_sequence_keys_union") or ():
+                    blind_val_seq_keys.setdefault(str(sk), []).append(cid)
+                for ash in p.get("source_annotation_sha256_union") or ():
+                    blind_val_ann_shas.setdefault(str(ash), []).append(cid)
+                if p.get("source_path_norm"):
+                    blind_val_src_paths.setdefault(str(p["source_path_norm"]), []).append(cid)
+                if p.get("source_video_family_id"):
+                    blind_val_families.setdefault(str(p["source_video_family_id"]), []).append(cid)
 
-    for cid, p in sealed_entries:
+    for cid, role, p in heldout_entries:
         for skey in p.get("source_sequence_keys_union") or ():
             if skey in dev_seq_keys:
                 v = {
                     "kind": "source_sequence_collision",
                     "sealed_case_id": cid,
+                    "case_role": role,
                     "collides_with": sorted(set(dev_seq_keys[skey])),
                     "source_sequence_key": skey,
                     "source_dataset": p.get("source_dataset"),
                     "source_sequence_id": p.get("source_sequence_id"),
+                }
+                violations.append(v)
+                hard_real_violations.append(v)
+            if role == "sealed" and skey in blind_val_seq_keys:
+                v = {
+                    "kind": "blind_val_vs_sealed_sequence_collision",
+                    "sealed_case_id": cid,
+                    "case_role": role,
+                    "collides_with": sorted(set(blind_val_seq_keys[skey])),
+                    "source_sequence_key": skey,
                 }
                 violations.append(v)
                 hard_real_violations.append(v)
@@ -486,7 +510,18 @@ def check_cross_split_source_isolation(
                 v = {
                     "kind": "source_annotation_digest_collision",
                     "sealed_case_id": cid,
+                    "case_role": role,
                     "collides_with": sorted(set(dev_ann_shas[asha])),
+                    "source_annotation_sha256": asha,
+                }
+                violations.append(v)
+                hard_real_violations.append(v)
+            if role == "sealed" and asha in blind_val_ann_shas:
+                v = {
+                    "kind": "blind_val_vs_sealed_annotation_collision",
+                    "sealed_case_id": cid,
+                    "case_role": role,
+                    "collides_with": sorted(set(blind_val_ann_shas[asha])),
                     "source_annotation_sha256": asha,
                 }
                 violations.append(v)
@@ -497,7 +532,18 @@ def check_cross_split_source_isolation(
             v = {
                 "kind": "source_path_collision",
                 "sealed_case_id": cid,
+                "case_role": role,
                 "collides_with": sorted(set(dev_src_paths[sp])),
+                "source_path_norm": sp,
+            }
+            violations.append(v)
+            hard_real_violations.append(v)
+        if role == "sealed" and sp and sp in blind_val_src_paths:
+            v = {
+                "kind": "blind_val_vs_sealed_path_collision",
+                "sealed_case_id": cid,
+                "case_role": role,
+                "collides_with": sorted(set(blind_val_src_paths[sp])),
                 "source_path_norm": sp,
             }
             violations.append(v)
@@ -508,9 +554,20 @@ def check_cross_split_source_isolation(
             violations.append({
                 "kind": "source_family_collision",
                 "sealed_case_id": cid,
+                "case_role": role,
                 "collides_with": sorted(set(dev_families[fam])),
                 "source_video_family_id": fam,
             })
+        if role == "sealed" and fam and fam in blind_val_families:
+            violations.append({
+                "kind": "blind_val_vs_sealed_family_collision",
+                "sealed_case_id": cid,
+                "case_role": role,
+                "collides_with": sorted(set(blind_val_families[fam])),
+                "source_video_family_id": fam,
+            })
+
+    sealed_entries = [(cid, p) for cid, _role, p in heldout_entries]
 
     # Stratified canonical mesh_sha256 isolation (distinguishes unseen_mesh vs familiar_mesh_unseen_sequence)
     mesh_strata_by_case: dict[str, dict[str, Any]] = {}

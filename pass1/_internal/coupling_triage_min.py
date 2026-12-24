@@ -1610,6 +1610,53 @@ def _prepare_kinematic_reference(
         for name, row in contract['entities'].items()
         if row['kind'] != 'robot'
     }
+    raw_pnames = list(map(str, source.get('passive_joint_names', ())))
+    has_ppos = 'passive_joint_positions' in source
+    require(bool(raw_pnames) == has_ppos, 'Clip passive_joint_names and passive_joint_positions must be provided together')
+    passive_joint_names = []
+    passive_joint_qadr = []
+    if raw_pnames:
+        ppos_src = np.asarray(source['passive_joint_positions'], dtype=np.float64)
+        require(
+            len(raw_pnames) == len(set(raw_pnames))
+            and ppos_src.shape == (len(source['timestamps']), len(raw_pnames))
+            and np.isfinite(ppos_src).all(),
+            'Clip passive_joint_positions shape or finiteness invalid',
+        )
+        existing_body_ids = {int(row['body_id']) for row in capture.values()}
+        for jname in raw_pnames:
+            jid = int(m.joint(jname).id)
+            require(
+                jid not in set(int(x) for x in binding.jids)
+                and int(m.jnt_type[jid]) in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)),
+                f'Passive joint {jname!r} must be a non-controlled scalar hinge/slide joint',
+            )
+            passive_joint_names.append(jname)
+            passive_joint_qadr.append(int(m.jnt_qposadr[jid]))
+            child_bid = int(m.jnt_bodyid[jid])
+            if child_bid not in existing_body_ids:
+                child_bname = str(m.body(child_bid).name)
+                cap_key = f'part:{child_bname}'
+                capture[cap_key] = dict(body_id=child_bid, body_name=child_bname, kind='articulated_part', role='part')
+                existing_body_ids.add(child_bid)
+    # Also register any rigidly attached (jointless) rgb_part_* child bodies under non-robot entities
+    # so locked Scene.observe()['coupling_states'] records their world pose tracks cleanly.
+    existing_body_ids = {int(row['body_id']) for row in capture.values()}
+    non_robot_root_bids = {
+        int(row['body_id'])
+        for row in capture.values()
+        if row.get('role') != 'part' and row.get('kind') != 'robot'
+    }
+    for bid in range(1, int(m.nbody)):
+        if bid in existing_body_ids or int(m.body_jntnum[bid]) != 0:
+            continue
+        bname = str(m.body(bid).name or '')
+        if not bname.startswith('rgb_part_'):
+            continue
+        if int(m.body_parentid[bid]) in non_robot_root_bids:
+            cap_key = f'part:{bname}'
+            capture[cap_key] = dict(body_id=bid, body_name=bname, kind='rigid_attached_part', role='part')
+            existing_body_ids.add(bid)
     for side in hands:
         name = contract['robot_embodiment']['hands'][side]['contact_surfaces']['palm']['body']
         capture['hand:' + side] = dict(body_id=m.body(name).id, body_name=name, kind='robot', role='actor')
@@ -1694,6 +1741,14 @@ def _prepare_kinematic_reference(
     mujoco.mj_getState(m, d, state, state_spec)
     mujoco.mj_setState(m, fk, state, state_spec)
     qref = np.stack([np.interp(times, source_t, ref['q_command'][:, column]) for column in range(j)], axis=-1)
+    if passive_joint_names:
+        ppos_src = np.asarray(source['passive_joint_positions'], dtype=np.float64)
+        reference_passive_qpos = np.stack(
+            [np.interp(times, source_t, ppos_src[:, col]) for col in range(len(passive_joint_names))],
+            axis=-1,
+        )
+    else:
+        reference_passive_qpos = None
     reference_witnesses = []
     reference_contact_pairs = []
     reference_gap = np.full((k, h, n), np.inf)
@@ -1760,6 +1815,9 @@ def _prepare_kinematic_reference(
                 pose = object_tracks[name].at_index(ti)
                 fk.qpos[address:address + 3] = pose[:3, 3]
                 fk.qpos[address + 3:address + 7] = object_tracks[name].quat_at_index(ti)
+        if reference_passive_qpos is not None:
+            for col_p, qadr_p in enumerate(passive_joint_qadr):
+                fk.qpos[qadr_p] = float(reference_passive_qpos[ti, col_p])
         mujoco.mj_fwdPosition(m, fk)
 
     for ti, _ in enumerate(times):
@@ -1767,7 +1825,7 @@ def _prepare_kinematic_reference(
         for ci, (name, row) in enumerate(capture.items()):
             if name in object_tracks:
                 target[ti, ci] = object_tracks[name].at_index(ti)
-            elif name.startswith('hand:'):
+            elif name.startswith('hand:') or row.get('kind') == 'articulated_part':
                 target[ti, ci] = body_pose(fk, row['body_id'])
             else:
                 target[ti, ci] = body_pose(d, row['body_id'])
@@ -1836,6 +1894,7 @@ def _prepare_kinematic_reference(
         hand_region_geoms=hand_region_geoms, environment=environment, static_geoms=static_geoms,
         hand_tracks=hand_tracks, object_tracks=object_tracks, target=target, target7=target7,
         state_spec=state_spec, state=state, qref=qref,
+        passive_joint_names=passive_joint_names, reference_passive_qpos=reference_passive_qpos,
         reference_witnesses=reference_witnesses, reference_contact_pairs=reference_contact_pairs,
         reference_gap=reference_gap, region_signed_gap=region_signed_gap,
         region_object_normal=region_object_normal, region_normal_valid=region_normal_valid,
@@ -2007,6 +2066,8 @@ def export_geometric_init(*, binding, formal_reset, clip_path, reference_path, g
             entities=np.asarray(entities, dtype=str),
             hands=np.asarray(hands, dtype=str),
         )
+        if ctx.get('passive_joint_names'):
+            archive_payload['reference_passive_qpos'] = np.ascontiguousarray(ctx['reference_passive_qpos'], dtype=np.float64)
         np.savez_compressed(out_dir / 'COUPLING.npz', **archive_payload)
 
         hand_failures = list(hand_extremes.values()) if allow_hand_draft_diagnostics else []
@@ -2091,6 +2152,8 @@ def export_geometric_init(*, binding, formal_reset, clip_path, reference_path, g
             reference_fidelity_verified='unknown',
             formal_reset_modified=False,
         )
+        if ctx.get('passive_joint_names'):
+            receipt['passive_joint_names'] = list(ctx['passive_joint_names'])
         if allow_hand_draft_diagnostics:
             receipt['scene_and_reset_hard_verified'] = True
             receipt['global_hand_geometry_verified'] = global_hand_geometry_verified
@@ -4120,6 +4183,8 @@ def export_preview(*,binding,formal_reset,clip_path,reference_path,geometry_cont
         values['capture_entities'] = np.asarray(names, dtype=str)
         values['entities'] = np.asarray(entities, dtype=str)
         values['hands'] = np.asarray(hands, dtype=str)
+        if ctx.get('passive_joint_names'):
+            values['reference_passive_qpos'] = np.ascontiguousarray(ctx['reference_passive_qpos'], dtype=np.float64)
         weight=values.pop('target_normal_weight');normal=values['target_normal_local'];norm=np.linalg.norm(normal,axis=-1)
         values['target_normal_local']=normal/np.where(norm>0,norm,1)[...,None]
         values['target_normal_known']=(weight>0) & (norm>1e-9)
@@ -4171,6 +4236,8 @@ def export_preview(*,binding,formal_reset,clip_path,reference_path,geometry_cont
                 and hand_tracking['joint_error_peak_rad'] <= cfg['hand_joint_error_limit_rad']
                 and hand_tracking['wrist_error_peak_m'] <= cfg['hand_root_error_limit_m']),
             unaided_execution_verified=False,formal_reset_modified=False)
+        if ctx.get('passive_joint_names'):
+            receipt['passive_joint_names'] = list(ctx['passive_joint_names'])
         contract=output/'COUPLING_CONTRACT.json'
         write_json(contract,receipt)
         return artifact(contract)

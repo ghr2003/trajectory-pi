@@ -1541,7 +1541,25 @@ def apply_contact_retarget_28dof_to_products(
         if constraints_profile == 'demo2skill_finger_first_v1'
         else str(CONTACT_RETARGET_SOLVER_VERSION)
     )
+    pj_names = list(products.get('passive_joint_names') or ())
+    pj_positions = products.get('passive_joint_positions')
+    pj_qadrs: list[int] = []
+    pj_pos_arr: np.ndarray | None = None
+    if pj_names and pj_positions is not None:
+        pj_pos_arr = np.asarray(pj_positions, dtype=np.float64)
+        if pj_pos_arr.shape != (len(timestamps), len(pj_names)) or not np.isfinite(pj_pos_arr).all():
+            raise ValueError(
+                f'passive_joint_positions shape/finiteness invalid: expected {(len(timestamps), len(pj_names))}, got {pj_pos_arr.shape}'
+            )
+        pj_qadrs = [int(model.jnt_qposadr[model.joint(jn).id]) for jn in pj_names]
+
     eff_config_dict = asdict(cfg)
+    if pj_names and pj_pos_arr is not None:
+        eff_config_dict = dict(
+            eff_config_dict,
+            passive_joint_names=list(pj_names),
+            passive_joint_positions_sha256=hashlib.sha256(np.ascontiguousarray(pj_pos_arr, dtype=np.float64).tobytes()).hexdigest(),
+        )
     if constraints_profile == 'demo2skill_finger_first_v1':
         try:
             from pass1._internal.demo2skill_finger_first import Demo2SkillFingerFirstConfig
@@ -1595,6 +1613,8 @@ def apply_contact_retarget_28dof_to_products(
                 hand_valid=hand_valid,
                 static_geom_ids=static_geom_ids,
                 embodiment=embodiment,
+                passive_joint_qadrs=pj_qadrs or None,
+                passive_joint_positions=pj_pos_arr,
             )
         else:
             res = retarget_bimanual_scene_28dof(
@@ -1615,6 +1635,8 @@ def apply_contact_retarget_28dof_to_products(
                 semantic_phases=semantic_phases,
                 object_ids=obj_ids,
                 source_frames=source_frames,
+                passive_joint_qadrs=pj_qadrs or None,
+                passive_joint_positions=pj_pos_arr,
                 config=cfg,
             )
         solved_wrists = np.asarray(res.wrists, dtype=np.float64)

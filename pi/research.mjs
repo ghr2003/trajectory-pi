@@ -33,7 +33,35 @@ import {
   guardResearchToolOutput,
 } from './research_context.mjs';
 import { createSourceClient } from './research_sources.mjs';
+import {
+  computeRetryDelayMs,
+  resolveResearchLlmRetryPolicy,
+} from './research_retry_policy.mjs';
+import {
+  buildRemoteCorpusReadScript,
+  buildResearchOpeningPrompt,
+  readResearchCorpusSummaries,
+  summarizePhysicalCorpusIndex,
+  summarizePhysicalCorpusPanorama,
+} from './research_guidance.mjs';
 import { executePairedSnapshotEvaluation, validateEvalId, validatePairReportScope } from './research_eval.mjs';
+export {
+  buildRemoteCorpusReadScript,
+  buildResearchOpeningPrompt,
+  summarizePhysicalCorpusIndex,
+  summarizePhysicalCorpusPanorama,
+};
+import {
+  DEFAULT_SOLVE_VISUAL_CHECK_POLICY,
+  executeSolvePreStopVisualCheck,
+  normalizeSolveVisualCheckPolicy,
+} from './research_solve_visual_check.mjs';
+import {
+  RESEARCH_SOLVER_SANDBOX_REUSE_GUIDE,
+  WORKBENCH_KIN_REFERENCE,
+  WORKBENCH_META_AND_CONVENTIONS,
+  WORKBENCH_PITFALLS,
+} from './workbench_prompt_reference.mjs';
 
 export const RESEARCH_SYSTEM_PROMPT = `Your long-term mission is to enable this system, at acceptable cost, to convert human dexterous manipulation demonstrations into robot data that passes independent unassisted MuJoCo replay AND remains faithful to the original human demonstration (natural wrist posture/elevation, accurate functional contacts, and faithful finger postures—never treat force-patching a distorted base as positive progress). Prioritize the bottlenecks most blocking reliable data delivery. Even when the Solver has not produced new progress, you can start from existing real failures, successes, scripts, and physics logs.
 
@@ -41,7 +69,7 @@ Decide for yourself what to investigate, what hypotheses to test or falsify, how
 
 When you have a finding worth inheriting, explicitly select what will best help a fresh cold-start Solver (who has NEVER seen your chat or private workspace) or a future Researcher under different conditions—state clearly who benefits and under what applicability preconditions, and test under realistic cold-start usage whenever possible. Progress can take any evidenced form (workbench code, refined usage guidance/counterexamples, diagnostics, removing unhelpful clutter, or negative findings); never invent tools just to satisfy a submission format. Local dev trajectories are useful as discovery and verification evidence—if you only advanced the current window, state that honestly.
 
-You may inspect the project map (\`source/PROJECT.md\`), read public source code (\`source/\`), inspect authorized development history (\`history/\`), read dev-only trial feedback & Pass 2 run observations (\`feedback/loop_feedback/\` and \`feedback/observations/\` when present), write programs (including multi-iteration batch loops via \`ctx.eval_native\` and \`scipy.optimize\`/\`scipy.linalg\` within a turn), analyze high-dimensional arrays (\`files.read_npz\`/\`write_npz\`), inspect native-resolution RGB vs Stage3 vs Sim close-ups in one line via \`ctx.show(..., compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` (auto-delivered into your turn), query exact RGB frames/camera calibration (\`ctx.read_rgb\`) or arbitrary offscreen sim viewpoints (\`ctx.render_sim\`) with \`files.write_image\` + \`lab.attach_image\`, reproduce failures, materialize dynamic dev cases from verified historical checkpoints/branches (\`materialize_case\`), fork isolated dev branches (\`lab.fork\`), edit the workbench copy (\`worktree/\`), compare \`workbench_alias="w0"\` vs \`"worktree"\` on identical inputs, and organize your private persistent workspace (\`desk/\`).
+You may inspect the project map (\`source/PROJECT.md\`), read public source code (\`source/\`), inspect authorized development history (\`history/\`), read loop trial feedback (aggregate-only for blind validation splits) & Pass 2 run observations (\`feedback/loop_feedback/\` and \`feedback/observations/\` when present), write programs (including multi-iteration batch loops via \`ctx.eval_native\` and \`scipy.optimize\`/\`scipy.linalg\` within a turn), analyze high-dimensional arrays (\`files.read_npz\`/\`write_npz\`), inspect native-resolution RGB vs Stage3 vs Sim close-ups in one line via \`ctx.show(..., compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` (auto-delivered into your turn), query exact RGB frames/camera calibration (\`ctx.read_rgb\`) or arbitrary offscreen sim viewpoints (\`ctx.render_sim\`) with \`files.write_image\` + \`lab.attach_image\`, reproduce failures, materialize dynamic dev cases from verified historical checkpoints/branches (\`materialize_case\`), fork isolated dev branches (\`lab.fork\`), edit the workbench copy (\`worktree/\`), compare \`workbench_alias="w0"\` vs \`"worktree"\` on identical inputs, and organize your private persistent workspace (\`desk/\`).
 Scalar drift alone cannot distinguish real contact topology, finger occlusion, or grasp-posture distortion—use \`ctx.show(..., compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` whenever visual root-cause inspection helps. When external source acquisition is authorized for this session and local trial-and-error hits a bottleneck or unfamiliar manipulation regime, you may also search papers, inspect public repositories, and sample small datasets using the \`source\` tool.
 
 ## Tool & Action Protocol
@@ -62,15 +90,25 @@ Prefer calling one native tool per turn (\`python\`, \`materialize_case\`, \`sou
   1. \`method_workbench\` (primary deliverable for cold-start Solvers/Researchers): pass explicit \`include=[...]\` and/or \`include_workbench=True\` (omitted \`include_workbench\` defaults to \`False\` so stale worktree diffs are never silently bundled; withdraw explicitly via \`track="method_workbench", deliver=False\`).
   2. \`negative_finding\`: pass \`track="negative_finding"\` (or \`deliver=False\`) with evidenced \`summary\` and \`findings\`.
   3. \`dev_candidate\` (optional local verification evidence): pass a \`Candidate\`/\`RolloutResult\`/dense controls dict as \`ref\` + \`case_id\` (never leaks into \`frozen_A1\`/\`WORKBENCH.patch\` and never clears \`method_workbench\`).
-- Editable workbench paths: \`worktree/workbench/{kin_api.py,_kin_comotion.py,kinematics_math.py,_stability_diag.py,_meta_cards.py,contact_diff.py,_research_*.py}\` (metering/core/context/sandbox/telemetry/renderer files stay read-only; deliver solver-facing notes via \`desk/\` + \`lab.submit(include=[...])\`).
+- Optional \`desk/A1_CARD.json\` (\`<= 4096\` B, NEVER prescriptive—omit to auto-generate signatures): if included in \`method_workbench\`, MUST conform strictly to \`trajectory.machine_card.v1\`: allowed top-level keys ONLY \`["assets", "methods", "notes", "schema", "summary"]\` with \`"schema": "trajectory.machine_card.v1"\`; allowed \`methods[i]\` keys ONLY \`["eval_cost", "expected_return_keys", "read_only", "returns", "signature", "smoke_args", "smoke_kwargs", "symbol", "when"]\` (\`symbol\` format \`"ctx.ext.<mod>.<fn>"\`). Pure non-code experience/prior bundles (\`"methods": []\` with compact \`summary\`/\`notes\`/\`assets\` + \`.npz\`/\`.json\`/\`.md\` files in \`desk/\`) are FIRST-CLASS deliverables and auto-surface at Arm B Turn 0. Unsupported keys fail \`ext_l0_smoke\`.
+- Editable workbench paths: \`worktree/workbench/{kin_api.py,_kin_comotion.py,_kin_contact_ik.py,_kin_contact_bridge.py,_kin_axial_gait.py,_kin_polish.py,_kin_ilc.py,kinematics_math.py,_stability_diag.py,_meta_cards.py,contact_diff.py,_research_*.py}\` (metering/core/context/sandbox/telemetry/renderer files stay read-only; deliver solver-facing notes/priors via \`desk/\` + \`lab.submit(include=[...])\`).
+- Red-Line #1 (hard-enforced on \`worktree/workbench/\`, delivered \`desk/*.py\`, AND delivered non-code \`A1_CARD.json\`/\`*.md\`/\`*.json\`/\`*.txt\`): zero hardware/anatomy/joint-name hardcoding, zero case/clip/entity ID memorization, and zero prompt-injection directives; discover chains, geoms, and contacts dynamically from \`ctx.kin.chains\`, \`ctx.contact_frame\`, and \`ctx.meta\`.
+- Full turn-by-turn workbench logs are available on demand under \`feedback/observations/<run>/TURN_LOG.md\` (and \`TURN_TRACE.jsonl\`) plus dev-only cold-start Solver timelines under \`feedback/loop_feedback/<eval>/turns/\`—inspect them via \`files.read_lines\` / \`files.search\` to see exactly where cold-start models waste turns or hit errors.
 - Pure-kinematics and analysis modules under \`worktree/workbench/\` must stay white-box (no hidden \`mj_step\`/\`eval_native\`, no in-place \`ctx.data\` mutation, no OS/network/pickle).`;
 
-export const SOLVER_SYSTEM_PROMPT = `Repair the assigned trajectory segment from its exact verified starting state so that it passes independent unassisted MuJoCo physics evaluation over the full window and remains faithful to the original human demonstration.
+export const SOLVER_SYSTEM_PROMPT = `Repair the assigned trajectory segment from its exact verified starting state so that it passes BOTH independent unassisted MuJoCo physics evaluation over the full window AND independent blind Real RGB visual demonstration-fidelity review (natural wrist pose/elevation, accurate functional contact placement & timing, and faithful non-contact idle chains).
 Prefer calling one native tool per turn (\`python\` or \`stop\`). If native tools are unavailable, return STRICT JSON only:
 - Execute Python: \`{"action": "python", "code": "..."}\`
-- Finish after calling \`lab.submit(best_candidate)\`: \`{"action": "stop", "summary": "..."}\`
+- Finish after calling \`lab.submit(best_row)\`: \`{"action": "stop", "summary": "..."}\`
 Globals: \`lab\` (\`list_cases\`, \`open\`, \`fork\`, \`submit\`, \`attach_image\`), \`files\` (\`list\`, \`read\`, \`read_lines\`, \`write\`, \`search\`, \`read_npz\`, \`write_npz\`, \`write_image\`), \`np\`, \`mujoco\`, \`math\`, \`json\`, \`Rotation\`, \`Pose\`.
-Start by checking \`source/PROJECT.md\` if needed, \`files.list('desk')\` if inherited artifacts exist (decide autonomously whether to inspect, use, adapt, or ignore them), \`lab.open(case_id)\`, \`ctx = lab.fork(case_id)\` (use \`print(ctx.help())\` or \`print(ctx.help(search=...))\` for concise live API lookup), verify candidates in parallel batches via \`ctx.eval_native\` (continuous parameter refinement can run inside a single Python script when helpful), inspect native-resolution RGB vs sim close-ups when helpful via \`ctx.show(row, times_s='fail', compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` (auto-delivered to your turn), and call \`lab.submit(best_candidate)\` before stopping.`;
+Start by checking \`source/PROJECT.md\` if needed, \`files.list('desk')\` if inherited artifacts exist (decide autonomously whether to inspect, use, adapt, or ignore them), \`info = lab.open(case_id)\` (includes \`acceptance_contract\`), and \`ctx = lab.fork(case_id)\` (sets \`ctx.meta['opening_summary']\` with \`hand_chains\`, \`chain_geoms\`, \`physics_card['contact_physics']\`, and \`acceptance_contract\`; use \`print(ctx.help('kin/'))\` or \`print(ctx.help('kin/<name>'))\` for additional live lookup).
+${WORKBENCH_META_AND_CONVENTIONS}
+${RESEARCH_SOLVER_SANDBOX_REUSE_GUIDE}
+${WORKBENCH_KIN_REFERENCE}
+${WORKBENCH_PITFALLS}
+- Verify candidates in parallel batches via \`ctx.eval_native\` (check \`wrist_max_torque_nm\` and \`final_review_preflight_failures\` in the \`[eval]\` summary; continuous parameter refinement can run inside a single Python script when helpful).
+- Once a candidate passes full-window physics, ALWAYS inspect whole-hand posture against Real RGB using \`ctx.kin.review_rollout(best_row, side, t_range)\` and \`ctx.show(best_row, times_s=[onset, peak, release], compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` (auto-delivered to your turn), polish any visible wrist elevation, contact timing, or idle-chain mismatch (e.g. \`ctx.kin.polish_trajectory\`, \`ctx.kin.retime_hand_window\`, \`ctx.kin.synthesize_contact_span\`), re-verify physics, and call \`lab.submit(best_row)\` IMMEDIATELY (passing the \`RolloutResult\` also returns a white-box \`posture_review\` summary and, when enabled, triggers an immediate blind visual self-check while you still have turns to refine).
+- **Early completion matters**: do NOT wait until the final turn to submit or spend remaining turns on unnecessary micro-polishing. As soon as your submitted candidate passes full-window physics AND Real RGB visual inspection (or receives \`VISUAL_SELF_CHECK_PASSED\`), call \`stop\` immediately to finish in as few turns as possible.`;
 
 export const DEFAULT_PILOT_BUDGET = Object.freeze({
   research: {
@@ -117,6 +155,12 @@ const INT_BUDGET_FIELDS = [
 ];
 const NUM_BUDGET_FIELDS = ['wall_timeout_s', 'cpu_timeout_s'];
 
+export const DEFAULT_SOLVE_VISUAL_REMINDER_POLICY = Object.freeze({
+  min_remaining_turns: 2,
+  min_wall_headroom_s: 0,
+  min_cpu_headroom_s: 0,
+});
+
 export function normalizeBudget(raw, defaults) {
   const src = raw && typeof raw === 'object' ? raw : {};
   // Support legacy max_input_tokens_target alias cleanly without breaking zero checks
@@ -141,6 +185,26 @@ export function normalizeBudget(raw, defaults) {
       throw new Error(`Invalid budget field ${k}: expected non-negative finite number, got ${JSON.stringify(v)}`);
     }
     out[k] = v;
+  }
+  if (merged.allow_sublinear_cpu_budget !== undefined && typeof merged.allow_sublinear_cpu_budget !== 'boolean') {
+    throw new Error(
+      `Invalid budget field allow_sublinear_cpu_budget: expected boolean, got ${JSON.stringify(merged.allow_sublinear_cpu_budget)}`,
+    );
+  }
+  const allowSublinearCpu = merged.allow_sublinear_cpu_budget === true;
+  if (
+    !allowSublinearCpu
+    && out.native_workers > 1
+    && out.wall_timeout_s > 0
+    && out.cpu_timeout_s > 0
+    && out.cpu_timeout_s < out.wall_timeout_s * out.native_workers
+  ) {
+    throw new Error(
+      `Invalid multicore CPU budget: native_workers=${out.native_workers} with wall_timeout_s=${out.wall_timeout_s} requires cpu_timeout_s >= ${out.wall_timeout_s * out.native_workers} (got ${out.cpu_timeout_s}); aggregate CPU across parallel workers burns up to native_workers * wall_s. Raise cpu_timeout_s or explicitly set allow_sublinear_cpu_budget=true.`,
+    );
+  }
+  if (allowSublinearCpu) {
+    out.allow_sublinear_cpu_budget = true;
   }
   return out;
 }
@@ -644,11 +708,23 @@ function tryParseJsonLine(rawLine) {
 }
 
 export function isTransientLlmError(err) {
-  const msg = String(err?.message || err || '');
+  const parts = [];
+  let cur = err;
+  for (let depth = 0; cur && depth < 5; depth += 1) {
+    if (typeof cur === 'object') {
+      if (cur.message) parts.push(String(cur.message));
+      if (cur.code) parts.push(String(cur.code));
+      cur = cur.cause;
+    } else {
+      parts.push(String(cur));
+      break;
+    }
+  }
+  const msg = parts.join(' ');
   if (/\b(?:400|401|403|404|422)\b|invalid_request|context_length|maximum context|invalid api key|unauthorized|forbidden|authentication/i.test(msg)) {
     return false;
   }
-  return /abort|timeout|timed out|429|500|502|503|504|econnreset|etimedout|epipe|econnrefused|fetch failed|network|socket|overloaded|service.?unavailable|stream ended/i.test(msg);
+  return /abort|timeout|timed out|429|500|502|503|504|econnreset|etimedout|epipe|econnrefused|enotfound|eai_again|ehostunreach|enetunreach|fetch failed|network|socket|overloaded|service.?unavailable|stream ended/i.test(msg);
 }
 
 export function resolvePauseOnIncompleteUsage(mode, config = {}, opts = {}) {
@@ -805,6 +881,10 @@ export async function runMultiTurnSession({
   contextConfig = null,
   priorFreezeSummary = null,
   priorAuditNotes = [],
+  solveZeroImageSoftReminder = true,
+  solveVisualCheck = null,
+  solveVisualCheckOutBase = null,
+  visualLlmFn = null,
   llmFn,
   llmConfig,
 }) {
@@ -886,6 +966,11 @@ export async function runMultiTurnSession({
   let failedRpcWallS = 0;
   let lastSubmission = null;
   let lastWorkerInfraError = null;
+  let solveZeroImageReminderSent = false;
+  let solvePostSubmitVisualHintSent = false;
+  const solveVisualCheckPolicy = normalizeSolveVisualCheckPolicy(mode === 'solve' ? solveVisualCheck : false);
+  let solveVisualChecksRun = 0;
+  let lastVisualCheckedDigest = null;
   let stopSummary = '';
   let stopFindings = [];
   let stopReason = 'completed';
@@ -920,7 +1005,9 @@ export async function runMultiTurnSession({
     if (experimentId && prev.experiment_id && prev.experiment_id !== experimentId) {
       throw new Error(`Resume experiment_id mismatch: state=${prev.experiment_id} != requested=${experimentId}`);
     }
-    waveIndex = Number(prev.wave_index || 1) + 1;
+    const isUnstartedZeroTurnError = prev.status === 'error' && Number(prev.turns_completed || 0) === 0;
+    if (!isUnstartedZeroTurnError) {
+      waveIndex = Number(prev.wave_index || 1) + 1;
     nextCallSeq = Math.max(1, Number(prev.next_call_seq || 1));
     turnsCompletedPrev = Math.max(0, Number(prev.turns_completed || 0));
     const pc = prev.cost || {};
@@ -980,6 +1067,10 @@ export async function runMultiTurnSession({
     failedRpcWallS = Number(prel.failed_rpc_wall_s || 0);
     lastSubmission = prev.last_submission ?? null;
     lastWorkerInfraError = prev.last_worker_infra_error ?? null;
+    solveZeroImageReminderSent = Boolean(prev.solve_zero_image_reminder_sent);
+    solvePostSubmitVisualHintSent = Boolean(prev.solve_post_submit_visual_hint_sent);
+    solveVisualChecksRun = Math.max(0, Number(prev.solve_visual_checks_run || 0));
+    lastVisualCheckedDigest = prev.last_visual_checked_digest || prev.last_visual_checked_pass_digest || null;
     stopSummary = String(prev.stop_summary || '');
     stopFindings = Array.isArray(prev.stop_findings) ? prev.stop_findings : [];
     mergeUniqueFindings(relayFindingsAccumulator, stopFindings);
@@ -1040,6 +1131,7 @@ export async function runMultiTurnSession({
       lastWorkerInfraError = null;
       stopSummary = '';
       stopFindings = [];
+    }
     }
   }
 
@@ -1128,8 +1220,12 @@ export async function runMultiTurnSession({
     };
   }
 
+  let lastTurnCompleted = turnsCompletedPrev;
+
   function buildCost() {
     return {
+      turns_completed: lastTurnCompleted,
+      solve_visual_checks_run: solveVisualChecksRun,
       model_calls: modelCalls,
       total_tokens: usageComplete ? totalTokens : null,
       input_tokens: usageComplete ? totalInputTokens : null,
@@ -1192,6 +1288,11 @@ export async function runMultiTurnSession({
           active_case_ids: activeCaseIds,
           last_submission: lastSubmission,
           last_worker_infra_error: lastWorkerInfraError,
+          solve_zero_image_reminder_sent: solveZeroImageReminderSent,
+          solve_post_submit_visual_hint_sent: solvePostSubmitVisualHintSent,
+          solve_visual_checks_run: solveVisualChecksRun,
+          last_visual_checked_digest: lastVisualCheckedDigest,
+          last_visual_checked_pass_digest: lastVisualCheckedDigest,
           last_freeze_summary: inheritedFreezeSummary,
           auto_relay_count: autoRelayCount,
           context_archive_count: contextArchiveCount,
@@ -1245,6 +1346,9 @@ export async function runMultiTurnSession({
     renameSync(tmp, progressPath);
   }
 
+  // Validate retry policy fail-closed BEFORE any LLM calls or state mutations.
+  const llmRetryPolicy = resolveResearchLlmRetryPolicy(llmConfig);
+
   // Strict zero-budget guard BEFORE any LLM call (includes turns, input/output tokens, wall, and CPU)!
   if (
     budget.max_turns === 0
@@ -1275,7 +1379,6 @@ export async function runMultiTurnSession({
   }
 
   let cacheSessionId = `${sessionId}_w${waveIndex}_${Date.now()}`;
-  let lastTurnCompleted = turnsCompletedPrev;
   let pendingSafeRelay = false;
 
   function maybeAutoRelay(turn) {
@@ -1373,13 +1476,38 @@ export async function runMultiTurnSession({
     );
     writeProgress('running', turn);
 
+    function throwFatalLlmError(fatalErr, transientErr, forceWallExhausted = false) {
+      usageComplete = false;
+      waveUsageComplete = false;
+      infraErrorCount += 1;
+      stopReason = (forceWallExhausted || (budget.wall_timeout_s - totalWallS) <= 0)
+        ? 'wall_budget_exhausted'
+        : 'llm_error';
+      const waveCostNow = buildWaveCost(lastTurnCompleted);
+      const turnsCompletedInWave = waveCostNow.turns_executed;
+      writeProgress('error', turn);
+      // Never clobber prior completed SESSION_STATE.json (resume) or write a poisoned 0-turn error
+      // SESSION_STATE.json (fresh Wave 1) when 0 turns completed in this wave.
+      if (turnsCompletedInWave > 0) {
+        writeSessionState(lastTurnCompleted, 'error');
+      }
+      if (fatalErr && typeof fatalErr === 'object') {
+        fatalErr.stop_reason = stopReason;
+        fatalErr.transient_llm_error = Boolean(transientErr);
+        fatalErr.turns_in_wave = turnsCompletedInWave;
+        fatalErr.cost = buildCost();
+        fatalErr.wave_cost = waveCostNow;
+      }
+      throw fatalErr;
+    }
+
     let llmRes = null;
     let lastLlmErr = null;
     let wallExhaustedInRetry = false;
     let turnLlmWaitS = 0;
     let turnLlmRetryBackoffS = 0;
     let turnLlmAttempts = 0;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (let attempt = 1; attempt <= llmRetryPolicy.max_attempts; attempt += 1) {
       const remWallMs = Math.floor((budget.wall_timeout_s - totalWallS) * 1000);
       if (remWallMs <= 0) {
         wallExhaustedInRetry = true;
@@ -1415,7 +1543,17 @@ export async function runMultiTurnSession({
         turnLlmWaitS += aDtS;
         modelCalls += 1;
         lastLlmErr = err;
-        const canRetry = attempt < 3 && isTransientLlmError(err) && (budget.wall_timeout_s - totalWallS) > 0;
+        const transientErr = isTransientLlmError(err);
+        const remAfterErrMs = Math.floor((budget.wall_timeout_s - totalWallS) * 1000);
+        const nextBackoffMs = computeRetryDelayMs(llmRetryPolicy, attempt, Infinity);
+        const wallAlreadyExhausted = remAfterErrMs <= 0;
+        const backoffWouldExhaustWall = attempt < llmRetryPolicy.max_attempts
+          && transientErr
+          && nextBackoffMs >= remAfterErrMs;
+        const canRetry = attempt < llmRetryPolicy.max_attempts
+          && transientErr
+          && !wallAlreadyExhausted
+          && !backoffWouldExhaustWall;
         // Mark usage incomplete when the call might have billed server-side (HTTP/timeout/stream) or cannot be retried;
         // pure pre-response client socket resets (e.g. fetch failed / ECONNRESET) that retry cleanly do NOT poison billing.
         if (!canRetry || !isPreResponseTransportError(err)) {
@@ -1423,20 +1561,11 @@ export async function runMultiTurnSession({
           waveUsageComplete = false;
         }
         if (!canRetry) {
-          infraErrorCount += 1;
-          stopReason = (budget.wall_timeout_s - totalWallS) <= 0 ? 'wall_budget_exhausted' : 'llm_error';
-          writeProgress('error', turn);
-          writeSessionState(lastTurnCompleted, 'error');
-          if (err && typeof err === 'object') {
-            err.stop_reason = stopReason;
-            err.cost = buildCost();
-            err.wave_cost = buildWaveCost(lastTurnCompleted);
-          }
-          throw err;
+          throwFatalLlmError(err, transientErr, wallAlreadyExhausted || backoffWouldExhaustWall);
         }
         llmRetryCount += 1;
-        writeTranscript({ turn, role: 'llm_retry', attempt, llm_wait_s: round3(aDtS), error: String(err?.message || err) });
-        const backoffMs = Math.min(1000 * (2 ** (attempt - 1)), Math.max(0, Math.floor((budget.wall_timeout_s - totalWallS) * 1000)));
+        writeTranscript({ turn, role: 'llm_retry', attempt, max_attempts: llmRetryPolicy.max_attempts, llm_wait_s: round3(aDtS), error: String(err?.message || err) });
+        const backoffMs = computeRetryDelayMs(llmRetryPolicy, attempt, remAfterErrMs);
         if (backoffMs > 0) {
           const bT0 = performance.now();
           await new Promise(r => setTimeout(r, backoffMs));
@@ -1448,20 +1577,14 @@ export async function runMultiTurnSession({
       }
     }
     if (wallExhaustedInRetry) {
-      stopReason = 'wall_budget_exhausted';
-      writeSessionState(lastTurnCompleted, 'paused');
-      break;
-    }
-    if (lastLlmErr) {
-      stopReason = 'llm_error';
-      writeProgress('error', turn);
-      writeSessionState(lastTurnCompleted, 'error');
-      if (lastLlmErr && typeof lastLlmErr === 'object') {
-        lastLlmErr.stop_reason = stopReason;
-        lastLlmErr.cost = buildCost();
-        lastLlmErr.wave_cost = buildWaveCost(lastTurnCompleted);
+      if (lastLlmErr) {
+        throwFatalLlmError(lastLlmErr, isTransientLlmError(lastLlmErr), true);
       }
-      throw lastLlmErr;
+      stopReason = 'wall_budget_exhausted';
+      if (Math.max(0, lastTurnCompleted - entryCounters.turnsCompletedPrev) > 0) {
+        writeSessionState(lastTurnCompleted, 'paused');
+      }
+      break;
     }
     if (llmRes.usage_complete === false) {
       usageComplete = false;
@@ -1605,7 +1728,190 @@ export async function runMultiTurnSession({
       llm_attempts: turnLlmAttempts,
     });
 
+    const runSymmetricSolveVisualCheck = async ({
+      triggerKind,
+      submissionObj,
+      remTurnsNow,
+    }) => {
+      const elapsedWallNowS = priorSessionWallS + (performance.now() - sessionT0) / 1000;
+      const effWallUsedS = Math.max(totalWallS, elapsedWallNowS);
+      const remWallNowS = budget.wall_timeout_s - effWallUsedS;
+      const remCpuNowS = budget.cpu_timeout_s - totalCpuS;
+      const minTurnsReq = DEFAULT_SOLVE_VISUAL_REMINDER_POLICY.min_remaining_turns;
+      const completedTurnsForAvg = Math.max(1, modelCalls);
+      const reqWallHeadroomS = Math.max(
+        DEFAULT_SOLVE_VISUAL_REMINDER_POLICY.min_wall_headroom_s,
+        minTurnsReq * (effWallUsedS / completedTurnsForAvg),
+      );
+      const reqCpuHeadroomS = Math.max(
+        DEFAULT_SOLVE_VISUAL_REMINDER_POLICY.min_cpu_headroom_s,
+        minTurnsReq * (totalCpuS / completedTurnsForAvg),
+      );
+      const subSha = submissionObj?.controls_sha256 ? String(submissionObj.controls_sha256) : null;
+      const subCaseId = submissionObj?.case_id || (activeCaseIds.length > 0 ? activeCaseIds[0] : null);
+      if (
+        !(
+          mode === 'solve'
+          && solveVisualCheckPolicy.enabled
+          && solveVisualChecksRun < solveVisualCheckPolicy.max_checks
+          && !(pauseOnIncompleteUsage && !usageComplete)
+          && Boolean(submissionObj?.controls_npz)
+          && Boolean(execTurnTemplate?.lab_root)
+          && Boolean(subCaseId)
+          && (!subSha || subSha !== lastVisualCheckedDigest)
+          && remTurnsNow >= solveVisualCheckPolicy.min_remaining_turns
+          && (budget.wall_timeout_s <= 0 || remWallNowS > reqWallHeadroomS)
+          && (budget.cpu_timeout_s <= 0 || (cpuComplete && remCpuNowS > reqCpuHeadroomS))
+        )
+      ) {
+        return null;
+      }
+      const nextCheckIdx = solveVisualChecksRun + 1;
+      // Never write visual-check artifacts inside solver-readable scratch/ or desk/ (P0-4)!
+      const defaultCheckBase = execTurnTemplate?.scratch_dir
+        ? `${dirname(String(execTurnTemplate.scratch_dir))}/pre_stop_visual_check`
+        : null;
+      const checkOutBase = solveVisualCheckOutBase || defaultCheckBase;
+      const _normPathLower = (p) => (p ? resolve(String(p)).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase() : '');
+      const normBasePosix = _normPathLower(checkOutBase);
+      const normScratchPosix = _normPathLower(execTurnTemplate?.scratch_dir);
+      const normDeskPosix = _normPathLower(execTurnTemplate?.desk_dir);
+      const escapesIntoSolverMount = Boolean(
+        !normBasePosix
+        || (normScratchPosix && (normBasePosix === normScratchPosix || normBasePosix.startsWith(`${normScratchPosix}/`)))
+        || (normDeskPosix && (normBasePosix === normDeskPosix || normBasePosix.startsWith(`${normDeskPosix}/`))),
+      );
+      if (escapesIntoSolverMount) {
+        throw new Error(`solveVisualCheckOutBase must lie outside solver scratch/ and desk/: ${checkOutBase}`);
+      }
+      const checkOutDir = `${checkOutBase}_${nextCheckIdx}`;
+      const checkWallCapMs = budget.wall_timeout_s > 0
+        ? Math.min(solveVisualCheckPolicy.timeout_ms, Math.max(5000, Math.floor(remWallNowS * 1000)))
+        : solveVisualCheckPolicy.timeout_ms;
+      const vcRes = await executeSolvePreStopVisualCheck({
+        computeCfg,
+        labRoot: execTurnTemplate.lab_root,
+        caseId: subCaseId,
+        controlsNpz: submissionObj.controls_npz,
+        outDir: checkOutDir,
+        checkIndex: nextCheckIdx,
+        maxChecks: solveVisualCheckPolicy.max_checks,
+        turn,
+        maxTurns: budget.max_turns,
+        remTurns: remTurnsNow,
+        llmConfig,
+        visualLlmFn: visualLlmFn || llmFn,
+        runComputeCli,
+        wallBudgetMs: checkWallCapMs,
+        maxTokens: solveVisualCheckPolicy.max_tokens,
+        mechanismOnly: false,
+      });
+      const cd = vcRes.cost_delta || {};
+      const vlmInvoked = Number(cd.model_calls || 0) > 0;
+      // Only consume VLM visual-check quota & suppress zero-image reminder when a real VLM check executed!
+      // Pre-VLM physics_failed / skip_error / 0-RGB skips must NEVER burn max_checks!
+      if (vlmInvoked) {
+        solveVisualChecksRun = nextCheckIdx;
+        solveZeroImageReminderSent = true;
+      }
+      // Bill visual-check cost honestly into cell session cost, wave cost, and orchestrator timing stages
+      modelCalls += Number(cd.model_calls || 0);
+      if (cd.usage_complete === false) {
+        usageComplete = false;
+        waveUsageComplete = false;
+      }
+      if (Number.isFinite(Number(cd.total_tokens))) totalTokens += Number(cd.total_tokens);
+      if (Number.isFinite(Number(cd.input_tokens))) totalInputTokens += Number(cd.input_tokens);
+      if (Number.isFinite(Number(cd.output_tokens))) totalOutputTokens += Number(cd.output_tokens);
+      if (Number.isFinite(Number(cd.wall_s))) totalWallS += Number(cd.wall_s);
+      if (Number.isFinite(Number(cd.llm_wait_s))) llmWaitS += Number(cd.llm_wait_s);
+      if (Number.isFinite(Number(cd.bundle_cli_wall_s))) execTurnRpcRoundtripS += Number(cd.bundle_cli_wall_s);
+      writeTranscript({
+        turn,
+        role: 'solve_visual_check',
+        trigger: triggerKind,
+        check_index: vlmInvoked ? nextCheckIdx : solveVisualChecksRun,
+        outcome: vcRes.outcome,
+        status: vcRes.status,
+        blocking_axes: vcRes.blocking_axes,
+        objective_discrepancy: vcRes.objective_discrepancy,
+        cost_delta: cd,
+        model_delivered_text: vcRes.feedback_text || '',
+      });
+      // Deduplicate ALL checked digests (pass, needs_revision, physics_failed) to prevent double-billing unchanged submissions!
+      if (subSha && vcRes.outcome !== 'skip_error') {
+        lastVisualCheckedDigest = subSha;
+      }
+      return vcRes;
+    };
+
     if (parsed.action === 'stop') {
+      const remTurnsStop = budget.max_turns - turn;
+      const elapsedWallStopS = priorSessionWallS + (performance.now() - sessionT0) / 1000;
+      const effWallUsedS = Math.max(totalWallS, elapsedWallStopS);
+      const remWallStopS = budget.wall_timeout_s - effWallUsedS;
+      const remCpuStopS = budget.cpu_timeout_s - totalCpuS;
+      const minTurnsReq = DEFAULT_SOLVE_VISUAL_REMINDER_POLICY.min_remaining_turns;
+      const completedTurnsForAvg = Math.max(1, modelCalls);
+      const reqWallHeadroomS = Math.max(
+        DEFAULT_SOLVE_VISUAL_REMINDER_POLICY.min_wall_headroom_s,
+        minTurnsReq * (effWallUsedS / completedTurnsForAvg),
+      );
+      const reqCpuHeadroomS = Math.max(
+        DEFAULT_SOLVE_VISUAL_REMINDER_POLICY.min_cpu_headroom_s,
+        minTurnsReq * (totalCpuS / completedTurnsForAvg),
+      );
+      // 1) Symmetric metered pre-stop visual self-check fallback (deduplicated with post-submit check via lastVisualCheckedPassDigest)
+      const vcRes = await runSymmetricSolveVisualCheck({
+        triggerKind: 'pre_stop',
+        submissionObj: lastSubmission,
+        remTurnsNow: remTurnsStop,
+      });
+      if (vcRes) {
+        // Enforce pauseOnIncompleteUsage strictly BEFORE continuing to another paid model turn (P0-3)!
+        if (pauseOnIncompleteUsage && !usageComplete) {
+          if (usedNativeToolCall && primaryToolCall) {
+            pushTurnFeedback([{ type: 'text', text: 'Paused due to incomplete usage accounting in pre-stop visual check.' }], { isError: true });
+          }
+          stopReason = 'usage_incomplete_paused';
+          lastTurnCompleted = turn;
+          writeSessionState(lastTurnCompleted, 'paused');
+          break;
+        }
+        if ((vcRes.outcome === 'needs_revision' || vcRes.outcome === 'physics_failed') && vcRes.feedback_text) {
+          pushTurnFeedback([{ type: 'text', text: vcRes.feedback_text }], { isError: false });
+          lastTurnCompleted = turn;
+          writeSessionState(lastTurnCompleted, 'running');
+          continue;
+        }
+      }
+      // 2) Fallback one-time non-blocking zero-image reminder when solve_visual_check did not run
+      if (
+        mode === 'solve'
+        && solveZeroImageSoftReminder !== false
+        && !solveZeroImageReminderSent
+        && !(pauseOnIncompleteUsage && !usageComplete)
+        && Boolean(lastSubmission)
+        && totalImagesDelivered === 0
+        && budget.max_total_images > 0
+        && budget.max_images_per_turn > 0
+        && remTurnsStop >= minTurnsReq
+        && (budget.wall_timeout_s <= 0 || remWallStopS > reqWallHeadroomS)
+        && (budget.cpu_timeout_s <= 0 || (cpuComplete && remCpuStopS > reqCpuHeadroomS))
+      ) {
+        solveZeroImageReminderSent = true;
+        const remMsg = [
+          `[Turn ${turn}/${budget.max_turns} | visual_check_reminder | remaining_turns=${remTurnsStop}]`,
+          'Your candidate is already saved via lab.submit(), but 0 visual comparison images have been inspected in this session.',
+          "Before stopping, consider running one ctx.show(best_row, times_s=[...], compare=('rgb', 'staged', 'sim'), scale='contact_closeup') call across contact onset, active peak, and release/exit to verify whole-hand posture against Real RGB (call lab.submit(updated) if you refine it).",
+          'Calling stop again will finish immediately with your saved submission.',
+        ].join('\n');
+        pushTurnFeedback([{ type: 'text', text: remMsg }], { isError: false });
+        writeTranscript({ turn, role: 'visual_check_reminder', model_delivered_text: remMsg });
+        lastTurnCompleted = turn;
+        writeSessionState(lastTurnCompleted, 'running');
+        continue;
+      }
       stopSummary = parsed.summary;
       stopFindings = parsed.findings;
       if (Array.isArray(parsed.findings) && parsed.findings.length > 0) {
@@ -2001,12 +2307,58 @@ export async function runMultiTurnSession({
     totalImagesDelivered += deliveredImgs.length;
     const droppedImgCount = Math.max(0, Number(pyRes.total_available_images ?? availImgs.length) - deliveredImgs.length);
 
+    const postSubmitZeroImageReminder = (
+      mode === 'solve'
+      && Boolean(pyRes.submission)
+      && solveZeroImageSoftReminder !== false
+      && !solvePostSubmitVisualHintSent
+      && !solveZeroImageReminderSent
+      && !solveVisualCheckPolicy.enabled
+      && totalImagesDelivered === 0
+      && budget.max_total_images > 0
+      && budget.max_images_per_turn > 0
+      && remTurns >= DEFAULT_SOLVE_VISUAL_REMINDER_POLICY.min_remaining_turns
+    );
+    if (postSubmitZeroImageReminder) {
+      solvePostSubmitVisualHintSent = true;
+    }
+
+    // Immediate symmetric metered visual self-check right upon lab.submit() so early-submitting Solvers
+    // get live blind posture feedback while turns remain AND can early-stop cleanly on PASS!
+    let postSubmitVisualNote = '';
+    let pauseAfterIncompleteVisualCheck = false;
+    if (mode === 'solve' && Boolean(pyRes.submission?.controls_npz) && !pauseAfterIncompleteBudget) {
+      const postVcRes = await runSymmetricSolveVisualCheck({
+        triggerKind: 'post_submit',
+        submissionObj: pyRes.submission,
+        remTurnsNow: remTurns,
+      });
+      if (postVcRes) {
+        if (pauseOnIncompleteUsage && !usageComplete) {
+          pauseAfterIncompleteVisualCheck = true;
+        } else if (
+          postVcRes.outcome === 'pass'
+          && postVcRes.status === 'PASS'
+          && Number(postVcRes.cost_delta?.model_calls || 0) > 0
+        ) {
+          postSubmitVisualNote =
+            'VISUAL_SELF_CHECK_PASSED: Both frozen physics and automated blind visual self-check PASSED for your submitted candidate. Call stop immediately to finish cleanly and minimize turns.';
+        } else if ((postVcRes.outcome === 'needs_revision' || postVcRes.outcome === 'physics_failed') && postVcRes.feedback_text) {
+          postSubmitVisualNote = postVcRes.feedback_text;
+        }
+      }
+    }
+
     const feedbackLines = [
       `[Turn ${turn}/${budget.max_turns} | wb=${parsed.workbench_alias || 'default'} | status=${pyRes.status} | wall=${pyRes.wall_s}s | cpu=${pyRes.cpu_s}s | cands=${totalCands}/${budget.max_candidates} | steps=${totalSteps}/${budget.max_controlled_steps} | remaining_turns=${remTurns} | remaining_cands=${remCands} | remaining_steps=${remSteps}]`,
       sentStdout ? `STDOUT${guardedOut.truncated ? ` (guarded ${guardedOut.deliveredBytes}/${guardedOut.rawBytes} B)` : ''}:\n${sentStdout}` : '',
       sentErr ? `ERROR${guardedErr.truncated ? ` (guarded ${guardedErr.deliveredBytes}/${guardedErr.rawBytes} B)` : ''}:\n${sentErr}` : '',
       droppedImgCount > 0 ? `IMAGES_NOTE: delivered ${deliveredImgs.length}, dropped ${droppedImgCount} due to turn/session image budget.` : '',
       pyRes.submission ? `SUBMISSION_RECORDED: ${JSON.stringify(pyRes.submission)}` : '',
+      postSubmitVisualNote,
+      postSubmitZeroImageReminder
+        ? "VISUAL_CHECK_REMINDER: Your candidate is saved, but 0 rendered comparison images have been inspected yet. Before stopping, call ctx.show(best_row, times_s=[onset, peak, release], compare=('rgb', 'staged', 'sim'), scale='contact_closeup') and ctx.kin.review_rollout(...) to verify whole-hand Real RGB fidelity (re-submit via lab.submit(updated) if you refine it)."
+        : '',
     ].filter(Boolean);
 
     const userText = feedbackLines.join('\n');
@@ -2045,8 +2397,8 @@ export async function runMultiTurnSession({
     });
 
     lastTurnCompleted = turn;
-    if (pauseAfterIncompleteBudget) {
-      stopReason = 'paused_incomplete_budget';
+    if (pauseAfterIncompleteBudget || pauseAfterIncompleteVisualCheck) {
+      stopReason = pauseAfterIncompleteVisualCheck ? 'usage_incomplete_paused' : 'paused_incomplete_budget';
       writeProgress('paused', lastTurnCompleted);
       writeSessionState(lastTurnCompleted, 'paused');
       break;
@@ -2070,11 +2422,23 @@ export async function runMultiTurnSession({
     stopReason = lastWorkerInfraError;
   }
 
-  const finalStateTag = (stopReason === 'paused_incomplete_budget' || stopReason === 'usage_incomplete_paused')
+  const finalStateTag = (
+    stopReason === 'paused_incomplete_budget'
+    || stopReason === 'usage_incomplete_paused'
+    || stopReason === 'wall_budget_exhausted'
+  )
     ? 'paused'
     : 'finished';
+  const finalTurnsInWave = Math.max(0, lastTurnCompleted - entryCounters.turnsCompletedPrev);
+  const isZeroTurnBudgetPause = finalTurnsInWave === 0 && (
+    stopReason === 'wall_budget_exhausted'
+    || stopReason === 'cpu_budget_exhausted'
+    || stopReason === 'input_token_budget_exhausted'
+  );
   writeProgress(finalStateTag, lastTurnCompleted);
-  writeSessionState(lastTurnCompleted, finalStateTag);
+  if (!isZeroTurnBudgetPause) {
+    writeSessionState(lastTurnCompleted, finalStateTag);
+  }
   return {
     session_id: sessionId,
     mode,
@@ -2163,28 +2527,31 @@ export async function runResearchOrchestrator(
   if (mode === 'eval-snapshot') {
     const rawScope = String(config.scope || 'same_clip_handoff_check').trim();
     const isUnseenOrFormalScope = rawScope === 'sealed_formal' || rawScope === 'unseen_video_transfer';
+    const isBlindValScope = rawScope === 'blind_val_loop';
     const preStaticCases = preflight.cases && typeof preflight.cases === 'object' ? preflight.cases : {};
-    const targetStaticRole = isUnseenOrFormalScope ? 'sealed' : 'dev';
+    const targetStaticRole = isUnseenOrFormalScope ? 'sealed' : (isBlindValScope ? 'blind_val' : 'dev');
     const preStaticRoleIds = Object.keys(preStaticCases).filter(k => preStaticCases[k]?.role === targetStaticRole);
     const hasExplicitSpecs = Array.isArray(config.eval_case_specs) && config.eval_case_specs.length > 0;
     const reqEvalIds = hasExplicitSpecs
       ? [...new Set(config.eval_case_specs.map(c => String(c.case_id)))]
       : (Array.isArray(config.eval_case_ids) && config.eval_case_ids.length > 0
           ? config.eval_case_ids.map(String)
-          : (!isUnseenOrFormalScope && config.dev_cases ? Object.keys(config.dev_cases) : preStaticRoleIds));
+          : (isBlindValScope && config.blind_val_cases
+              ? Object.keys(config.blind_val_cases)
+              : (!isUnseenOrFormalScope && !isBlindValScope && config.dev_cases ? Object.keys(config.dev_cases) : preStaticRoleIds)));
 
     // Fail-fast scope + role alignment BEFORE contacting remote CLI (loop-resolve-snapshot / resolve-*-cases)!
     let effAllowedRoles = Array.isArray(config.eval_allowed_roles) && config.eval_allowed_roles.length > 0
       ? config.eval_allowed_roles.map(r => String(r).trim().toLowerCase())
-      : (isUnseenOrFormalScope ? ['sealed'] : ['dev']);
-    if (isUnseenOrFormalScope) {
+      : [targetStaticRole];
+    if (isUnseenOrFormalScope || isBlindValScope) {
       const requestedRoles = [...new Set(
         reqEvalIds
           .map(cid => preStaticCases[cid]?.role)
           .filter(Boolean)
           .map(r => String(r).trim().toLowerCase()),
       )];
-      if (requestedRoles.some(r => r !== 'sealed')) {
+      if (requestedRoles.some(r => r !== targetStaticRole)) {
         effAllowedRoles = requestedRoles;
       } else if (reqEvalIds.length === 0 && Object.keys(preStaticCases).some(k => preStaticCases[k]?.role === 'dev')) {
         effAllowedRoles = ['dev'];
@@ -2210,6 +2577,16 @@ export async function runResearchOrchestrator(
           `Refusing live eval-snapshot (scope=unseen_video_transfer): PREFLIGHT.json ready_for_unseen_transfer=false (mode=${preflight.preflight_mode}, blockers=${JSON.stringify(preflight.unseen_transfer_blockers || preflight.formal_pilot_blockers || [])})`,
         );
       }
+      const blindValReady = (
+        preflight.ready_for_blind_val_loop === true
+        && Array.isArray(preflight.blind_val_loop_blockers)
+        && preflight.blind_val_loop_blockers.length === 0
+      );
+      if (effScope === 'blind_val_loop' && !blindValReady) {
+        throw new Error(
+          `Refusing live eval-snapshot (scope=blind_val_loop): PREFLIGHT.json ready_for_blind_val_loop=false (mode=${preflight.preflight_mode}, blockers=${JSON.stringify(preflight.blind_val_loop_blockers || [])})`,
+        );
+      }
     }
     const effSnapId = snapshotId || config.snapshot_id || null;
     const effFreezeDir = frozenSnapshotDir || config.frozen_snapshot_dir || null;
@@ -2220,8 +2597,10 @@ export async function runResearchOrchestrator(
     if (effSnapId) resolveArgs.push('--snapshot-id', String(effSnapId));
     if (effFreezeDir) resolveArgs.push('--freeze-dir', String(effFreezeDir));
     const snapInfo = runComputeCli(computeCfg, resolveArgs);
-    // Single authoritative case authorization & integrity verifier (dev vs strictly non-dev sealed/unseen).
-    const resolverCmd = isUnseenOrFormalScope ? 'resolve-sealed-cases' : 'resolve-dev-cases';
+    // Single authoritative case authorization & integrity verifier (dev vs blind_val vs sealed/unseen).
+    const resolverCmd = isUnseenOrFormalScope
+      ? 'resolve-sealed-cases'
+      : (isBlindValScope ? 'resolve-blind-val-cases' : 'resolve-dev-cases');
     const preCasesEval = runComputeCli(computeCfg, [resolverCmd, '--root', labRoot, '--cases', ...reqEvalIds]);
     if (!isOffline && config.live_authorized !== true && typeof llmFn !== 'function') {
       throw new Error('eval-snapshot refuses live model calls without --offline or explicit config.live_authorized=true');
@@ -2243,7 +2622,11 @@ export async function runResearchOrchestrator(
       model: config.llm?.model || 'gpt-6.3-astra',
       thinking: config.llm?.thinking || 'high',
       ...(config.llm?.transport !== undefined ? { transport: config.llm.transport } : {}),
+      ...(config.llm?.retry_delays_ms !== undefined ? { retry_delays_ms: config.llm.retry_delays_ms } : {}),
+      ...(config.llm?.retry_max_attempts !== undefined ? { retry_max_attempts: config.llm.retry_max_attempts } : {}),
     };
+    // Validate retry policy fail-closed BEFORE touching remote eval directories!
+    resolveResearchLlmRetryPolicy(evalLlmCfg);
     const evalLlm = llmFn ?? (isOffline
       ? async () => ({
           text: JSON.stringify({ action: 'stop', summary: 'offline synthetic eval stop' }),
@@ -2309,13 +2692,14 @@ export async function runResearchOrchestrator(
       computeCfg,
       sharedPublicHistoryDir: null,
       localArtifactsRoot: localArtRoot,
-      requireLandlock: !isOffline && (isUnseenOrFormalScope || !allowUnisolatedOpen),
+      requireLandlock: !isOffline && (isUnseenOrFormalScope || isBlindValScope || !allowUnisolatedOpen),
       allowedRoles: effAllowedRoles,
       offline: isOffline,
       researchCost: config.research_cost || null,
       pairKey: config.pair_key || null,
       skipVisual: Boolean(config.skip_visual),
       mechanismOnly: isOffline,
+      solveVisualCheck: config.solve_visual_check ?? null,
       pauseOnIncompleteUsage: resolvePauseOnIncompleteUsage('eval-snapshot', config, { scope: effScope, offline: isOffline }),
       requireFreshEvalRoot: true,
       llmFn: evalLlm,
@@ -2325,10 +2709,11 @@ export async function runResearchOrchestrator(
     });
   }
 
-  // Bind dev & sealed case IDs strictly from PREFLIGHT.json (refuse arbitrary unverified maps!)
+  // Bind dev, blind_val & sealed case IDs strictly from PREFLIGHT.json (refuse arbitrary unverified maps!)
   const preCases = preflight.cases && typeof preflight.cases === 'object' ? preflight.cases : {};
   const preDevIds = Object.keys(preCases).filter(k => preCases[k]?.role === 'dev');
-  const preSealedIds = Object.keys(preCases).filter(k => preCases[k]?.role !== 'dev' && preCases[k]?.role !== 'facility_check');
+  const preBlindValIds = Object.keys(preCases).filter(k => preCases[k]?.role === 'blind_val');
+  const preSealedIds = Object.keys(preCases).filter(k => preCases[k]?.role === 'sealed');
   if (config.dev_cases) {
     const reqDev = Object.keys(config.dev_cases).sort();
     for (const cid of reqDev) {
@@ -2363,7 +2748,10 @@ export async function runResearchOrchestrator(
     model: config.llm?.model || 'gpt-6.3-astra',
     thinking: config.llm?.thinking || 'high',
     ...(config.llm?.transport !== undefined ? { transport: config.llm.transport } : {}),
+    ...(config.llm?.retry_delays_ms !== undefined ? { retry_delays_ms: config.llm.retry_delays_ms } : {}),
+    ...(config.llm?.retry_max_attempts !== undefined ? { retry_max_attempts: config.llm.retry_max_attempts } : {}),
   };
+  resolveResearchLlmRetryPolicy(llmConfig);
   const researchBudget = normalizeBudget(config.budget?.research, DEFAULT_PILOT_BUDGET.research);
   const solveBudget = normalizeBudget(config.budget?.solve, DEFAULT_PILOT_BUDGET.solve);
   const requireLandlock = !isOffline && (mode === 'pilot' || (mode === 'open-research' && !allowUnisolatedOpen));
@@ -2474,7 +2862,7 @@ export async function runResearchOrchestrator(
       stageDir: localStageDir,
       ledgerPath: join(localArtifactsRoot, 'SOURCE_LEDGER.jsonl'),
       pendingApprovalsPath: join(localArtifactsRoot, 'PENDING_APPROVALS.json'),
-      forbiddenTokens: [...sealedIds, ...(srcCfg.forbidden_tokens || [])],
+      forbiddenTokens: [...sealedIds, ...preBlindValIds, ...(srcCfg.forbidden_tokens || [])],
       fetchFn: srcCfg.fetchFn || globalThis.fetch,
     });
     effectiveSourceFn = action => sourceClient.handleAction(action);
@@ -2498,17 +2886,22 @@ export async function runResearchOrchestrator(
     }
   }
 
-  // 1) Research session on authorized dev case(s) ONLY
+  // 1) Research session on authorized dev case(s) ONLY (never blind_val or sealed!)
   const sourceLine = (!isOffline && (sourcesEnabled || typeof effectiveSourceFn === 'function'))
     ? `External source acquisition is ENABLED (providers: ${JSON.stringify(srcCfg.allowed_providers || ['arxiv', 'github', 'huggingface'])}, quota: max_requests=${researchBudget.max_source_requests}, max_bytes=${researchBudget.max_source_bytes}).`
     : 'External source acquisition is disabled for this session.';
-  const researchOpen = [
-    `Authorized development cases: ${JSON.stringify(devIds)}.`,
-    `Read \`source/PROJECT.md\` for the live project map, mounted directories, cross-turn helper imports, dynamic \`materialize_case\` branching, and minimal runnable example.`,
+  const corpusSummaries = readResearchCorpusSummaries(computeCfg, researchHistoryDir, { runSsh, shQuote });
+  const researchOpen = buildResearchOpeningPrompt({
+    devIds,
+    corpusPanoramaLine: corpusSummaries.panoramaLine,
+    corpusIndexLine: corpusSummaries.indexLine,
     sourceLine,
-    `Budget: max_turns=${researchBudget.max_turns}, max_candidates=${researchBudget.max_candidates}, max_controlled_steps=${researchBudget.max_controlled_steps}.`,
-    `Choose your own research question, windows, experiments, and artifacts. Explicitly submit reusable deliverables for cold-start Solvers/Researchers (\`lab.submit(include=[...], include_workbench=True/False, track="method_workbench")\`), evidenced negative findings (\`lab.submit(track="negative_finding", ...)\`), and/or local dev verification trajectories (\`lab.submit(cand, case_id=..., track="dev_candidate")\`).`,
-  ].join('\n');
+    researchBudget,
+    openResearchGoal: config.open_research_goal || '',
+    researchProtocol: config.research_protocol || '',
+    evalScope: config.eval_scope || config.scope || '',
+    blindValCount: Number(config.blind_val_count || preBlindValIds.length || 0),
+  });
 
   const researchOut = await runMultiTurnSession({
     sessionId: researchSessionId,
@@ -2677,6 +3070,7 @@ export async function runResearchOrchestrator(
       offline: isOffline,
       skipVisual: mode === 'dry-run' || Boolean(config.skip_visual),
       mechanismOnly: mode === 'dry-run' || isOffline,
+      solveVisualCheck: (mode === 'dry-run' || isOffline) ? false : (config.solve_visual_check ?? null),
       pauseOnIncompleteUsage: resolvePauseOnIncompleteUsage(mode, config, { scope: 'sealed_formal', offline: isOffline }),
       requireFreshEvalRoot: false,
       sessionIdPrefix: 'solve',
@@ -2779,6 +3173,8 @@ async function main() {
       'snapshot-id': { type: 'string' },
       'frozen-snapshot': { type: 'string' },
       'eval-id': { type: 'string' },
+      'solve-visual-check': { type: 'boolean' },
+      'solve-visual-max-checks': { type: 'string' },
       offline: { type: 'boolean', default: false },
     },
     strict: true,
@@ -2786,10 +3182,29 @@ async function main() {
   });
   if (!values.config) {
     throw new Error(
-      'Usage: node pi/research.mjs --config <LAB_CONFIG.json> --mode <dry-run|pilot|open-research|eval-snapshot> [--resume] [--wave-handoff] [--snapshot-id <ID>] [--frozen-snapshot <DIR>] [--eval-id <ID>] [--offline]',
+      'Usage: node pi/research.mjs --config <LAB_CONFIG.json> --mode <dry-run|pilot|open-research|eval-snapshot> [--resume] [--wave-handoff] [--snapshot-id <ID>] [--frozen-snapshot <DIR>] [--eval-id <ID>] [--solve-visual-check] [--solve-visual-max-checks <N>] [--offline]',
     );
   }
   const cfg = JSON.parse(readFileSync(resolve(String(values.config)), 'utf8'));
+  if (values['solve-visual-check'] !== undefined || values['solve-visual-max-checks'] !== undefined) {
+    const basePol = normalizeSolveVisualCheckPolicy(cfg.solve_visual_check);
+    const hasExplicitMax = values['solve-visual-max-checks'] !== undefined;
+    let maxChk = basePol.max_checks;
+    if (hasExplicitMax) {
+      const rawMaxStr = String(values['solve-visual-max-checks']).trim();
+      if (!rawMaxStr) {
+        throw new Error('Invalid --solve-visual-max-checks: empty value');
+      }
+      maxChk = Number(rawMaxStr);
+    } else if (values['solve-visual-check'] === true && maxChk <= 0) {
+      maxChk = DEFAULT_SOLVE_VISUAL_CHECK_POLICY.max_checks;
+    }
+    cfg.solve_visual_check = normalizeSolveVisualCheckPolicy({
+      ...basePol,
+      enabled: values['solve-visual-check'] !== undefined ? Boolean(values['solve-visual-check']) : true,
+      max_checks: maxChk,
+    });
+  }
   const out = await runResearchOrchestrator(cfg, {
     mode: String(values.mode || 'dry-run'),
     resume: Boolean(values.resume),

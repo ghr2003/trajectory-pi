@@ -139,8 +139,31 @@ def triangulate_convex_part(vertices):
     return vertices[used], remap[faces]
 
 
-def decompose(mesh_path, expected_sha256, module_root, parameters, output, *, omp_num_threads=None):
-    """No simulator, coordinate transform, scale change, fallback or retry."""
+def _filter_params_for_callable(fn, parameters):
+    sig = inspect.signature(fn)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if has_var_kw:
+        return dict(parameters)
+    accepted = {
+        k for k, p in sig.parameters.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {k: v for k, v in parameters.items() if k in accepted}
+
+
+def decompose(
+    mesh_path,
+    expected_sha256,
+    module_root,
+    parameters,
+    output,
+    *,
+    omp_num_threads=None,
+    exact_seam_weld=False,
+    direct_coacd_preprocess_mode=None,
+    direct_coacd_extra=None,
+):
+    """No simulator, coordinate transform, scale change, or silent fallback on default pass."""
     mesh_path, module_root, output = map(lambda p: Path(p).resolve(), (mesh_path, module_root, output))
     if sha(mesh_path) != expected_sha256:
         raise ValueError('Final collision input mesh changed')
@@ -155,6 +178,10 @@ def decompose(mesh_path, expected_sha256, module_root, parameters, output, *, om
                    omp_num_threads=resolved_omp,
                    physics_steps=0, gpu_jobs=0, source_mesh_changed=False,
                    part_geometry='convex_boundary_of_each_coacd_part_vertex_set')
+    if exact_seam_weld:
+        receipt['exact_seam_weld'] = True
+    if direct_coacd_preprocess_mode is not None:
+        receipt['direct_coacd_preprocess_mode'] = str(direct_coacd_preprocess_mode)
     try:
         sys.path.insert(0, str(module_root))
         from retargeting.pipeline.decompose_mesh import coacd_convex_decomp
@@ -177,10 +204,85 @@ def decompose(mesh_path, expected_sha256, module_root, parameters, output, *, om
             receipt['environment']['coacd_version'] = None
         defaults = {k: p.default for k, p in inspect.signature(coacd_convex_decomp).parameters.items()
                     if p.default is not inspect.Parameter.empty}
-        receipt['effective_parameters'] = dict(defaults, **parameters)
+        filtered_params = _filter_params_for_callable(coacd_convex_decomp, parameters)
+        receipt['effective_parameters'] = dict(defaults, **filtered_params)
         mesh = trimesh.load(mesh_path, force='mesh', process=False)
         receipt['input_bbox'] = np.asarray(mesh.bounds).tolist()
-        raw = coacd_convex_decomp(mesh, **parameters)
+
+        # Optional zero-displacement exact seam weld in memory only (disk OBJ untouched).
+        manifold_report = None
+        if exact_seam_weld or direct_coacd_preprocess_mode == 'off':
+            try:
+                from pass1.scene_adapter.collision_fidelity import exact_weld_and_validate_manifold
+            except ImportError:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from collision_fidelity import exact_weld_and_validate_manifold
+            welded_v, welded_f, manifold_report = exact_weld_and_validate_manifold(
+                np.asarray(mesh.vertices, dtype=np.float64),
+                np.asarray(mesh.faces, dtype=np.int64),
+            )
+            receipt['source_manifold_audit'] = manifold_report
+            if exact_seam_weld and manifold_report['welded']:
+                mesh = trimesh.Trimesh(vertices=welded_v, faces=welded_f, process=False)
+
+        raw = None
+        if direct_coacd_preprocess_mode == 'off':
+            # Strict watertight 2-manifold check before calling direct coacd.run_coacd(preprocess_mode='off');
+            # deterministic audited fallback to official coacd_convex_decomp on any failure or non-manifold mesh.
+            strict_ok = bool(manifold_report and manifold_report.get('strict_watertight_manifold'))
+            if strict_ok:
+                try:
+                    import coacd as _coacd_mod
+                    _coacd_mod.set_log_level('error')
+                    extra = dict(direct_coacd_extra or {})
+                    direct_kwargs = dict(
+                        threshold=float(parameters.get('threshold', defaults.get('threshold', 0.05))),
+                        max_convex_hull=int(parameters.get('max_convex_hull', defaults.get('max_convex_hull', 48))),
+                        max_ch_vertex=int(parameters.get('max_ch_vertex', defaults.get('max_ch_vertex', 256))),
+                        preprocess_mode='off',
+                        preprocess_resolution=int(parameters.get('preprocess_resolution', defaults.get('preprocess_resolution', 150))),
+                        resolution=int(extra.get('resolution', 2000)),
+                        mcts_nodes=int(extra.get('mcts_nodes', 20)),
+                        mcts_iterations=int(extra.get('mcts_iterations', 150)),
+                        mcts_max_depth=int(extra.get('mcts_max_depth', 3)),
+                        merge=True,
+                        decimate=False,
+                        seed=int(extra.get('seed', 1)),
+                    )
+                    direct_raw = _coacd_mod.run_coacd(
+                        _coacd_mod.Mesh(
+                            np.asarray(mesh.vertices, dtype=np.float64),
+                            np.asarray(mesh.faces, dtype=np.int32),
+                        ),
+                        **direct_kwargs,
+                    )
+                    if not direct_raw:
+                        raise ValueError('Empty direct CoACD preprocess_mode=off decomposition')
+                    # Validate every part produces a non-degenerate convex hull before accepting.
+                    for dv, df in direct_raw:
+                        dv_a, df_a = np.asarray(dv, dtype=np.float64), np.asarray(df, dtype=np.int64)
+                        if dv_a.ndim != 2 or dv_a.shape[1] != 3 or len(dv_a) < 4 or not np.isfinite(dv_a).all():
+                            raise ValueError('Degenerate direct CoACD part vertices')
+                        triangulate_convex_part(dv_a)
+                    raw = [(np.asarray(dv, dtype=np.float64), np.asarray(df, dtype=np.int64)) for dv, df in direct_raw]
+                    receipt['direct_coacd_attempt'] = dict(status='succeeded', kwargs=direct_kwargs)
+                    receipt['actual_backend'] = 'direct_coacd_preprocess_off'
+                except (ImportError, RuntimeError, ValueError, OSError) as exc:
+                    receipt['direct_coacd_attempt'] = dict(
+                        status='fallback_to_official',
+                        error=f'{type(exc).__name__}: {exc}',
+                    )
+                    raw = None
+            else:
+                receipt['direct_coacd_attempt'] = dict(
+                    status='skipped_not_strict_watertight_manifold',
+                    strict_watertight_manifold=False,
+                )
+
+        if raw is None:
+            raw = coacd_convex_decomp(mesh, **filtered_params)
+            if direct_coacd_preprocess_mode is not None:
+                receipt['actual_backend'] = 'official_coacd_convex_decomp'
         if not raw:
             raise ValueError('Empty official CoACD decomposition')
         bounds = []
@@ -224,10 +326,14 @@ def main():
     for name in ('mesh', 'mesh-sha256', 'module-root', 'parameters-json', 'output'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--omp-num-threads', type=int, default=None)
+    parser.add_argument('--exact-seam-weld', action='store_true', default=False)
+    parser.add_argument('--direct-coacd-preprocess-mode', choices=('off', 'auto'), default=None)
+    parser.add_argument('--direct-coacd-extra-json', default=None)
     args = parser.parse_args()
     parameters = json.loads(args.parameters_json)
     if not isinstance(parameters, dict):
         raise ValueError('CoACD parameters must be an object')
+    direct_extra = json.loads(args.direct_coacd_extra_json) if args.direct_coacd_extra_json else None
     if args.omp_num_threads is not None:
         _require_positive_int(args.omp_num_threads, '--omp-num-threads')
         os.environ['OMP_NUM_THREADS'] = str(args.omp_num_threads)
@@ -239,6 +345,9 @@ def main():
         parameters,
         args.output,
         omp_num_threads=args.omp_num_threads,
+        exact_seam_weld=bool(args.exact_seam_weld),
+        direct_coacd_preprocess_mode=args.direct_coacd_preprocess_mode,
+        direct_coacd_extra=direct_extra,
     )
     print(json.dumps(dict(status=result['status'], parts=result['part_count'], receipt=str(Path(args.output)/'RECEIPT.json'))))
 

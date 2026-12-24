@@ -2517,17 +2517,25 @@ def _set_objects_in_data(
     obj_free_qadrs: Sequence[int],
     obj_poses_t: np.ndarray | None,
     obj_valid_t: np.ndarray | None = None,
+    *,
+    passive_joint_qadrs: Sequence[int] | None = None,
+    passive_joint_positions_t: np.ndarray | None = None,
 ) -> None:
-    if obj_poses_t is None or len(obj_free_qadrs) == 0:
-        return
-    for oi, qadr in enumerate(obj_free_qadrs):
-        if qadr < 0 or oi >= len(obj_poses_t):
-            continue
-        if obj_valid_t is not None and not bool(obj_valid_t[oi]):
-            continue
-        pose = obj_poses_t[oi]
-        if np.isfinite(pose).all():
-            _set_free_qpos(data, qadr, pose)
+    if obj_poses_t is not None and len(obj_free_qadrs) > 0:
+        for oi, qadr in enumerate(obj_free_qadrs):
+            if qadr < 0 or oi >= len(obj_poses_t):
+                continue
+            if obj_valid_t is not None and not bool(obj_valid_t[oi]):
+                continue
+            pose = obj_poses_t[oi]
+            if np.isfinite(pose).all():
+                _set_free_qpos(data, qadr, pose)
+    if passive_joint_qadrs and passive_joint_positions_t is not None:
+        for pi, qadr in enumerate(passive_joint_qadrs):
+            if 0 <= int(qadr) < int(model.nq) and pi < len(passive_joint_positions_t):
+                qv = float(passive_joint_positions_t[pi])
+                if math.isfinite(qv):
+                    data.qpos[int(qadr)] = qv
 
 
 def _coacd_tip_witness(
@@ -5029,6 +5037,8 @@ def solve_bimanual_geometric_targets_28dof(
     global_sample_indices: Sequence[int] | np.ndarray | None = None,
     enable_startup_guard: bool = True,
     base_qpos: np.ndarray | None = None,
+    passive_joint_qadrs: Sequence[int] | None = None,
+    passive_joint_positions: np.ndarray | None = None,
     deadline_monotonic: float | None = None,
     config: ContactRetargetConfig | None = None,
 ) -> Retarget28DoFResult:
@@ -5055,6 +5065,38 @@ def solve_bimanual_geometric_targets_28dof(
         raise ValueError('hand_sides must be non-empty')
     if n_f <= 0:
         raise ValueError(f'n_frames must be >= 1, got {n_f}')
+
+    raw_pj_qadrs = tuple(passive_joint_qadrs or ())
+    if any(isinstance(q, (bool, np.bool_)) for q in raw_pj_qadrs):
+        raise ValueError('passive_joint_qadrs must contain integer qpos addresses, not bool')
+    pj_qadrs: tuple[int, ...] = tuple(int(q) for q in raw_pj_qadrs)
+    pj_pos_arr: np.ndarray | None = None
+    if pj_qadrs or passive_joint_positions is not None:
+        if not pj_qadrs or passive_joint_positions is None:
+            raise ValueError('passive_joint_qadrs and passive_joint_positions must both be provided together')
+        if isinstance(passive_joint_positions, (bool, np.bool_)):
+            raise ValueError('passive_joint_positions must contain finite numbers, not bool')
+        if isinstance(passive_joint_positions, (list, tuple)):
+            _stk = list(passive_joint_positions)
+            while _stk:
+                _it = _stk.pop()
+                if isinstance(_it, (bool, np.bool_)):
+                    raise ValueError('passive_joint_positions must contain finite numbers, not bool')
+                if isinstance(_it, (list, tuple)):
+                    _stk.extend(_it)
+        raw_pj_pos = np.asarray(passive_joint_positions)
+        if raw_pj_pos.dtype == np.bool_ or (
+            raw_pj_pos.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in raw_pj_pos.flat)
+        ):
+            raise ValueError('passive_joint_positions must contain finite numbers, not bool')
+        pj_pos_arr = np.asarray(raw_pj_pos, dtype=np.float64)
+        if pj_pos_arr.shape != (n_f, len(pj_qadrs)) or not bool(np.isfinite(pj_pos_arr).all()):
+            raise ValueError(
+                f'passive_joint_positions must be finite with shape ({n_f}, {len(pj_qadrs)}), got {pj_pos_arr.shape}'
+            )
+        for qadr in pj_qadrs:
+            if not (0 <= qadr < int(model.nq)):
+                raise ValueError(f'passive_joint_qadr {qadr} out of bounds for model.nq={int(model.nq)}')
 
     if hand_models is not None:
         h_models = list(hand_models)
@@ -5566,6 +5608,8 @@ def solve_bimanual_geometric_targets_28dof(
                     model, data, obj_free_qadrs,
                     None if obj_p is None else obj_p[t],
                     None if obj_v is None else obj_v[t],
+                    passive_joint_qadrs=pj_qadrs or None,
+                    passive_joint_positions_t=None if pj_pos_arr is None else pj_pos_arr[t],
                 )
                 _set_unselected_hands_in_data(t)
                 _set_locked_siblings_in_data(locked_siblings, t)
@@ -5762,6 +5806,8 @@ def solve_bimanual_geometric_targets_28dof(
                                 model, data, obj_free_qadrs,
                                 None if obj_p is None else obj_p[0],
                                 None if obj_v is None else obj_v[0],
+                                passive_joint_qadrs=pj_qadrs or None,
+                                passive_joint_positions_t=None if pj_pos_arr is None else pj_pos_arr[0],
                             )
                             _set_unselected_hands_in_data(0)
                             _set_locked_siblings_in_data(locked_siblings, 0)
@@ -5851,6 +5897,8 @@ def solve_bimanual_geometric_targets_28dof(
                                 model, data, obj_free_qadrs,
                                 None if obj_p is None else obj_p[1],
                                 None if obj_v is None else obj_v[1],
+                                passive_joint_qadrs=pj_qadrs or None,
+                                passive_joint_positions_t=None if pj_pos_arr is None else pj_pos_arr[1],
                             )
                             _set_unselected_hands_in_data(1)
                             _set_locked_siblings_in_data(locked_siblings, 1)
@@ -5873,6 +5921,8 @@ def solve_bimanual_geometric_targets_28dof(
                         model, data, obj_free_qadrs,
                         None if obj_p is None else obj_p[t],
                         None if obj_v is None else obj_v[t],
+                        passive_joint_qadrs=pj_qadrs or None,
+                        passive_joint_positions_t=None if pj_pos_arr is None else pj_pos_arr[t],
                     )
                     _set_unselected_hands_in_data(t)
                     _set_locked_siblings_in_data(locked_siblings, t)
@@ -5990,6 +6040,8 @@ def solve_bimanual_geometric_targets_28dof(
                     model, data, obj_free_qadrs,
                     None if obj_p is None else obj_p[t],
                     None if obj_v is None else obj_v[t],
+                    passive_joint_qadrs=pj_qadrs or None,
+                    passive_joint_positions_t=None if pj_pos_arr is None else pj_pos_arr[t],
                 )
                 _set_unselected_hands_in_data(t)
                 for hi, hm in enumerate(h_models):
@@ -6416,6 +6468,8 @@ def retarget_bimanual_scene_28dof(
     active_dof_mask: Mapping[str, np.ndarray] | Sequence[np.ndarray | None] | np.ndarray | None = None,
     allow_escape_multiseed: bool = True,
     base_qpos: np.ndarray | None = None,
+    passive_joint_qadrs: Sequence[int] | None = None,
+    passive_joint_positions: np.ndarray | None = None,
     deadline_monotonic: float | None = None,
     config: ContactRetargetConfig | None = None,
 ) -> Retarget28DoFResult:
@@ -6587,6 +6641,8 @@ def retarget_bimanual_scene_28dof(
         global_sample_indices=global_sample_indices,
         enable_startup_guard=enable_startup_guard,
         base_qpos=base_qpos,
+        passive_joint_qadrs=passive_joint_qadrs,
+        passive_joint_positions=passive_joint_positions,
         deadline_monotonic=deadline_monotonic,
         config=cfg,
     )

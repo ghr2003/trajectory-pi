@@ -421,14 +421,27 @@ def extract(root, row, candidate, scene, evaluation, *, backend, dense=_UNLOADED
                     units[metric] = unit
         if "condition_ids" in dense:
             for index, name in enumerate(dense["condition_ids"].tolist()):
-                if name.startswith(("coupling:", "surface:", "phase:")):
+                if name.startswith(("coupling:", "surface:", "phase:", "joint:")):
                     column = dense["condition_values"][:, index]
                     metrics[name] = column.tolist()
                     observed = np.isfinite(column) & dense["condition_known"][:, index]
                     if name.startswith("phase:"):
                         observed &= dense["condition_active"][:, index]
                     known[name] = observed.tolist()
-                    units[name] = "1" if name.startswith("coupling:") else "N"
+                    if name.startswith("coupling:"):
+                        units[name] = "1"
+                    elif name.startswith("joint:"):
+                        jname = name[len("joint:"):].rsplit(":", 1)[0] if ":" in name[len("joint:"):] else ""
+                        monitored_map = getattr(getattr(scene, "b", None), "monitored", None) or {}
+                        m_obj = getattr(scene, "m", None)
+                        if jname in monitored_map and m_obj is not None:
+                            import mujoco as _mj
+                            jid = int(monitored_map[jname])
+                            units[name] = "rad" if int(m_obj.jnt_type[jid]) == int(_mj.mjtJoint.mjJNT_HINGE) else "m"
+                        else:
+                            units[name] = "rad"
+                    else:
+                        units[name] = "N"
                 if name.startswith("surface:") and name.endswith(":load") and "condition_thresholds" in dense:
                     threshold = dense["condition_thresholds"][:, index]
                     if len(threshold) and np.isfinite(threshold[0]) and np.all(threshold == threshold[0]):
@@ -714,6 +727,81 @@ def extract(root, row, candidate, scene, evaluation, *, backend, dense=_UNLOADED
                 metrics[col_name] = fused_col[col_name]
                 known[col_name] = fused_col_k[col_name]
             units[col_name] = "N"
+
+        monitored_joints = getattr(getattr(scene, "b", None), "monitored", None) or {}
+        if monitored_joints and samples:
+            from core.sim.passive_joints import build_passive_joint_kinematics, extract_passive_joint_state
+
+            m_obj = getattr(scene, "m", None)
+            cap_map = getattr(scene, "capture_entities", None) or {}
+            c_contract = getattr(scene, "coupling_contract", None) or {}
+            c_arrays = getattr(scene, "coupling_arrays", None) or {}
+            contract_pnames = list(c_contract.get("passive_joint_names") or ())
+            ref_pq_arr = c_arrays.get("reference_passive_qpos")
+            ref_t_arr = c_arrays.get("reference_time_s")
+            has_ref_pq = (
+                bool(contract_pnames)
+                and ref_pq_arr is not None
+                and ref_t_arr is not None
+                and len(reference) == len(samples)
+            )
+            if has_ref_pq:
+                ref_pq_np = np.asarray(ref_pq_arr, dtype=np.float64)
+                ref_t_np = np.asarray(ref_t_arr, dtype=np.float64)
+                query_t_np = np.asarray(reference, dtype=np.float64)
+            else:
+                ref_pq_np = None
+                ref_t_np = None
+                query_t_np = None
+            for jname, jid in monitored_joints.items():
+                if m_obj is not None:
+                    kin = build_passive_joint_kinematics(m_obj, int(jid), cap_map)
+                    is_hinge = kin["joint_type"] == "hinge"
+                else:
+                    kin = {"joint_name": str(jname), "joint_type": "hinge"}
+                    is_hinge = True
+                pos_unit = "rad" if is_hinge else "m"
+                vel_unit = "rad/s" if is_hinge else "m/s"
+                p_vals, p_known, v_vals, v_known = [], [], [], []
+                prev_q = None
+                for s in samples:
+                    qv, vv = extract_passive_joint_state(s.get("observation"), kin, prev_q=prev_q)
+                    p_ok = math.isfinite(qv)
+                    v_ok = math.isfinite(vv)
+                    if p_ok:
+                        prev_q = qv
+                    p_vals.append(qv if p_ok else None)
+                    p_known.append(p_ok)
+                    v_vals.append(vv if v_ok else None)
+                    v_known.append(v_ok)
+                metrics[f"joint:{jname}:position"] = p_vals
+                known[f"joint:{jname}:position"] = p_known
+                units[f"joint:{jname}:position"] = pos_unit
+                metrics[f"joint:{jname}:velocity"] = v_vals
+                known[f"joint:{jname}:velocity"] = v_known
+                units[f"joint:{jname}:velocity"] = vel_unit
+                if (
+                    f"joint:{jname}:position_error" not in metrics
+                    and has_ref_pq
+                    and jname in contract_pnames
+                    and ref_pq_np is not None
+                    and ref_t_np is not None
+                    and query_t_np is not None
+                ):
+                    slot_p = contract_pnames.index(jname)
+                    if slot_p < ref_pq_np.shape[1]:
+                        ref_q_interp = np.interp(query_t_np, ref_t_np, ref_pq_np[:, slot_p])
+                        err_vals, err_known = [], []
+                        for p_v, p_ok, r_v in zip(p_vals, p_known, ref_q_interp):
+                            if p_ok and p_v is not None and math.isfinite(float(r_v)):
+                                err_vals.append(abs(float(p_v) - float(r_v)))
+                                err_known.append(True)
+                            else:
+                                err_vals.append(None)
+                                err_known.append(False)
+                        metrics[f"joint:{jname}:position_error"] = err_vals
+                        known[f"joint:{jname}:position_error"] = err_known
+                        units[f"joint:{jname}:position_error"] = pos_unit
 
     if dense is not None:
         estimated = dense.get("estimated_angular_velocity_world_rad_s")

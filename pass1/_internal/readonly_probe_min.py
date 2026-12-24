@@ -6659,7 +6659,7 @@ class SceneProbeContext:
             for g in range(int(model.ngeom)):
                 if int(g) not in geom_to_source and (int(model.geom_contype[g]) or int(model.geom_conaffinity[g])):
                     obid = int(model.geom_bodyid[g])
-                    if obid == 0 or (int(model.body_jntnum[obid]) == 0 and int(model.body_mocapid[obid]) < 0):
+                    if obid == 0 or (int(model.body_weldid[obid]) == 0 and int(model.body_mocapid[obid]) < 0):
                         geom_to_source[int(g)] = 'support'
 
             if entity is not None:

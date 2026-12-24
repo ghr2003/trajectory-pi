@@ -18,7 +18,9 @@ from harness.verifier import _FORBIDDEN_BLIND_FINGER_COUNT_RE, _FORBIDDEN_BLIND_
 from workbench.sandbox import (
     _FORBIDDEN_ATTR_CALLS,
     _FORBIDDEN_MODULE_ATTRS,
+    ALLOWED_EXTENSION_WORKBENCH_IMPORTS as _SANDBOX_ALLOWED_EXT_WB_IMPORTS,
     ALLOWED_IMPORTS as _SANDBOX_ALLOWED_IMPORTS,
+    ALLOWED_WORKBENCH_SUBMODULE_NAMES as _SANDBOX_ALLOWED_WB_SUBMODS,
     FORBIDDEN_DUNDERS,
     FORBIDDEN_FRAME_ATTRS,
     FORBIDDEN_FROM_IMPORT_NAMES,
@@ -33,6 +35,16 @@ from .isolation import assert_path_within
 # Mixed-duty/metering/judge files (context.py, candidate.py, native_eval.py, sandbox.py, telemetry.py, renderer.py) stay read-only.
 ALLOWED_WORKBENCH_FILES: frozenset[str] = frozenset({
     "workbench/_kin_comotion.py",
+    "workbench/_kin_contact_ik.py",
+    "workbench/_kin_contact_bridge.py",
+    "workbench/_kin_span_compiler.py",
+    "workbench/_kin_articulated.py",
+    "workbench/_kin_articulated_core.py",
+    "workbench/_kin_articulated_drive.py",
+    "workbench/_kin_articulated_inspect.py",
+    "workbench/_kin_axial_gait.py",
+    "workbench/_kin_polish.py",
+    "workbench/_kin_ilc.py",
     "workbench/kin_api.py",
     "workbench/kinematics_math.py",
     "workbench/_stability_diag.py",
@@ -40,18 +52,8 @@ ALLOWED_WORKBENCH_FILES: frozenset[str] = frozenset({
     "workbench/contact_diff.py",
 })
 ALLOWED_NEW_WORKBENCH_PREFIX = "workbench/_research_"
-# Explicit whitelist of same-package relative imports allowed inside editable workbench/*.py modules.
-_ALLOWED_WB_REL_MODULES: frozenset[str] = frozenset({
-    "",
-    "candidate",
-    "kinematics_math",
-    "kin_api",
-    "_kin_comotion",
-    "_kin_hand_geom",
-    "_stability_diag",
-    "_meta_cards",
-    "contact_diff",
-})
+# Explicit whitelist of same-package relative imports allowed inside editable workbench/*.py modules (SSOT from workbench.sandbox).
+_ALLOWED_WB_REL_MODULES: frozenset[str] = frozenset({""} | set(_SANDBOX_ALLOWED_WB_SUBMODS))
 _BLOCKED_WB_REL_SYMBOLS: frozenset[str] = frozenset({
     "native_eval",
     "sandbox",
@@ -71,35 +73,54 @@ _ALLOWED_WORKBENCH_PRIVATE_HELPERS: frozenset[str] = frozenset({
     "_command_times",
     "_copy_mutable_dense",
     "_default_hand_names",
+    "_load_observed_rollout_states",
     "_resolve_mocap_slot",
     "_window_ramp_weights",
     "_as_iterable",
     "_first_nonempty",
 })
-# Strict import whitelist for audited workbench & desk Python modules (bare 'workbench' and 'types' excluded!).
+# Strict import whitelist for audited workbench & desk Python modules (bare 'workbench' and 'types' excluded; SSOT from workbench.sandbox).
 ALLOWED_RESEARCH_IMPORTS: frozenset[str] = frozenset(
     set(_SANDBOX_ALLOWED_IMPORTS)
-    | {
-        "__future__",
-        "workbench.candidate",
-        "workbench.kinematics_math",
-        "workbench.kin_api",
-        "workbench._kin_comotion",
-        "workbench._kin_hand_geom",
-        "workbench._stability_diag",
-        "workbench._meta_cards",
-        "workbench.contact_diff",
-        "hardware.arm_hand_kinematics",
-    }
+    | {"__future__"}
+    | set(_SANDBOX_ALLOWED_EXT_WB_IMPORTS)
 )
 _INPLACE_MUTATION_METHODS: frozenset[str] = frozenset({
     "fill",
     "put",
     "itemset",
+    "setfield",
     "resize",
     "sort",
     "partition",
     "byteswap",
+})
+# Strictly read-only MuJoCo query functions permitted to receive ctx.data (or an alias).
+# Every other mujoco.mj_* function (mj_resetData*, mj_setState, mj_forward, ...) mutates its
+# MjData argument in-place and is flagged when passed ctx.data directly.
+_READONLY_MUJOCO_DATA_FUNCS: frozenset[str] = frozenset({
+    "mj_stateSize",
+    "mj_getState",
+    "mj_contactForce",
+    "mj_geomDistance",
+    "mj_jac",
+    "mj_jacBody",
+    "mj_jacBodyCom",
+    "mj_jacGeom",
+    "mj_jacSite",
+    "mj_jacSubtreeCom",
+    "mj_jacPointAxis",
+    "mj_name2id",
+    "mj_id2name",
+    "mj_version",
+})
+_INPLACE_NUMPY_FUNCS: frozenset[str] = frozenset({
+    "copyto",
+    "place",
+    "put",
+    "putmask",
+    "put_along_axis",
+    "fill_diagonal",
 })
 FORBIDDEN_RESEARCH_SYMBOLS: frozenset[str] = frozenset({
     "mj_step",
@@ -287,7 +308,11 @@ def _collect_ast_violation_items(
         # Catch ctx.data, c.data, self._ctx.data, and any <var>.data.<field> (P1-7)!
         return expr_src.endswith(".data") or ".data." in expr_src
 
-    # Fixed-point alias propagation for any <var>.data (catches d = c.data; d2 = d; q = d2.qpos; ...)
+    def _unparse(n: ast.AST) -> str:
+        return ast.unparse(n) if hasattr(ast, "unparse") else ""
+
+    # Simple fixed-point alias propagation for obvious footguns (`d = ctx.data; d2 = d; q = d2.qpos`);
+    # architectural isolation itself is guaranteed by WorkbenchContext's double-buffered `_data` / `_public_data`.
     ctx_data_aliases: set[str] = set()
     changed = True
     while changed:
@@ -295,7 +320,7 @@ def _collect_ast_violation_items(
         for node in ast.walk(tree):
             if not isinstance(node, ast.Assign):
                 continue
-            val_src = ast.unparse(node.value) if hasattr(ast, "unparse") else ""
+            val_src = _unparse(node.value)
             is_ctx_data_ref = (
                 _is_data_root_expr(val_src)
                 or any(val_src == al or val_src.startswith(f"{al}.") or val_src.startswith(f"{al}[") for al in ctx_data_aliases)
@@ -310,9 +335,6 @@ def _collect_ast_violation_items(
         if _is_data_root_expr(expr_src):
             return True
         return any(expr_src == al or expr_src.startswith(f"{al}.") or expr_src.startswith(f"{al}[") for al in ctx_data_aliases)
-
-    def _unparse(n: ast.AST) -> str:
-        return ast.unparse(n) if hasattr(ast, "unparse") else ""
 
     # Detect any local rebinding of `lab` inside desk scripts so `lab.open(...)` exemption cannot be abused via aliasing.
     lab_rebound = False
@@ -440,14 +462,38 @@ def _collect_ast_violation_items(
                     f"forbidden_name|{nid}|{expr_sig}",
                     f"forbidden_name:{rel_posix}:{node.lineno}:{nid}",
                 ))
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in _INPLACE_MUTATION_METHODS:
+        elif isinstance(node, ast.Call):
+            fn_name = (
+                str(node.func.attr) if isinstance(node.func, ast.Attribute)
+                else (str(node.func.id) if isinstance(node.func, ast.Name) else "")
+            )
+            if isinstance(node.func, ast.Attribute) and fn_name in _INPLACE_MUTATION_METHODS:
                 recv_src = _unparse(node.func.value)
                 if _targets_ctx_data(recv_src):
                     items.append((
-                        f"mutates_ctx_data_method|{recv_src}.{node.func.attr}|{_unparse(node)}",
-                        f"mutates_ctx_data_method:{rel_posix}:{node.lineno}:{recv_src}.{node.func.attr}",
+                        f"mutates_ctx_data_method|{recv_src}.{fn_name}|{_unparse(node)}",
+                        f"mutates_ctx_data_method:{rel_posix}:{node.lineno}:{recv_src}.{fn_name}",
                     ))
+            arg_srcs = [_unparse(a) for a in node.args] + [_unparse(kw.value) for kw in node.keywords]
+            hits_data = [s for s in arg_srcs if _targets_ctx_data(s)]
+            if hits_data:
+                if fn_name.startswith("mj_") and fn_name not in _READONLY_MUJOCO_DATA_FUNCS:
+                    items.append((
+                        f"mutates_ctx_data_call|{fn_name}|{hits_data[0]}|{_unparse(node)}",
+                        f"mutates_ctx_data_call:{rel_posix}:{node.lineno}:{fn_name}({hits_data[0]})",
+                    ))
+                elif fn_name in _INPLACE_NUMPY_FUNCS:
+                    items.append((
+                        f"mutates_ctx_data_call|{fn_name}|{hits_data[0]}|{_unparse(node)}",
+                        f"mutates_ctx_data_call:{rel_posix}:{node.lineno}:{fn_name}({hits_data[0]})",
+                    ))
+                else:
+                    for kw in node.keywords:
+                        if kw.arg == "out" and _targets_ctx_data(_unparse(kw.value)):
+                            items.append((
+                                f"mutates_ctx_data_out|{fn_name}|{_unparse(kw.value)}|{_unparse(node)}",
+                                f"mutates_ctx_data_out:{rel_posix}:{node.lineno}:{fn_name}(out={_unparse(kw.value)})",
+                            ))
         elif isinstance(node, (ast.Assign, ast.AugAssign, ast.Delete)):
             targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target]
             for tgt in targets:
@@ -474,6 +520,7 @@ def _audit_python_ast_and_vocab(
     check_full_vocab: bool = False,
     tier: str = "workbench",
     allowed_desk_modules: frozenset[str] = frozenset(),
+    check_redline_hardcodes: bool = True,
 ) -> dict[str, Any]:
     """Tiered static AST & risk-advisory audit for ``worktree/workbench/`` (strict white-box) vs ``desk/*.py``."""
     violations: list[str] = []
@@ -544,6 +591,19 @@ def _audit_python_ast_and_vocab(
     base_vals = {float(x["value"]) for x in _extract_numeric_literals(base_text)} if base_text.strip() else set()
     new_nums = [x for x in _extract_numeric_literals(source_text) if float(x["value"]) not in base_vals]
 
+    if check_redline_hardcodes:
+        hw_hits = _scan_hardware_anatomy_hardcodes(rel_posix, source_text)
+        if hw_hits:
+            base_hw_tokens = (
+                {h.split(":", 3)[-1] for h in _scan_hardware_anatomy_hardcodes(rel_posix, base_text)}
+                if base_text.strip()
+                else set()
+            )
+            for hw_hit in hw_hits:
+                if hw_hit.split(":", 3)[-1] not in base_hw_tokens:
+                    # Red-line #1 enforced symmetrically as a hard violation on BOTH workbench/ and delivered desk/*.py!
+                    violations.append(hw_hit)
+
     return {
         "ok": len(violations) == 0,
         "violations": violations,
@@ -577,8 +637,14 @@ def audit_desk_python_file(
     source_text: str,
     *,
     allowed_desk_modules: frozenset[str] = frozenset(),
+    check_redline_hardcodes: bool = True,
 ) -> dict[str, Any]:
-    """Run desk-tier security AST audit (allows metered eval_native & private mj_step; blocks OS/escape)."""
+    """Run desk-tier security AST audit (allows metered eval_native & private mj_step; blocks OS/escape).
+
+    ``check_redline_hardcodes=True`` (default) enforces Red-Line #1 hardware/anatomy hardcode blocking
+    for all research/freeze/delivered modules; ephemeral solver-authored scratch modules in ``solve``
+    mode pass ``check_redline_hardcodes=False`` while keeping 100% of security/escape AST checks active.
+    """
     return _audit_python_ast_and_vocab(
         rel_posix,
         source_text,
@@ -587,6 +653,7 @@ def audit_desk_python_file(
         check_full_vocab=False,
         tier="desk",
         allowed_desk_modules=allowed_desk_modules,
+        check_redline_hardcodes=check_redline_hardcodes,
     )
 
 
@@ -625,10 +692,524 @@ _HARDCODE_INDEX_RE = re.compile(
     r"|\b[A-Z]\d{2}_\d{4}_\d{5}\b"
     r"|\b[A-Z]\d{5}\b)"
 )
+# Red-line #1 hardware/anatomy hardcoding detector: catches robot-specific actuator/phalanx tokens,
+# robot-hand brand strings, and hardcoded multi-digit / multi-phalanx anatomical collections via AST
+# (case-insensitive, folds string concat / f-strings / str.join / %-format / local const bindings,
+# zero false positives on generic physics tokens like `force_dip`, `z_dip`, `data_pip`).
+_HARDCODE_ACTUATOR_TOKEN_RE = re.compile(
+    r"(?:(?:^|[^a-z0-9])(?:cmc[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|mcp[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|pip[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|dip[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|ip[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|(?:thumb|index|middle|ring|pinky|little)[_-](?:cmc|mcp|pip|dip|ip)"
+    r"|(?:distal|prox|proximal|medial|inter|phalanx|finger)[_-](?:dip|pip|mcp|cmc)"
+    r"|sharpa|allegro|shadow[_-]?hand|inspire[_-]?hand|leap[_-]?hand|xhand"
+    r"|ability[_-]?hand|dex[_-]?hand|barrett[_-]?hand|schunk[_-]?svh|qb[_-]?hand)(?:[^a-z0-9]|$)"
+    r"|^(?:dip|pip|cmc|mcp|cmc_aa|cmc_fe|mcp_aa|mcp_fe|ip_fe)$)",
+    re.IGNORECASE,
+)
+_HARDCODE_ACTUATOR_IDENT_RE = re.compile(
+    r"(?:(?:^|[^a-z0-9])(?:cmc[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|mcp[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|pip[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|dip[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|ip[_-](?:aa|fe|flex|abd|joint|j\d+)"
+    r"|(?:thumb|index|middle|ring|pinky|little)[_-](?:cmc|mcp|pip|dip|ip)"
+    r"|(?:distal|prox|proximal|medial|inter|phalanx|finger)[_-](?:dip|pip|mcp|cmc)"
+    r"|sharpa|allegro|shadow[_-]?hand|inspire[_-]?hand|leap[_-]?hand|xhand"
+    r"|ability[_-]?hand|dex[_-]?hand|barrett[_-]?hand|schunk[_-]?svh|qb[_-]?hand)(?:[^a-z0-9]|$)"
+    r"|^(?:cmc_aa|cmc_fe|mcp_aa|mcp_fe|ip_fe)$)",
+    re.IGNORECASE,
+)
+_ANATOMY_DIGIT_NAMES: frozenset[str] = frozenset({"thumb", "index", "middle", "ring", "pinky"})
+_ANATOMY_STRICT_DIGITS: frozenset[str] = frozenset({"thumb", "pinky"})
+_ANATOMY_PHALANX_NAMES: frozenset[str] = frozenset({"cmc", "mcp", "pip", "dip", "ip"})
+_ANATOMY_STRICT_PHALANGES: frozenset[str] = frozenset({"cmc", "mcp"})
+_JOINT_AXIS_SUFFIX_TOKENS: frozenset[str] = frozenset({
+    "aa", "fe", "pip", "dip", "mcp", "cmc", "ip",
+    "_aa", "_fe", "-aa", "-fe", "_pip", "_dip", "_mcp", "_cmc", "_ip",
+    "-pip", "-dip", "-mcp", "-cmc", "-ip",
+})
+_JOINT_AXIS_SUFFIX_UPPER_EXACT: frozenset[str] = frozenset({
+    "AA", "FE", "PIP", "DIP", "MCP", "CMC", "IP",
+    "_AA", "_FE", "-AA", "-FE", "_PIP", "_DIP", "_MCP", "_CMC", "_IP",
+    "-PIP", "-DIP", "-MCP", "-CMC", "-IP",
+})
+_JOINT_AXIS_SUFFIX_LOWER_PREFIXED: frozenset[str] = frozenset({
+    "pip", "dip", "mcp", "cmc",
+    "_aa", "_fe", "-aa", "-fe", "_pip", "_dip", "_mcp", "_cmc", "_ip",
+    "-pip", "-dip", "-mcp", "-cmc", "-ip",
+})
+_ANATOMY_QUALIFIER_TOKENS: frozenset[str] = frozenset({
+    "thumb", "index", "middle", "ring", "pinky", "little",
+    "finger", "digit", "phalanx", "knuckle",
+    "distal", "prox", "proximal", "medial", "inter",
+    "cmc", "mcp", "pip", "dip", "ip",
+    "tip", "pad", "joint", "fe", "aa", "flex", "abd",
+    "hand", "left", "right", "lh", "rh",
+})
+_PROSE_STOPWORDS: frozenset[str] = frozenset({"the", "and", "for", "with", "from", "that", "this", "into", "onto", "of", "is", "are", "to", "in"})
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _fold_const_int_expr(node: ast.AST | None) -> int | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        val = _fold_const_int_expr(node.operand)
+        if val is None:
+            return None
+        return -val if isinstance(node.op, ast.USub) else val
+    return None
+
+
+def _fold_const_str_expr(node: ast.AST, const_env: Mapping[str, str] | None = None) -> str | None:
+    """Fold constant str/bytes literals, ``+`` concat, ``f-strings``, ``sep.join([...])``, ``%`` format, slices, and local const names."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value
+        if isinstance(node.value, (bytes, bytearray)):
+            try:
+                return bytes(node.value).decode("utf-8", errors="ignore")
+            except Exception:
+                return None
+    if isinstance(node, ast.Name) and const_env is not None and node.id in const_env:
+        return const_env[node.id]
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        base_s = _fold_const_str_expr(node.value, const_env)
+        if base_s is not None:
+            lo = _fold_const_int_expr(node.slice.lower)
+            hi = _fold_const_int_expr(node.slice.upper)
+            st = _fold_const_int_expr(node.slice.step)
+            if (node.slice.lower is None or lo is not None) and (node.slice.upper is None or hi is not None) and (node.slice.step is None or st is not None):
+                if st != 0:
+                    try:
+                        return base_s[lo:hi:st]
+                    except Exception:
+                        return None
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _fold_const_str_expr(node.left, const_env)
+        right = _fold_const_str_expr(node.right, const_env)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        fmt = _fold_const_str_expr(node.left, const_env)
+        if fmt is None:
+            return None
+        if isinstance(node.right, ast.Tuple):
+            vals = [_fold_const_str_expr(e, const_env) for e in node.right.elts]
+            if all(v is not None for v in vals):
+                try:
+                    return fmt % tuple(vals)
+                except Exception:
+                    return None
+        else:
+            rv = _fold_const_str_expr(node.right, const_env)
+            if rv is not None:
+                try:
+                    return fmt % rv
+                except Exception:
+                    return None
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                fv = _fold_const_str_expr(v.value, const_env)
+                parts.append(fv if fv is not None else "_")
+            else:
+                parts.append("_")
+        return "".join(parts)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "format"
+    ):
+        fmt_s = _fold_const_str_expr(node.func.value, const_env)
+        if fmt_s is not None:
+            f_args = [_fold_const_str_expr(a, const_env) for a in node.args]
+            f_kw: dict[str, str] = {}
+            kw_ok = True
+            for kw in node.keywords:
+                if kw.arg is None:
+                    kw_ok = False
+                    break
+                kv = _fold_const_str_expr(kw.value, const_env)
+                if kv is None:
+                    kw_ok = False
+                    break
+                f_kw[kw.arg] = kv
+            if kw_ok and all(a is not None for a in f_args):
+                try:
+                    return fmt_s.format(*f_args, **f_kw)
+                except Exception:
+                    return None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "join"
+        and len(node.args) == 1
+    ):
+        sep = _fold_const_str_expr(node.func.value, const_env)
+        if sep is not None:
+            arg0 = node.args[0]
+            if isinstance(arg0, (ast.List, ast.Tuple)):
+                items_s = [_fold_const_str_expr(e, const_env) for e in arg0.elts]
+                if items_s and all(s is not None for s in items_s):
+                    return sep.join(s for s in items_s if s is not None)
+            elif (
+                isinstance(arg0, ast.Call)
+                and isinstance(arg0.func, ast.Name)
+                and arg0.func.id == "reversed"
+                and len(arg0.args) == 1
+            ):
+                rev_arg = arg0.args[0]
+                if isinstance(rev_arg, (ast.List, ast.Tuple)):
+                    items_s = [_fold_const_str_expr(e, const_env) for e in reversed(rev_arg.elts)]
+                    if items_s and all(s is not None for s in items_s):
+                        return sep.join(s for s in items_s if s is not None)
+                else:
+                    rev_s = _fold_const_str_expr(rev_arg, const_env)
+                    if rev_s is not None:
+                        return sep.join(reversed(rev_s))
+    return None
+
+
+def _extract_token_set(strings: Sequence[str]) -> set[str]:
+    toks: set[str] = set()
+    for s in strings:
+        for tok in _TOKEN_SPLIT_RE.split(s.lower()):
+            if tok:
+                toks.add(tok)
+    return toks
+
+
+def _extract_anatomical_collection_tokens(strings: Sequence[str]) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(digit_hits, qualified_digit_hits, phalanx_hits)`` suppressing benign physics/CS compounds.
+
+    Examples:
+      - ``{'force_dip': 0.1, 'data_pip': 0.2}`` -> ``(set(), set(), set())``
+      - ``{'middle_index': 3, 'ring_buffer': 16}`` -> ``(set(), set(), set())``
+      - ``['index', 'middle']`` -> ``({'index', 'middle'}, set(), set())`` (below 3-digit threshold)
+      - ``('index_distal', 'middle_distal')`` -> ``({'index', 'middle'}, {'index', 'middle'}, set())`` (caught!)
+      - ``('pip', 'dip')`` -> ``(set(), set(), {'pip', 'dip'})`` (caught!)
+    """
+    digit_hits: set[str] = set()
+    qualified_digit_hits: set[str] = set()
+    phalanx_hits: set[str] = set()
+    for raw_s in strings:
+        toks = [t for t in _TOKEN_SPLIT_RE.split(raw_s.lower()) if t]
+        if not toks:
+            continue
+        tok_set = set(toks)
+        is_single = len(toks) == 1
+        # Phalanx classification: bare exact token or cmc/mcp or compound with anatomical qualifier
+        for ph in tok_set & _ANATOMY_PHALANX_NAMES:
+            other_toks = tok_set - {ph}
+            if is_single or ph in _ANATOMY_STRICT_PHALANGES or bool(other_toks & _ANATOMY_QUALIFIER_TOKENS):
+                phalanx_hits.add(ph)
+        # Digit classification: strict digits (thumb/pinky), bare single token, or compound with anatomical qualifier
+        for dg in tok_set & _ANATOMY_DIGIT_NAMES:
+            other_toks = tok_set - {dg}
+            other_qual = other_toks - _ANATOMY_DIGIT_NAMES
+            if dg in _ANATOMY_STRICT_DIGITS:
+                digit_hits.add(dg)
+                if not is_single and bool(other_qual & _ANATOMY_QUALIFIER_TOKENS):
+                    qualified_digit_hits.add(dg)
+            elif is_single:
+                digit_hits.add(dg)
+            elif bool(other_qual & _ANATOMY_QUALIFIER_TOKENS):
+                digit_hits.add(dg)
+                qualified_digit_hits.add(dg)
+    return digit_hits, qualified_digit_hits, phalanx_hits
+
+
+def _scan_hardware_anatomy_hardcodes(rel_path: str, source_text: str) -> list[str]:
+    """Scan Python AST for hardware-specific actuator names, brand tokens, or hardcoded anatomical collections."""
+    hits: list[str] = []
+    seen: set[str] = set()
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return hits
+
+    # Collect docstring Constant nodes to avoid flagging English prose in docstrings.
+    docstring_nodes: set[int] = set()
+    for n_doc in ast.walk(tree):
+        if isinstance(n_doc, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if n_doc.body and isinstance(n_doc.body[0], ast.Expr) and isinstance(n_doc.body[0].value, ast.Constant) and isinstance(n_doc.body[0].value.value, str):
+                docstring_nodes.add(id(n_doc.body[0].value))
+
+    # Statement-order local constant string & string-sequence binding tables (handles Assign, AnnAssign, `s += '_mcp'`, `SUFS = ('AA', 'FE')`).
+    const_env: dict[str, str] = {}
+    const_env_lines: dict[str, int] = {}
+    const_seq_env: dict[str, tuple[str, ...]] = {}
+
+    def _extract_const_str_seq(expr: ast.AST) -> list[str] | None:
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            items: list[str] = []
+            for el in expr.elts:
+                fv = _fold_const_str_expr(el, const_env)
+                if fv is not None:
+                    items.append(fv)
+            return items
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in ("tuple", "list", "set", "frozenset")
+            and len(expr.args) == 1
+        ):
+            return _extract_const_str_seq(expr.args[0])
+        if isinstance(expr, ast.Name) and expr.id in const_seq_env:
+            return list(const_seq_env[expr.id])
+        return None
+
+    def _collect_consts_stmt_order(node: ast.AST) -> None:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            tgt0 = node.targets[0]
+            if isinstance(tgt0, ast.Name):
+                fv = _fold_const_str_expr(node.value, const_env)
+                if fv is not None:
+                    const_env[tgt0.id] = fv
+                    const_env_lines[tgt0.id] = int(getattr(node, "lineno", 1))
+                else:
+                    seq_v = _extract_const_str_seq(node.value)
+                    if seq_v:
+                        const_seq_env[tgt0.id] = tuple(seq_v)
+            elif (
+                isinstance(tgt0, (ast.Tuple, ast.List))
+                and isinstance(node.value, (ast.Tuple, ast.List))
+                and len(tgt0.elts) == len(node.value.elts)
+            ):
+                for lhs_e, rhs_e in zip(tgt0.elts, node.value.elts):
+                    if isinstance(lhs_e, ast.Name):
+                        fv = _fold_const_str_expr(rhs_e, const_env)
+                        if fv is not None:
+                            const_env[lhs_e.id] = fv
+                            const_env_lines[lhs_e.id] = int(getattr(node, "lineno", 1))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None and isinstance(node.target, ast.Name):
+            fv = _fold_const_str_expr(node.value, const_env)
+            if fv is not None:
+                const_env[node.target.id] = fv
+                const_env_lines[node.target.id] = int(getattr(node, "lineno", 1))
+            else:
+                seq_v = _extract_const_str_seq(node.value)
+                if seq_v:
+                    const_seq_env[node.target.id] = tuple(seq_v)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) and isinstance(node.target, ast.Name):
+            if node.target.id in const_env:
+                fv = _fold_const_str_expr(node.value, const_env)
+                if fv is not None:
+                    const_env[node.target.id] = const_env[node.target.id] + fv
+                    const_env_lines[node.target.id] = int(getattr(node, "lineno", 1))
+        for ch in ast.iter_child_nodes(node):
+            _collect_consts_stmt_order(ch)
+
+    _collect_consts_stmt_order(tree)
+
+    def _add(lineno: int, tok: str) -> bool:
+        key = f"{rel_path}:{tok}"
+        if key not in seen:
+            seen.add(key)
+            hits.append(f"hardware_anatomy_hardcode:{rel_path}:L{lineno}:{tok}")
+        return len(hits) >= 12
+
+    def _check_collection_strings(lineno: int, raw_strings: Sequence[str], *, strict_min_digits: int = 3) -> bool:
+        if len(raw_strings) < 2:
+            return False
+        digit_hits, qualified_digit_hits, phalanx_hits = _extract_anatomical_collection_tokens(raw_strings)
+        matched_digits = sorted(digit_hits)
+        if (
+            len(matched_digits) >= strict_min_digits
+            or len(qualified_digit_hits) >= 2
+            or (len(matched_digits) >= 2 and bool(digit_hits & _ANATOMY_STRICT_DIGITS))
+        ):
+            if _add(lineno, f"digits({','.join(matched_digits)})"):
+                return True
+        matched_ph = sorted(phalanx_hits)
+        if len(matched_ph) >= 2:
+            if _add(lineno, f"phalanges({','.join(matched_ph)})"):
+                return True
+        # Catch collections of >=2 joint-axis suffix tokens (e.g. ('AA', 'FE'), {'_AA', '_FE'}, ('PIP', 'DIP'))
+        norm_sufs: set[str] = set()
+        for rs in raw_strings:
+            st_s = rs.strip()
+            low_s = st_s.lower()
+            if st_s in _JOINT_AXIS_SUFFIX_UPPER_EXACT or low_s in _JOINT_AXIS_SUFFIX_LOWER_PREFIXED:
+                norm_sufs.add(low_s.lstrip("_-"))
+        if len(norm_sufs) >= 2:
+            if _add(lineno, f"joint_suffixes({','.join(sorted(norm_sufs))})"):
+                return True
+        return False
+
+    def _check_single_string_multi_anatomy(lineno: int, text: str) -> bool:
+        has_ws = any(ch.isspace() for ch in text)
+        all_toks = [t for t in _TOKEN_SPLIT_RE.split(text.lower()) if t]
+        if not all_toks or len(all_toks) > 12:
+            return False
+        tok_set = set(all_toks)
+        # Apply English prose stopword exemption ONLY to genuine multi-word prose containing whitespace
+        # (never to identifier-like tokens such as 'is_thumb' or 'the_thumb').
+        if has_ws and (tok_set & _PROSE_STOPWORDS):
+            return False
+        # Catch standalone strict anatomical digit identifiers (e.g. 'thumb', 'pinky', 'is_thumb', 'r_hand_distal_pad_thumb')
+        strict_single = sorted(tok_set & _ANATOMY_STRICT_DIGITS)
+        if strict_single and ((not has_ws) or len(all_toks) <= 4):
+            if _add(lineno, f"strict_digit({','.join(strict_single)})"):
+                return True
+        if len(all_toks) < 2:
+            return False
+        matched_digits = sorted(tok_set & _ANATOMY_DIGIT_NAMES)
+        if len(matched_digits) >= 3 or (
+            len(matched_digits) >= 2 and bool(tok_set & _ANATOMY_STRICT_DIGITS) and len(all_toks) <= 8
+        ):
+            if _add(lineno, f"digits({','.join(matched_digits)})"):
+                return True
+        matched_ph = sorted(tok_set & _ANATOMY_PHALANX_NAMES)
+        if len(matched_ph) >= 2 and len(all_toks) <= 8:
+            if _add(lineno, f"phalanges({','.join(matched_ph)})"):
+                return True
+        return False
+
+    # Check folded local constant bindings (e.g. `s = 'thumb'; s += '_mcp'` even if never referenced later).
+    for _cname, cval in const_env.items():
+        v_cs = cval.strip()
+        if v_cs:
+            c_ln = const_env_lines.get(_cname, 1)
+            if _HARDCODE_ACTUATOR_TOKEN_RE.search(v_cs):
+                if _add(c_ln, repr(v_cs[:64])):
+                    return hits
+            if _check_single_string_multi_anatomy(c_ln, v_cs):
+                return hits
+
+    # Accumulate constant string subscript keys per container variable (catches `d['thumb']=0; d['index']=1; d['middle']=2`).
+    sub_keys_by_var: dict[str, list[tuple[int, str]]] = {}
+
+    for node in ast.walk(tree):
+        lineno = int(getattr(node, "lineno", 1))
+        if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
+            if id(node) in docstring_nodes:
+                continue
+            val = _fold_const_str_expr(node, const_env)
+            if val is not None:
+                v_s = val.strip()
+                if v_s:
+                    if _HARDCODE_ACTUATOR_TOKEN_RE.search(v_s):
+                        if _add(lineno, repr(v_s[:64])):
+                            return hits
+                    if _check_single_string_multi_anatomy(lineno, v_s):
+                        return hits
+        if isinstance(node, ast.Name):
+            if _HARDCODE_ACTUATOR_IDENT_RE.search(node.id):
+                if _add(lineno, f"ident({node.id[:64]})"):
+                    return hits
+        elif isinstance(node, ast.arg):
+            if _HARDCODE_ACTUATOR_IDENT_RE.search(node.arg):
+                if _add(lineno, f"ident({node.arg[:64]})"):
+                    return hits
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if _HARDCODE_ACTUATOR_IDENT_RE.search(node.name):
+                if _add(lineno, f"ident({node.name[:64]})"):
+                    return hits
+        elif isinstance(node, ast.Attribute):
+            if _HARDCODE_ACTUATOR_IDENT_RE.search(node.attr):
+                if _add(lineno, f"ident({node.attr[:64]})"):
+                    return hits
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            str_elems = [s for e in node.elts if (s := _fold_const_str_expr(e, const_env)) is not None]
+            if _check_collection_strings(lineno, str_elems):
+                return hits
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("endswith", "startswith")
+            and len(node.args) >= 1
+        ):
+            # Catch joint-axis naming suffix/prefix filters like `.endswith('AA')`, `str.endswith(n, 'AA')`,
+            # `.endswith(SUFS)`, `.endswith(tuple(['AA', 'FE']))`, `.endswith(('PIP','DIP'))`
+            is_unbound_str = isinstance(node.func.value, ast.Name) and node.func.value.id == "str" and len(node.args) >= 2
+            arg_suf = node.args[1] if is_unbound_str else node.args[0]
+            cand_sufs: list[str] = []
+            seq_sufs = _extract_const_str_seq(arg_suf)
+            if seq_sufs is not None:
+                cand_sufs.extend(s.strip().lower() for s in seq_sufs)
+            else:
+                fv = _fold_const_str_expr(arg_suf, const_env)
+                if fv is not None:
+                    cand_sufs.append(fv.strip().lower())
+            bad_sufs = sorted({s for s in cand_sufs if s in _JOINT_AXIS_SUFFIX_TOKENS})
+            if bad_sufs:
+                if _add(lineno, f"joint_suffix({','.join(bad_sufs)})"):
+                    return hits
+        elif isinstance(node, ast.Compare):
+            # Catch `n[-2:] == 'AA'`, `'FE' == n[-2:]`, `'CMC' in n`, `n.split('_')[-1] in SUFS`
+            for op, cmp_node in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)):
+                    for side_expr in (node.left, cmp_node):
+                        fv = _fold_const_str_expr(side_expr, const_env)
+                        if fv is not None:
+                            st_v = fv.strip()
+                            if st_v in _JOINT_AXIS_SUFFIX_UPPER_EXACT or st_v.lower() in _JOINT_AXIS_SUFFIX_LOWER_PREFIXED:
+                                if _add(lineno, f"joint_suffix_cmp({st_v})"):
+                                    return hits
+                        seq_v = _extract_const_str_seq(side_expr)
+                        if seq_v is not None and _check_collection_strings(lineno, seq_v):
+                            return hits
+        elif isinstance(node, ast.Dict):
+            key_strs = [s for k in node.keys if k is not None and (s := _fold_const_str_expr(k, const_env)) is not None]
+            if _check_collection_strings(lineno, key_strs):
+                return hits
+            val_strs = [s for v in node.values if v is not None and (s := _fold_const_str_expr(v, const_env)) is not None]
+            if _check_collection_strings(lineno, val_strs):
+                return hits
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+            kw_names = [str(kw.arg) for kw in node.keywords if kw.arg]
+            for kwn in kw_names:
+                if _check_single_string_multi_anatomy(lineno, kwn):
+                    return hits
+            if _check_collection_strings(lineno, kw_names):
+                return hits
+            kw_vals = [s for kw in node.keywords if (s := _fold_const_str_expr(kw.value, const_env)) is not None]
+            if _check_collection_strings(lineno, kw_vals):
+                return hits
+            if len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple)):
+                pair_keys: list[str] = []
+                pair_vals: list[str] = []
+                for item_e in node.args[0].elts:
+                    if isinstance(item_e, (ast.Tuple, ast.List)) and len(item_e.elts) == 2:
+                        ks = _fold_const_str_expr(item_e.elts[0], const_env)
+                        vs = _fold_const_str_expr(item_e.elts[1], const_env)
+                        if ks is not None:
+                            pair_keys.append(ks)
+                        if vs is not None:
+                            pair_vals.append(vs)
+                if _check_collection_strings(lineno, pair_keys) or _check_collection_strings(lineno, pair_vals):
+                    return hits
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arg_names = [a.arg for a in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)]
+            if _check_collection_strings(lineno, arg_names, strict_min_digits=3):
+                return hits
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            sk = _fold_const_str_expr(node.slice, const_env)
+            if sk is not None:
+                sub_keys_by_var.setdefault(node.value.id, []).append((lineno, sk))
+
+    for _var, pairs in sub_keys_by_var.items():
+        if len(pairs) >= 2:
+            if _check_collection_strings(pairs[0][0], [s for _, s in pairs]):
+                return hits
+    return hits
 
 
 def _scan_hardcode_advisories(rel_path: str, source_text: str) -> list[str]:
-    """Non-blocking static advisory flagging likely single-clip hardcoded indices or batch/entity IDs."""
+    """Non-blocking static advisory flagging likely single-clip indices, entity IDs, or hardware/anatomy hardcodes."""
     hits: list[str] = []
     seen: set[str] = set()
     for lineno, line in enumerate(source_text.splitlines(), start=1):
@@ -643,6 +1224,10 @@ def _scan_hardcode_advisories(rel_path: str, source_text: str) -> list[str]:
                 hits.append(f"hardcode_advisory:{rel_path}:L{lineno}:{tok}")
                 if len(hits) >= 12:
                     return hits
+    for item in _scan_hardware_anatomy_hardcodes(rel_path, source_text):
+        if len(hits) >= 16:
+            break
+        hits.append(item)
     return hits
 
 
@@ -868,8 +1453,14 @@ def freeze_research_output(
 
     # Audit ONLY explicitly selected A1 desk files (using desk tier: allows metered eval_native & private mj_step!)
     from workbench.research_ext import _NON_RUNTIME_BUNDLE_SCRIPTS
+    from ._deliverable_audit import (
+        audit_non_code_deliverable_file,
+        audit_npz_or_npy_deliverable_file,
+        collect_forbidden_case_tokens,
+    )
     from .prior_audit import audit_build_prior_source
 
+    forbidden_case_tokens = collect_forbidden_case_tokens(lab_root)
     selected_desk_py_mods = frozenset(
         Path(rel).stem
         for rel in selected_desk_files
@@ -917,6 +1508,28 @@ def freeze_research_output(
                     allowed_sibling_modules=selected_desk_py_mods,
                 )
                 violations.extend(f"build_prior_ast_violation:{v}" for v in bp_v)
+        elif p.suffix.lower() in (".npz", ".npy"):
+            violations.extend(
+                audit_npz_or_npy_deliverable_file(
+                    f"desk/{rel}",
+                    p,
+                    forbidden_case_tokens=forbidden_case_tokens,
+                )
+            )
+        else:
+            # Default-deny: EVERY other non-.py delivered file (including extensionless README, .rst, .markdown,
+            # .json, .md, .txt, etc.) MUST decode cleanly as UTF-8 and pass Red-Line #1 / anti-injection auditing!
+            try:
+                txt_body = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                violations.append(f"non_utf8_deliverable_text:desk/{rel}")
+                continue
+            nc_aud = audit_non_code_deliverable_file(
+                f"desk/{rel}",
+                txt_body,
+                forbidden_case_tokens=forbidden_case_tokens,
+            )
+            violations.extend(nc_aud["violations"])
         delivered_a1_manifest[rel] = desk_manifest[rel]
 
     has_w1_diff = bool(include_workbench and raw_has_wt_diff)
@@ -945,13 +1558,13 @@ def freeze_research_output(
     # V5.1: Subprocess-isolated zero-LLM L0 smoke validation using dedicated --result-fd pipe & scrubbed env (P0-1)
     ext_l0_smoke_res: dict[str, Any] | None = None
     if gate_passed and frozen_a1_dir.is_dir():
-        has_smoke_targets = any(
-            p.is_file() and not p.is_symlink() and (
-                (p.suffix == ".py" and not p.stem.startswith("_") and p.stem not in _NON_RUNTIME_BUNDLE_SCRIPTS)
-                or p.name == "A1_CARD.json"
-            )
+        has_py_smoke_targets = any(
+            p.is_file() and not p.is_symlink()
+            and p.suffix == ".py" and not p.stem.startswith("_") and p.stem not in _NON_RUNTIME_BUNDLE_SCRIPTS
             for p in frozen_a1_dir.iterdir()
         )
+        has_card_smoke_target = (frozen_a1_dir / "A1_CARD.json").is_file() and not (frozen_a1_dir / "A1_CARD.json").is_symlink()
+        has_smoke_targets = has_py_smoke_targets or has_card_smoke_target
         if has_smoke_targets:
             repo_root_p = Path(__file__).resolve().parents[2]
             r_fd, w_fd = os.pipe()
@@ -965,11 +1578,13 @@ def freeze_research_output(
                     "l0-ext-smoke",
                     "--bundle-dir",
                     str(frozen_a1_dir),
-                    "--workbench-root",
-                    str(frozen_w1_dir),
                     "--result-fd",
                     str(w_fd),
                 ]
+                if has_py_smoke_targets:
+                    smoke_cmd.extend(["--workbench-root", str(frozen_w1_dir)])
+                if lab_root is not None:
+                    smoke_cmd.extend(["--lab-root", str(lab_root)])
                 # Scrubbed minimal env: ZERO host secrets or API keys exposed to untrusted module import!
                 smoke_env = {
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),

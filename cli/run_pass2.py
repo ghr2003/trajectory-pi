@@ -344,6 +344,8 @@ def _invoke_guard_with_relays(
     for hop in range(int(max_relay_hops) + 1):
         cur_ctrl_dir = cur_session_file.parent
         ctrl_path = cur_ctrl_dir / "CONTROLLER.json"
+        if ctrl_path.is_symlink():
+            raise SystemExit(f"Refusing to read symlinked CONTROLLER.json: {ctrl_path}")
         if not ctrl_path.is_file():
             return 0
         try:
@@ -351,6 +353,9 @@ def _invoke_guard_with_relays(
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Corrupt CONTROLLER.json after controller exit: {exc}") from exc
         if not isinstance(ctrl_doc, Mapping):
+            return 0
+        clean_stop = str(ctrl_doc.get("clean_stop_reason") or "").strip().lower()
+        if clean_stop in _VALID_CLEAN_STOP_REASONS:
             return 0
         relay_requested = ctrl_doc.get("relay_requested") is True
         relay_reason = str(ctrl_doc.get("relay_reason") or "").strip()
@@ -362,10 +367,13 @@ def _invoke_guard_with_relays(
                 f"(relay_reason={relay_reason!r}); refusing to treat unfinished relay run as complete"
             )
 
+        ctrl_root = base_run_dir / "controllers"
+        if ctrl_root.is_symlink():
+            raise SystemExit(f"Refusing to traverse symlinked controllers directory: {ctrl_root}")
         relay_idx = hop + 1
-        while (base_run_dir / "controllers" / f"relay_{relay_idx:02d}").exists():
+        while (ctrl_root / f"relay_{relay_idx:02d}").exists() or (ctrl_root / f"relay_{relay_idx:02d}").is_symlink():
             relay_idx += 1
-        relay_ctrl_dir = base_run_dir / "controllers" / f"relay_{relay_idx:02d}"
+        relay_ctrl_dir = ctrl_root / f"relay_{relay_idx:02d}"
         relay_ctrl_dir.mkdir(parents=True, exist_ok=False)
 
         raw_handoff = ctrl_doc.get("session_handoff_path")
@@ -432,6 +440,12 @@ def _run_post_pass2_review(
     skip_verifier: bool = False,
     overwrite: bool = False,
 ) -> Path:
+    outputs_root = run_dir / "outputs"
+    if outputs_root.is_symlink():
+        raise SystemExit(f"Refusing to use symlinked outputs directory: {outputs_root}")
+    raw_out_dir = outputs_root / review_subdir
+    if raw_out_dir.is_symlink():
+        raise SystemExit(f"Refusing to use symlinked review output directory: {raw_out_dir}")
     ssh_cfg = sess_cfg.get("ssh") if isinstance(sess_cfg, dict) and isinstance(sess_cfg.get("ssh"), dict) else None
     if ssh_cfg and ssh_cfg.get("host"):
         remote_run_dir = ssh_cfg.get("remote_run_dir") or ssh_cfg.get("run_dir")
@@ -445,7 +459,7 @@ def _run_post_pass2_review(
             "--remote-run-dir",
             str(remote_run_dir),
             "--local-out-dir",
-            str((run_dir / "outputs" / review_subdir).resolve()),
+            str(raw_out_dir.resolve()),
             "--output-subdir",
             review_subdir,
         ]
@@ -468,7 +482,266 @@ def _run_post_pass2_review(
     if overwrite:
         review_argv.append("--overwrite")
     replay_review_main(review_argv)
-    return (run_dir / "outputs" / review_subdir).resolve()
+    if outputs_root.is_symlink() or raw_out_dir.is_symlink():
+        raise SystemExit(f"Refusing symlinked review output directory after replay_review: {raw_out_dir}")
+    return raw_out_dir
+
+
+_VALID_CLEAN_STOP_REASONS: frozenset[str] = frozenset(
+    {"blocked_needs_human", "evidence_insufficient", "budget_exhausted"}
+)
+_RELAY_DIR_RE = re.compile(r"^relay_(\d+)$")
+
+
+def _list_relay_dirs(run_dir: Path) -> list[Path]:
+    ctrl_root = run_dir / "controllers"
+    if ctrl_root.is_symlink() or not ctrl_root.is_dir():
+        return []
+    found: list[tuple[int, str, Path]] = []
+    for entry in ctrl_root.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        m = _RELAY_DIR_RE.match(entry.name)
+        if not m:
+            continue
+        found.append((int(m.group(1)), entry.name, entry))
+    found.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in found]
+
+
+def _resolve_latest_controller_dir(run_dir: Path) -> Path:
+    relays = _list_relay_dirs(run_dir)
+    return relays[-1] if relays else run_dir
+
+
+def _read_json_mapping_no_symlink(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if path.is_symlink():
+        return None, "symlink"
+    if not path.is_file():
+        return None, None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None, "corrupt"
+    if not isinstance(loaded, dict):
+        return None, "invalid_type"
+    return loaded, None
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def assess_verifier_revision_eligibility(
+    run_dir: Path,
+    out_dir: Path,
+    *,
+    stop_after_s: float | None = None,
+) -> dict[str, Any]:
+    """Single-source-of-truth gate deciding whether post-run visual verifier revisions may run.
+
+    Evaluates ALL gates without early-return short-circuiting so safety errors and
+    horizon incompleteness are ALWAYS surfaced even when an earlier gate also trips:
+    1. Safety checks: rejects symlinks or corrupt JSON across controllers/,
+       CONTROLLER.json, online_verifier_state.json, outputs/, out_dir, verdict, and replay/;
+    2. Explicit clean stop reason (blocked_needs_human / evidence_insufficient / budget_exhausted);
+    3. Online visual verifier cumulative attempt cap exhaustion (non-PASS);
+    4. Replay horizon completeness (full-horizon partial_replay / reference_timeline_complete=False /
+       full_reference_coverage=False, or staged stop_after_s shortfall).
+    """
+    details: dict[str, Any] = {}
+    safety_errors: list[str] = []
+    clean_stop_reason: str | None = None
+    cap_exhausted = False
+
+    # 1) Controller directory & latest CONTROLLER.json
+    ctrl_root = run_dir / "controllers"
+    if ctrl_root.is_symlink():
+        safety_errors.append("unsafe_symlink_controller_status")
+        details["controllers_dir"] = str(ctrl_root)
+    elif ctrl_root.is_dir():
+        for entry in ctrl_root.iterdir():
+            if entry.is_symlink():
+                safety_errors.append("unsafe_symlink_controller_status")
+                details["relay_dir"] = str(entry)
+                break
+
+    latest_ctrl_dir = _resolve_latest_controller_dir(run_dir)
+    ctrl_path = latest_ctrl_dir / "CONTROLLER.json"
+    ctrl_doc, ctrl_err = _read_json_mapping_no_symlink(ctrl_path)
+    if ctrl_err == "symlink":
+        safety_errors.append("unsafe_symlink_controller_status")
+        details["controller_path"] = str(ctrl_path)
+    elif ctrl_err in ("corrupt", "invalid_type"):
+        safety_errors.append(f"corrupt_controller_status:{ctrl_err}")
+        details["controller_path"] = str(ctrl_path)
+    elif ctrl_doc is not None:
+        raw_stop = str(ctrl_doc.get("clean_stop_reason") or "").strip().lower()
+        if raw_stop in _VALID_CLEAN_STOP_REASONS:
+            clean_stop_reason = raw_stop
+            details["clean_stop_reason"] = raw_stop
+            details["controller_dir"] = str(latest_ctrl_dir)
+
+    # 2) Online visual verifier cumulative attempt cap (root pi/ and latest relay pi/)
+    candidate_state_paths = [run_dir / "pi" / "online_verifier_state.json"]
+    if latest_ctrl_dir != run_dir:
+        candidate_state_paths.append(latest_ctrl_dir / "pi" / "online_verifier_state.json")
+    for st_path in candidate_state_paths:
+        if st_path.parent.is_symlink() or st_path.is_symlink():
+            safety_errors.append("unsafe_symlink_online_verifier_state")
+            details["state_path"] = str(st_path)
+            continue
+        st_doc, st_err = _read_json_mapping_no_symlink(st_path)
+        if st_err in ("corrupt", "invalid_type"):
+            safety_errors.append(f"corrupt_online_verifier_state:{st_err}")
+            details["state_path"] = str(st_path)
+            continue
+        if st_doc is None:
+            continue
+        last_st = str(st_doc.get("last_status") or "").strip().upper()
+        cap_reached = st_doc.get("total_attempt_cap_reached") is True
+        cap_exceeded = st_doc.get("total_attempt_cap_exceeded") is True
+        tot_att = st_doc.get("total_attempts")
+        max_tot = st_doc.get("max_total_attempts")
+        numeric_exhausted = (
+            isinstance(tot_att, int)
+            and not isinstance(tot_att, bool)
+            and isinstance(max_tot, int)
+            and not isinstance(max_tot, bool)
+            and max_tot >= 0
+            and tot_att >= max_tot
+        )
+        if last_st != "PASS" and (cap_reached or cap_exceeded or numeric_exhausted):
+            cap_exhausted = True
+            details["online_verifier_state"] = {
+                "total_attempts": tot_att,
+                "max_total_attempts": max_tot,
+                "total_attempt_cap_reached": cap_reached,
+                "total_attempt_cap_exceeded": cap_exceeded,
+                "last_status": last_st or None,
+            }
+
+    # 3) Output directory, verdict file, and authoritative replay horizon completeness
+    outputs_root = run_dir / "outputs"
+    if outputs_root.is_symlink():
+        safety_errors.append("unsafe_symlink_review_output")
+        details["outputs_root"] = str(outputs_root)
+    if out_dir.is_symlink():
+        safety_errors.append("unsafe_symlink_review_output")
+        details["out_dir"] = str(out_dir)
+
+    verdict_path = out_dir / "INDEPENDENT_VERIFIER_VERDICT.json"
+    if verdict_path.is_symlink():
+        safety_errors.append("unsafe_symlink_verifier_verdict")
+        details["verdict_path"] = str(verdict_path)
+
+    horizon_complete: bool | None = None
+    replay_dir = out_dir / "replay"
+    if replay_dir.is_symlink():
+        safety_errors.append("unsafe_symlink_replay_artifact")
+        horizon_complete = False
+        details["replay_dir"] = str(replay_dir)
+    else:
+        result_path = replay_dir / "RESULT.json"
+        result_doc, result_err = _read_json_mapping_no_symlink(result_path)
+        if result_err == "symlink":
+            safety_errors.append("unsafe_symlink_replay_artifact")
+            horizon_complete = False
+            details["result_path"] = str(result_path)
+        elif result_err in ("corrupt", "invalid_type"):
+            safety_errors.append(f"corrupt_replay_artifact:{result_err}")
+            horizon_complete = False
+            details["result_path"] = str(result_path)
+        elif result_doc is not None:
+            r_status = str(result_doc.get("status") or "").strip().lower()
+            r_complete = result_doc.get("reference_timeline_complete")
+            rr = result_doc.get("retained_range") if isinstance(result_doc.get("retained_range"), Mapping) else {}
+            ref_start = _finite_float(rr.get("reference_start_s"))
+            ref_end = _finite_float(rr.get("reference_end_s"))
+            ref_dur = _finite_float(rr.get("reference_duration_s"))
+            native_start_step = rr.get("native_start_step")
+            native_end_step = rr.get("native_end_step")
+            details["replay_status"] = r_status or None
+            details["reference_timeline_complete"] = r_complete if isinstance(r_complete, bool) else None
+            if ref_end is not None:
+                details["reference_end_s"] = ref_end
+            if ref_dur is not None:
+                details["reference_duration_s"] = ref_dur
+            if stop_after_s is None:
+                if r_complete is False or r_status == "partial_replay":
+                    horizon_complete = False
+                elif r_complete is True:
+                    horizon_complete = True
+            else:
+                details["stop_after_s"] = float(stop_after_s)
+                if r_complete is True:
+                    horizon_complete = True
+                elif ref_end is not None:
+                    target_s = min(float(stop_after_s), ref_dur) if ref_dur is not None else float(stop_after_s)
+                    step_dt = 0.0
+                    if (
+                        isinstance(native_end_step, int)
+                        and not isinstance(native_end_step, bool)
+                        and ref_start is not None
+                        and ref_end > ref_start
+                    ):
+                        start_step = (
+                            native_start_step
+                            if isinstance(native_start_step, int)
+                            and not isinstance(native_start_step, bool)
+                            and native_start_step >= 0
+                            else 0
+                        )
+                        step_count = native_end_step - start_step
+                        if step_count > 0:
+                            step_dt = (ref_end - ref_start) / float(step_count)
+                    tol_s = max(1e-6, step_dt)
+                    details["target_horizon_s"] = target_s
+                    horizon_complete = bool(ref_end >= target_s - tol_s)
+                elif r_complete is False or r_status == "partial_replay":
+                    horizon_complete = False
+
+        final_review_path = replay_dir / "FINAL_REVIEW.json"
+        final_review_doc, fr_err = _read_json_mapping_no_symlink(final_review_path)
+        if fr_err == "symlink":
+            safety_errors.append("unsafe_symlink_replay_artifact")
+            horizon_complete = False
+            details["final_review_path"] = str(final_review_path)
+        elif fr_err in ("corrupt", "invalid_type"):
+            safety_errors.append(f"corrupt_replay_artifact:{fr_err}")
+            horizon_complete = False
+            details["final_review_path"] = str(final_review_path)
+        elif final_review_doc is not None:
+            full_cov = final_review_doc.get("full_reference_coverage")
+            details["full_reference_coverage"] = full_cov if isinstance(full_cov, bool) else None
+            if stop_after_s is None:
+                if full_cov is False:
+                    horizon_complete = False
+                elif horizon_complete is None and full_cov is True:
+                    horizon_complete = True
+
+    block_reason: str | None = None
+    if safety_errors:
+        block_reason = safety_errors[0]
+    elif clean_stop_reason is not None:
+        block_reason = f"clean_stop_reason:{clean_stop_reason}"
+    elif cap_exhausted:
+        block_reason = "online_verifier_total_attempt_cap_exhausted"
+    elif horizon_complete is False:
+        block_reason = "incomplete_horizon"
+
+    return {
+        "eligible": block_reason is None,
+        "block_reason": block_reason,
+        "safety_errors": safety_errors,
+        "clean_stop_reason": clean_stop_reason,
+        "cap_exhausted": cap_exhausted,
+        "horizon_complete": horizon_complete,
+        "details": details,
+    }
 
 
 def _verdict_has_blocking_revision(verdict_doc: Mapping[str, Any] | None) -> bool:
@@ -496,25 +769,53 @@ def _run_review_with_revisions(
     max_verifier_revisions: int,
     max_relay_hops: int = 16,
 ) -> None:
-    out_dir = _run_post_pass2_review(
-        run_dir,
-        sess_cfg=sess_cfg,
-        review_subdir=review_subdir,
-        stop_after_s=stop_after_s,
-        final_review=final_review,
-        node_bin=node_bin,
-        skip_verifier=skip_verifier,
-        overwrite=False,
-    )
+    try:
+        out_dir = _run_post_pass2_review(
+            run_dir,
+            sess_cfg=sess_cfg,
+            review_subdir=review_subdir,
+            stop_after_s=stop_after_s,
+            final_review=final_review,
+            node_bin=node_bin,
+            skip_verifier=skip_verifier,
+            overwrite=False,
+        )
+    except (FileNotFoundError, RuntimeError) as exc:
+        is_missing_prefix = "No committed native prefix directories found" in str(exc)
+        if not is_missing_prefix:
+            raise
+        latest_ctrl = _resolve_latest_controller_dir(run_dir)
+        ctrl_doc, _ctrl_err = _read_json_mapping_no_symlink(latest_ctrl / "CONTROLLER.json")
+        raw_rc = (ctrl_doc or {}).get("returncode")
+        rc_ok = (not isinstance(raw_rc, bool)) and raw_rc == 0
+        clean_stop = str((ctrl_doc or {}).get("clean_stop_reason") or "").strip().lower()
+        if rc_ok and clean_stop in _VALID_CLEAN_STOP_REASONS:
+            raise SystemExit(
+                f"Skipped post-run review & visual verifier revision (clean_stop_reason:{clean_stop}): "
+                f"no committed replay artifacts available ({exc})"
+            ) from exc
+        raise
     if skip_verifier or max_verifier_revisions <= 0:
         return
 
+    revision_blocked: dict[str, Any] | None = None
     for _rev in range(max_verifier_revisions):
-        verdict_path = out_dir / "INDEPENDENT_VERIFIER_VERDICT.json"
-        if not verdict_path.is_file():
+        elig = assess_verifier_revision_eligibility(run_dir, out_dir, stop_after_s=stop_after_s)
+        if elig["safety_errors"]:
+            revision_blocked = elig
             break
-        verdict_doc = json.loads(verdict_path.read_text(encoding="utf-8"))
+        verdict_path = out_dir / "INDEPENDENT_VERIFIER_VERDICT.json"
+        verdict_doc, verdict_err = _read_json_mapping_no_symlink(verdict_path)
+        if verdict_err == "symlink":
+            raise SystemExit(f"Refusing to read symlinked INDEPENDENT_VERIFIER_VERDICT.json: {verdict_path}")
+        if verdict_err in ("corrupt", "invalid_type"):
+            raise SystemExit(f"Corrupt INDEPENDENT_VERIFIER_VERDICT.json ({verdict_err}): {verdict_path}")
+        if verdict_doc is None:
+            break
         if not _verdict_has_blocking_revision(verdict_doc):
+            break
+        if not elig["eligible"]:
+            revision_blocked = elig
             break
         preview_cand = out_dir / "REVIEW_TRIPTYCH_PREVIEW.png"
         base_prompt = prompt_file.read_text(encoding="utf-8") if prompt_file.is_file() else build_pass2_prompt(sess_cfg)
@@ -527,13 +828,19 @@ def _run_review_with_revisions(
             encoding="utf-8",
         )
         ctrl_root = run_dir / "controllers"
-        existing_relays = sorted(ctrl_root.glob("relay_*")) if ctrl_root.is_dir() else []
+        if ctrl_root.is_symlink():
+            raise SystemExit(f"Refusing to traverse symlinked controllers directory: {ctrl_root}")
+        existing_relays = _list_relay_dirs(run_dir)
         if existing_relays:
             latest_relay_dir = existing_relays[-1]
             latest_sess = latest_relay_dir / "SESSION.json"
             cur_cfg = json.loads((latest_sess if latest_sess.is_file() else session_file).read_text(encoding="utf-8"))
-            relay_idx = len(existing_relays) + 1
-            while (ctrl_root / f"relay_{relay_idx:02d}").exists():
+            max_hop = max(
+                (int(m.group(1)) for p in existing_relays if (m := _RELAY_DIR_RE.match(p.name))),
+                default=len(existing_relays),
+            )
+            relay_idx = max(len(existing_relays), max_hop) + 1
+            while (ctrl_root / f"relay_{relay_idx:02d}").exists() or (ctrl_root / f"relay_{relay_idx:02d}").is_symlink():
                 relay_idx += 1
             rev_ctrl_dir = ctrl_root / f"relay_{relay_idx:02d}"
             rev_ctrl_dir.mkdir(parents=True, exist_ok=False)
@@ -580,22 +887,44 @@ def _run_review_with_revisions(
             overwrite=True,
         )
 
+    final_elig = assess_verifier_revision_eligibility(run_dir, out_dir, stop_after_s=stop_after_s)
+    if final_elig["safety_errors"]:
+        raise SystemExit(
+            f"Refusing to accept review due to safety/integrity error ({final_elig['safety_errors'][0]}): "
+            f"details={json.dumps(final_elig['details'], sort_keys=True)}"
+        )
     final_verdict_path = out_dir / "INDEPENDENT_VERIFIER_VERDICT.json"
-    if not final_verdict_path.is_file():
+    final_doc, final_verdict_err = _read_json_mapping_no_symlink(final_verdict_path)
+    if final_verdict_err == "symlink":
+        raise SystemExit(f"Refusing to read symlinked INDEPENDENT_VERIFIER_VERDICT.json: {final_verdict_path}")
+    if final_verdict_err in ("corrupt", "invalid_type"):
+        raise SystemExit(f"Corrupt INDEPENDENT_VERIFIER_VERDICT.json after revisions ({final_verdict_err}): {final_verdict_path}")
+    if final_doc is None:
         raise SystemExit(
             f"Verifier revision loop exhausted without INDEPENDENT_VERIFIER_VERDICT.json: {final_verdict_path}"
         )
-    try:
-        final_doc = json.loads(final_verdict_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"Corrupt INDEPENDENT_VERIFIER_VERDICT.json after revisions: {exc}") from exc
-    if not isinstance(final_doc, Mapping):
-        raise SystemExit(f"Invalid INDEPENDENT_VERIFIER_VERDICT.json structure: {final_verdict_path}")
     final_status = str(final_doc.get("overall_status") or "").strip().upper()
     has_blocking = _verdict_has_blocking_revision(final_doc) or any(
         isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() == "BLOCKING"
         for f in (final_doc.get("findings") or ())
     )
+    if revision_blocked is not None:
+        raise SystemExit(
+            f"Skipped visual verifier revision loop ({revision_blocked['block_reason']}): "
+            f"overall_status={final_status!r}, has_blocking={has_blocking}, "
+            f"details={json.dumps(revision_blocked['details'], sort_keys=True)}"
+        )
+    if final_elig["horizon_complete"] is False:
+        raise SystemExit(
+            f"Replay horizon incomplete ({final_elig['block_reason']}): refusing to accept partial replay "
+            f"(overall_status={final_status!r}, details={json.dumps(final_elig['details'], sort_keys=True)})"
+        )
+    if final_elig["clean_stop_reason"] is not None:
+        raise SystemExit(
+            f"Controller stopped with clean_stop_reason:{final_elig['clean_stop_reason']}: refusing to accept "
+            f"stopped run as completed delivery (overall_status={final_status!r}, "
+            f"details={json.dumps(final_elig['details'], sort_keys=True)})"
+        )
     if final_status != "PASS" or has_blocking:
         raise SystemExit(
             f"Visual verifier failed to pass after {max_verifier_revisions} revision cycle(s): "

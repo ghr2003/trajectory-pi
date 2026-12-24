@@ -1611,6 +1611,32 @@ def make_graph(
                                    threshold_source=policy["policy_basis"]))
             weights[metric] = dict(normalization_scale=target, target_value=target, weight=weight, role="objective")
             paired[metric] = dict(unit=unit, absolute_tolerance=limit)
+    passive_joint_names = list(coupling.get("passive_joint_names") or ())
+    passive_joints_contract = {}
+    if passive_joint_names:
+        scene_root = ET.parse(bound["model"]).getroot()
+        jtype_by_name = {
+            str(el.get("name") or ""): str(el.get("type") or "hinge")
+            for el in scene_root.findall(".//joint")
+            if el.get("name")
+        }
+        for jname in passive_joint_names:
+            if jname not in jtype_by_name:
+                raise ValueError(f"Published passive joint {jname!r} missing from compiled scene XML")
+            jtype = jtype_by_name[jname]
+            if jtype == "slide":
+                unit, limit, target = "m", float(policy["position_tolerance_m"]), float(pos_target)
+            elif jtype == "hinge":
+                unit, limit, target = "rad", float(policy["rotation_tolerance_rad"]), float(rot_target)
+            else:
+                raise ValueError(f"Unsupported passive joint type {jtype!r} for {jname!r}")
+            passive_joints_contract[jname] = dict(tolerance=limit, enforce=True)
+            metric = f"joint:{jname}:position_error"
+            conditions.append(dict(metric=metric, unit=unit, comparison="le", value=limit,
+                                   reducer="max", window=window, minimum_coverage=1.,
+                                   threshold_source=policy["policy_basis"]))
+            weights[metric] = dict(normalization_scale=target, target_value=target, weight=1.0, role="objective")
+            paired[metric] = dict(unit=unit, absolute_tolerance=limit)
     for relation in contacts:
         weights[f"surface:{relation['id']}:load"] = dict(
             normalization_scale=coupling["policy"]["evaluation"]["contact_force_n"],weight=1.,role="objective")
@@ -1881,7 +1907,8 @@ def make_graph(
                                 coupling_relations=contacts,phase_interaction_contract=phase_contract,
                                 contact_basis="Whole-object regional contact with independent support and grasp load requirements.",
                                 source_basis=policy["policy_basis"],progress_resolution_s=dt,error_resolution=policy["error_resolution"],
-                                ranking=dict(mode="lexicographic"),integration_measure="reference"),
+                                ranking=dict(mode="lexicographic"),integration_measure="reference",
+                                **({"passive_joints": passive_joints_contract} if passive_joints_contract else {})),
         "evaluation": dict(schema="trajectory.evaluation_contract.v3",objective_scope="reference_reproduction",
                            task_target_ref=ref("task_target"),entities=entities,
                            contact_relations=[r["id"] for r in contacts],task_conditions=conditions,

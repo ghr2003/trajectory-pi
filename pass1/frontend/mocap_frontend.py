@@ -1692,6 +1692,7 @@ def infer_entity_phases_and_load_groups(
     contact_provenance: str | None = None,
     object_faces: Mapping[str, np.ndarray] | None = None,
     reviewed_supports: Mapping[str, dict] | None = None,
+    articulated_children: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     support_clearance_m: float = 0.015,
     initial_support_clearance_m: float = 0.025,
     stationary_pos_m: float = 0.009,
@@ -1720,6 +1721,14 @@ def infer_entity_phases_and_load_groups(
         verts_sub[oid] = v[::step]
         f = object_faces.get(oid) if object_faces is not None else None
         surface_indices[oid] = _build_object_surface_index(v, f, max_points=1024)
+    child_surface_indices: dict[str, list[tuple[Mapping[str, Any], dict[str, Any]]]] = {}
+    if articulated_children:
+        for parent_id, children in articulated_children.items():
+            if parent_id in surface_indices and children:
+                child_surface_indices[parent_id] = [
+                    (ch, _build_object_surface_index(np.asarray(ch["vertices"], dtype=np.float64), ch.get("faces"), max_points=1024))
+                    for ch in children
+                ]
 
     # Resolve (N, H, M) boolean hand-object contact array and record per-pair label availability.
     contact_bool = np.zeros((n_frames, n_hands, n_objects), dtype=bool)
@@ -1737,12 +1746,19 @@ def infer_entity_phases_and_load_groups(
             else:
                 # Geometric fallback when clip lacks attributed contact array (e.g. GRAB unattributed).
                 sidx = surface_indices[oid]
+                children_oi = child_surface_indices.get(oid, ())
                 dists = np.empty(n_frames, dtype=np.float64)
                 for ti in range(n_frames):
                     R = object_poses[ti, oi, :3, :3]
                     t_vec = object_poses[ti, oi, :3, 3]
                     kp_loc = (hand_keypoints_21[ti, hi] - t_vec[None, :]) @ R
                     dist_ti, _ = _query_closest_to_surface(kp_loc, sidx)
+                    for ch, c_sidx in children_oi:
+                        c_pose = ch["poses"][ti]
+                        kp_c = (hand_keypoints_21[ti, hi] - c_pose[:3, 3][None, :]) @ c_pose[:3, :3]
+                        d_c, _ = _query_closest_to_surface(kp_c, c_sidx)
+                        if d_c < dist_ti:
+                            dist_ti = d_c
                     dists[ti] = dist_ti
                 raw_mask = dists <= 0.025
             contact_bool[:, hi, oi] = _debounce_bool_1d(raw_mask, min_run=2)
@@ -1821,6 +1837,15 @@ def infer_entity_phases_and_load_groups(
             stationary_rot_rad=float(stationary_rot_rad),
             min_phase_frames=int(min_phase_frames),
         )
+        # Never suppress hand-contact attribution on an articulated parent that has moving child links
+        # (whose surface moves independently of the stationary base). Parents with ONLY static rigid_attached
+        # sub-parts retain normal passive_env_supported gating while still preserving child contact queries.
+        if child_surface_indices:
+            for oi, oid in enumerate(object_ids):
+                ch_list = child_surface_indices.get(oid)
+                if ch_list and any(ch.get("q_ref") is not None for ch, _ in ch_list):
+                    passive_env_supported[:, oi] = False
+        contact_bool_before_attr = contact_bool.copy()
         contact_bool = attribute_unmeasured_hand_contacts(
             contact_bool=contact_bool,
             unmeasured_mask=unmeasured_mask,
@@ -1840,6 +1865,11 @@ def infer_entity_phases_and_load_groups(
             stationary_rot_rad=float(stationary_rot_rad),
             region_query_cache=region_query_cache,
         )
+        # Preserve child-link contact detected before single-body parent attribution.
+        if child_surface_indices:
+            for oi, oid in enumerate(object_ids):
+                if oid in child_surface_indices:
+                    contact_bool[:, :, oi] |= contact_bool_before_attr[:, :, oi]
 
     support_graph = infer_support_graph(
         object_ids=object_ids,
@@ -1961,6 +1991,20 @@ def infer_entity_phases_and_load_groups(
             rel_rot = seg_poses[:, :3, :3] @ seg_poses[0, :3, :3].T
             rot_disp = float(Rotation.from_matrix(rel_rot).magnitude().max())
             is_stationary = bool(pos_disp <= stationary_pos_m and rot_disp <= stationary_rot_rad)
+            if is_stationary and oid in child_surface_indices:
+                try:
+                    from pass1.frontend.articulated_mocap import child_motion_breaks_stationarity
+                except ImportError:
+                    from frontend.articulated_mocap import child_motion_breaks_stationarity
+
+                if child_motion_breaks_stationarity(
+                    [ch for ch, _ in child_surface_indices[oid]],
+                    s,
+                    e,
+                    stationary_pos_m=float(stationary_pos_m),
+                    stationary_rot_rad=float(stationary_rot_rad),
+                ):
+                    is_stationary = False
 
             support_entities = [support] if support else []
             ballistic = False
@@ -2111,16 +2155,33 @@ def infer_entity_phases_and_load_groups(
                     # role="contact" for all supported phases (stationary or moving) without imposing
                     # unphysical opposing-squeeze force gates during pre-lift setup or release.
                     role = "contact"
-                    load_groups = _infer_load_groups_for_span(
-                        hand_keypoints_21[s : e + 1, hi],
-                        seg_poses,
-                        sidx,
-                        role=role,
-                        region_query_cache=region_query_cache,
-                        frame_offset=s,
-                        hand_idx=hi,
-                        obj_idx=oi,
-                    )
+                    if oid in child_surface_indices:
+                        try:
+                            from pass1.frontend.articulated_mocap import closest_articulated_region_load_groups
+                        except ImportError:
+                            from frontend.articulated_mocap import closest_articulated_region_load_groups
+
+                        load_groups = closest_articulated_region_load_groups(
+                            hand_keypoints_21[s : e + 1, hi],
+                            seg_poses,
+                            sidx,
+                            child_surface_indices[oid],
+                            region_keypoints=CANONICAL_REGION_KEYPOINTS,
+                            query_fn=_query_closest_to_surface,
+                            start_idx=s,
+                            end_idx=e,
+                        )
+                    else:
+                        load_groups = _infer_load_groups_for_span(
+                            hand_keypoints_21[s : e + 1, hi],
+                            seg_poses,
+                            sidx,
+                            role=role,
+                            region_query_cache=region_query_cache,
+                            frame_offset=s,
+                            hand_idx=hi,
+                            obj_idx=oi,
+                        )
                     interactions.append(
                         {
                             "hand": side,
@@ -2329,6 +2390,8 @@ def build_mocap_frontend(
     *,
     scene_config: str | Path | None = None,
     object_meshes: Mapping[str, Any] | None = None,
+    articulated_mechanisms: str | Sequence[Mapping[str, Any]] | None = None,
+    ambiguous_mechanism_policy: str = "keep_free_with_receipt",
     support_height_m: float | None = None,
     image_size_wh: tuple[int, int] = DEFAULT_IMAGE_SIZE_WH,
     retarget_fn: Callable[[Path, Path, Path, Path], None] | None = None,
@@ -2549,6 +2612,160 @@ def build_mocap_frontend(
     hands_valid = hands_valid_21.all(axis=-1).T.copy()  # (H, N)
     hand_confidence = np.where(hands_valid, 1.0, 0.0).astype(np.float64)  # (H, N)
 
+    # Optional 1-DoF articulated mechanism discovery ('auto') and folding: keeps all meshes/poses for
+    # workspace & virtual rendering while mounting child links as `parts` on parent entities.
+    raw_render_object_ids = list(object_ids)
+    raw_render_obj_poses = shifted_obj_poses
+    auto_mech_report_record: dict[str, Any] | None = None
+    mech_spec_record: dict[str, Any] | None = None
+    ambiguous_mech_pairs: list[dict[str, Any]] = []
+    if isinstance(articulated_mechanisms, str):
+        if articulated_mechanisms.strip().lower() != "auto":
+            raise ValueError(
+                f"Unsupported articulated_mechanisms string {articulated_mechanisms!r}; expected 'auto'"
+            )
+        try:
+            from pass1.scene_adapter.auto_mechanism_discovery import (
+                VALID_AMBIGUOUS_POLICIES,
+                discover_articulated_mechanisms,
+                resolve_deployment_mass_priors,
+                seed_missing_parent_masses,
+            )
+        except ImportError:
+            from scene_adapter.auto_mechanism_discovery import (
+                VALID_AMBIGUOUS_POLICIES,
+                discover_articulated_mechanisms,
+                resolve_deployment_mass_priors,
+                seed_missing_parent_masses,
+            )
+        if ambiguous_mechanism_policy not in VALID_AMBIGUOUS_POLICIES:
+            raise ValueError(
+                f"Unsupported ambiguous_mechanism_policy={ambiguous_mechanism_policy!r}; "
+                f"expected one of {VALID_AMBIGUOUS_POLICIES}"
+            )
+        dep_sa = deployment.get("backend", deployment).get("scene_adapter", {})
+        dep_phys = dep_sa.get("physics") if isinstance(dep_sa, Mapping) else {}
+        priors = resolve_deployment_mass_priors(dep_phys)
+        poses_map = {oid: shifted_obj_poses[:, oi] for oi, oid in enumerate(object_ids)}
+        meshes_map = {oid: (object_vertices[oid], object_faces[oid]) for oid in object_ids}
+        auto_report = discover_articulated_mechanisms(
+            poses_map,
+            meshes_by_obj=meshes_map,
+            explicit_masses_kg=object_masses,
+            density_kg_m3=priors["density_kg_m3"] if priors["default_mass_mode"] != "fixed" else None,
+            mass_clamp_kg=priors["mass_clamp_kg"],
+            fallback_mass_kg=priors["fallback_mass_kg"],
+        )
+        # Also run purely geometric static rigid-attachment discovery (P1 gravity unsupportable /
+        # P2 friction-cone impossibility) on remaining unclaimed objects.
+        try:
+            from pass1.scene_adapter.rigid_attachment import discover_rigid_attachments
+        except ImportError:
+            from scene_adapter.rigid_attachment import discover_rigid_attachments
+        claimed_1dof_children = [
+            str(m["child_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
+        ]
+        claimed_1dof_parents = [
+            str(m["parent_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
+        ]
+        raw_contact_for_attach = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
+        rigid_attach_report = discover_rigid_attachments(
+            object_ids,
+            shifted_obj_poses,
+            meshes_by_obj=meshes_map,
+            timestamps=pts_s,
+            z_table_m=0.0,
+            contact=raw_contact_for_attach,
+            hand_keypoints_21=hand_kp_21_world,
+            claimed_children=claimed_1dof_children,
+            claimed_parents=claimed_1dof_parents,
+            physics_cfg=dep_phys,
+        )
+        auto_report["rigid_attachments"] = rigid_attach_report
+        if rigid_attach_report["attachment_specs"]:
+            auto_report["mechanism_spec"]["articulated_mechanisms"].extend(
+                rigid_attach_report["attachment_specs"]
+            )
+            # Remove newly rigidly attached pairs from ambiguous_pairs so they are not double-flagged.
+            attached_keys = {
+                (str(r["parent_id"]), str(r["child_id"])) for r in rigid_attach_report["attachment_specs"]
+            }
+            auto_report["ambiguous_pairs"] = [
+                p for p in auto_report["ambiguous_pairs"]
+                if (str(p.get("parent_id")), str(p.get("child_id"))) not in attached_keys
+                and (str(p.get("child_id")), str(p.get("parent_id"))) not in attached_keys
+            ]
+        inputs_dir_auto = out / "inputs"
+        inputs_dir_auto.mkdir(parents=True, exist_ok=True)
+        auto_report_path = inputs_dir_auto / "AUTO_MECHANISM_REPORT.json"
+        mech_spec_path = inputs_dir_auto / "MECHANISM_SPEC.json"
+        serializable_report = {k: v for k, v in auto_report.items() if k != "accepted_high_conf"}
+        serializable_report["accepted_high_conf"] = [
+            {k: v for k, v in r.items() if k != "fit"} for r in auto_report["accepted_high_conf"]
+        ]
+        write_json(auto_report_path, serializable_report)
+        write_json(mech_spec_path, auto_report["mechanism_spec"])
+        auto_mech_report_record = _file_record(auto_report_path)
+        mech_spec_record = _file_record(mech_spec_path)
+        ambiguous_mech_pairs = list(auto_report["ambiguous_pairs"])
+        if ambiguous_mech_pairs and ambiguous_mechanism_policy == "fail_closed":
+            pairs_lbl = [f"{p['parent_id']}->{p['child_id']}" for p in ambiguous_mech_pairs]
+            raise ValueError(
+                f"Ambiguous articulated mechanism candidates {pairs_lbl} require adjudication "
+                f"(ambiguous_mechanism_policy='fail_closed'); inspect {auto_report_path}"
+            )
+        eff_articulated_decls = list(auto_report["mechanism_spec"]["articulated_mechanisms"])
+    else:
+        eff_articulated_decls = (
+            list(articulated_mechanisms)
+            if articulated_mechanisms is not None
+            else list(clip_meta.get("articulated_mechanisms") or ())
+        )
+    articulated_folded: dict[str, Any] | None = None
+    articulated_artifact_files: dict[str, dict[str, Any]] = {}
+    raw_contact_arr = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
+    if eff_articulated_decls:
+        try:
+            from pass1.frontend.articulated_mocap import (
+                fold_articulated_mocap_objects,
+                save_articulated_frontend_artifacts,
+            )
+            from pass1.scene_adapter.auto_mechanism_discovery import seed_missing_parent_masses
+        except ImportError:
+            from frontend.articulated_mocap import (
+                fold_articulated_mocap_objects,
+                save_articulated_frontend_artifacts,
+            )
+            from scene_adapter.auto_mechanism_discovery import seed_missing_parent_masses
+
+        dep_sa_fold = deployment.get("backend", deployment).get("scene_adapter", {})
+        seed_missing_parent_masses(
+            eff_articulated_decls,
+            object_masses,
+            object_vertices=object_vertices,
+            object_faces=object_faces,
+            physics_cfg=dep_sa_fold.get("physics") if isinstance(dep_sa_fold, Mapping) else None,
+        )
+        articulated_folded = fold_articulated_mocap_objects(
+            object_ids=object_ids,
+            shifted_obj_poses=shifted_obj_poses,
+            raw_obj_valid=raw_obj_valid,
+            staged_mesh_paths=staged_mesh_paths,
+            object_vertices=object_vertices,
+            object_faces=object_faces,
+            object_masses=object_masses,
+            contact_arr=raw_contact_arr,
+            declarations=eff_articulated_decls,
+        )
+        object_ids = list(articulated_folded["top_object_ids"])
+        shifted_obj_poses = articulated_folded["top_obj_poses"]
+        raw_obj_valid = articulated_folded["top_obj_valid"]
+        object_masses = dict(articulated_folded["parent_total_masses"])
+        contact_arr = articulated_folded["merged_contact"]
+        articulated_artifact_files = save_articulated_frontend_artifacts(out, articulated_folded)
+    else:
+        contact_arr = raw_contact_arr
+
     records = (scene_cfg_data or {}).get("reviewed_static_supports", [])
     if records and scene_config is None:
         raise ValueError("Reviewed static geometry requires an explicit scene_config")
@@ -2581,14 +2798,20 @@ def build_mocap_frontend(
 
     # Compute workspace bounds in shifted world coordinates for worktop slab & virtual camera.
     workspace_pts_list: list[np.ndarray] = [hand_kp_21_world.reshape(-1, 3)]
-    for oi, oid in enumerate(all_entity_ids[:-1]):
+    render_entity_ids = [*raw_render_object_ids, *reviews]
+    render_tracks_list = [raw_render_obj_poses]
+    if reviews:
+        rev_poses = np.asarray([row["T_world_object"] for row in reviews.values()], dtype=float)
+        render_tracks_list.append(np.broadcast_to(rev_poses, (n_frames, len(reviews), 4, 4)))
+    render_tracks = np.concatenate(render_tracks_list, axis=1)
+    for oi, oid in enumerate(render_entity_ids):
         v = object_vertices[oid]
         lo, hi = v.min(axis=0), v.max(axis=0)
         corners = np.array(
             [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])],
             dtype=np.float64,
         )
-        poses_oi = scene_tracks[:, oi]
+        poses_oi = render_tracks[:, oi]
         posed_corners = np.einsum("tij,cj->tci", poses_oi[:, :3, :3], corners) + poses_oi[:, None, :3, 3]
         workspace_pts_list.append(posed_corners.reshape(-1, 3))
     workspace_pts = np.concatenate(workspace_pts_list, axis=0)
@@ -2622,8 +2845,8 @@ def build_mocap_frontend(
         K=K_virt,
         image_size_wh=image_size_wh,
         fps=fps,
-        object_ids=all_entity_ids[:-1],
-        object_poses=scene_tracks[:, :-1],
+        object_ids=render_entity_ids,
+        object_poses=render_tracks,
         object_mesh_paths=staged_mesh_paths,
         object_vertices=object_vertices,
         hand_sides=sides,
@@ -2757,7 +2980,6 @@ def build_mocap_frontend(
         }
 
     # 5. Deterministic phase & initial_support inference -> HINTS.json (validated by frontend/run.py!).
-    contact_arr = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
     upstream_contact_prov = clip_meta.get("contact_provenance")
     _, initial_supports, hand_phases_hints = infer_entity_phases_and_load_groups(
         reviewed_supports=reviews,
@@ -2771,13 +2993,29 @@ def build_mocap_frontend(
         worktop_id=worktop_id,
         contact=contact_arr,
         contact_provenance=upstream_contact_prov if isinstance(upstream_contact_prov, str) else None,
+        articulated_children=(articulated_folded["child_tracks_by_parent"] if articulated_folded else None),
     )
 
-    # Select primary manipulated object cleanly by largest total displacement (zero name hardcoding).
-    displacements = [
-        float(np.linalg.norm(shifted_obj_poses[:, oi, :3, 3] - shifted_obj_poses[0, oi, :3, 3], axis=-1).max())
-        for oi in range(len(object_ids))
-    ]
+    # Select primary manipulated object cleanly by largest total displacement (zero name hardcoding),
+    # including articulated child link motion so an articulated assembly on a stationary base ranks above props.
+    displacements: list[float] = []
+    for oi, oid in enumerate(object_ids):
+        d_val = float(np.linalg.norm(shifted_obj_poses[:, oi, :3, 3] - shifted_obj_poses[0, oi, :3, 3], axis=-1).max())
+        if articulated_folded and oid in articulated_folded["child_tracks_by_parent"]:
+            for ch in articulated_folded["child_tracks_by_parent"][oid]:
+                cp = ch["poses"]
+                c_disp = float(np.linalg.norm(cp[:, :3, 3] - cp[0, :3, 3], axis=-1).max())
+                # Exact metric world-frame vertex travel across child bounding-box corners (pure meters, zero scale magic).
+                c_verts = np.asarray(ch["vertices"], dtype=np.float64)
+                lo_v, hi_v = c_verts.min(axis=0), c_verts.max(axis=0)
+                corners = np.array(
+                    [[x, y, z] for x in (lo_v[0], hi_v[0]) for y in (lo_v[1], hi_v[1]) for z in (lo_v[2], hi_v[2])],
+                    dtype=np.float64,
+                )
+                w_corners = np.einsum("tij,cj->tci", cp[:, :3, :3], corners) + cp[:, None, :3, 3]
+                c_vert_disp = float(np.linalg.norm(w_corners - w_corners[0:1], axis=-1).max())
+                d_val = max(d_val, c_disp, c_vert_disp)
+        displacements.append(d_val)
     primary_obj = object_ids[int(np.argmax(displacements))]
 
     scene_entities: dict[str, dict[str, Any]] = {}
@@ -3035,8 +3273,7 @@ def build_mocap_frontend(
     fit_dir.mkdir(parents=True, exist_ok=True)
     joint_scene_path = fit_dir / "JOINT_SCENE.npz"
     hands_correction_camera = np.zeros((len(sides), n_frames, 3), dtype=np.float64)
-    np.savez_compressed(
-        joint_scene_path,
+    joint_scene_payload = dict(
         source_frame_id=frames,
         pts_s=pts_s,
         T_world_camera=bound_T_world_camera,
@@ -3057,6 +3294,12 @@ def build_mocap_frontend(
         camera_scale=np.array(1.0, dtype=np.float64),
         raw_q_accepted_mask=np.zeros(n_frames, dtype=bool),
     )
+    if articulated_folded and articulated_folded["passive_joint_names"]:
+        joint_scene_payload["passive_joint_names"] = np.asarray(articulated_folded["passive_joint_names"], dtype=str)
+        joint_scene_payload["passive_joint_positions"] = np.ascontiguousarray(
+            articulated_folded["passive_joint_positions"], dtype=np.float64
+        )
+    np.savez_compressed(joint_scene_path, **joint_scene_payload)
 
     joint_result_path = fit_dir / "RESULT.json"
     joint_result_doc = {
@@ -3081,21 +3324,22 @@ def build_mocap_frontend(
         v = object_vertices[eid]
         mpath = staged_mesh_paths[eid]
         msha = sha(mpath)
-        assets_objects.append(
-            {
-                "id": eid,
-                "path": str(mpath),
-                "sha256": msha,
-                "source_mesh_sha256": msha,
-                "source_mesh_center": [0.0, 0.0, 0.0],
-                "uniform_scale": 1.0,
-                "bounds": [v.min(axis=0).tolist(), v.max(axis=0).tolist()],
-                "faces": object_faces_count[eid],
-                "vertices": int(len(v)),
-                "appearance": object_appearances[eid],
-                "object_frame": "reviewed_metric_frame" if eid in reviews else "mocap_metric_object_frame",
-            }
-        )
+        asset_entry: dict[str, Any] = {
+            "id": eid,
+            "path": str(mpath),
+            "sha256": msha,
+            "source_mesh_sha256": msha,
+            "source_mesh_center": [0.0, 0.0, 0.0],
+            "uniform_scale": 1.0,
+            "bounds": [v.min(axis=0).tolist(), v.max(axis=0).tolist()],
+            "faces": object_faces_count[eid],
+            "vertices": int(len(v)),
+            "appearance": object_appearances[eid],
+            "object_frame": "reviewed_metric_frame" if eid in reviews else "mocap_metric_object_frame",
+        }
+        if articulated_folded and eid in articulated_folded["parts_by_parent"]:
+            asset_entry["parts"] = copy.deepcopy(articulated_folded["parts_by_parent"][eid])
+        assets_objects.append(asset_entry)
     assets_json_path = assets_dir / "ASSETS.json"
     write_json(
         assets_json_path,
@@ -3144,6 +3388,7 @@ def build_mocap_frontend(
         "sharpa_binding": _file_record(retarget_binding_path),
     }
     artifacts_map.update(review_artifacts)
+    artifacts_map.update(articulated_artifact_files)
     if real_rgb_alignment_path is not None:
         artifacts_map["real_rgb_alignment"] = _file_record(real_rgb_alignment_path)
     if companion_video_path is not None:
@@ -3289,6 +3534,14 @@ def build_mocap_frontend(
         "upstream_contact_provenance": contact_info["upstream_contact_provenance"],
         "retarget_backend": "joint_rgb.retarget" if retarget_fn is None else "injected_retarget_fn",
     }
+    if articulated_folded and articulated_artifact_files:
+        mocap_provenance["articulated_mechanisms"] = copy.deepcopy(articulated_artifact_files["articulated_mechanisms"])
+        mocap_provenance["passive_joint_names"] = list(articulated_folded["passive_joint_names"])
+        mocap_provenance["articulated_records"] = copy.deepcopy(articulated_folded["records"])
+    if auto_mech_report_record is not None:
+        mocap_provenance["auto_mechanism_report"] = copy.deepcopy(auto_mech_report_record)
+        mocap_provenance["mechanism_spec"] = copy.deepcopy(mech_spec_record)
+        mocap_provenance["ambiguous_mechanism_pairs"] = copy.deepcopy(ambiguous_mech_pairs)
     if real_rgb_receipt is not None and real_rgb_alignment_path is not None:
         mocap_provenance["real_rgb_alignment"] = _file_record(real_rgb_alignment_path)
         mocap_provenance["real_rgb_views"] = real_rgb_receipt["provenance_view_descriptors"]
@@ -3576,6 +3829,20 @@ def build_mocap_semantic_spec_and_state(
             raise ValueError(f"{name}: reviewed support differs from the bound scene")
     if set(reviews) != set(front.get("assembly_notes", {}).get("reviewed_static_supports", {})):
         raise ValueError("Reviewed static support missing from the bound scene")
+    articulated_children_s2 = None
+    art_rec = prov.get("articulated_mechanisms") if isinstance(prov, Mapping) else None
+    if isinstance(art_rec, Mapping) and art_rec.get("path"):
+        try:
+            from pass1.frontend.articulated_mocap import load_articulated_children_for_stage2
+        except ImportError:
+            from frontend.articulated_mocap import load_articulated_children_for_stage2
+
+        articulated_children_s2 = load_articulated_children_for_stage2(
+            art_rec,
+            parse_obj_fn=_parse_obj_vertices_faces,
+            checked_fn=checked,
+            read_json_fn=read_json,
+        )
     entity_phases, _, _ = infer_entity_phases_and_load_groups(
         reviewed_supports=reviews,
         object_ids=free_entity_ids,
@@ -3588,6 +3855,7 @@ def build_mocap_semantic_spec_and_state(
         worktop_id=worktop_id,
         contact=contact_arr,
         contact_provenance=upstream_contact_prov if isinstance(upstream_contact_prov, str) else None,
+        articulated_children=articulated_children_s2,
     )
 
     # Build reviewed_frames covering every phase boundary plus evenly spaced interior checkpoints.

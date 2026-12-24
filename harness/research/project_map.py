@@ -9,15 +9,14 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-# Public read-only source directories exported into ``source/`` (NEVER .git, .runs, dist, credentials, private tests).
+# Public read-only source directories exported into ``source/``.
+# Security invariant: NEVER export anti-cheat/audit/judge/loop code (harness/research/, verifier/, cli/, pi/),
+# nor .git, .runs, dist, credentials, or private tests — researchers must not read gate regexes or judge rubrics.
 PUBLIC_SOURCE_SUBDIRS: tuple[str, ...] = (
     "workbench",
     "hardware",
     "core",
     "harness",
-    "verifier",
-    "cli",
-    "pi",
 )
 _EXCLUDED_SUBPATHS: frozenset[str] = frozenset({
     "node_modules",
@@ -26,6 +25,10 @@ _EXCLUDED_SUBPATHS: frozenset[str] = frozenset({
     ".git",
     "tests",
 })
+_EXCLUDED_RELATIVE_PREFIXES: tuple[str, ...] = (
+    "harness/research/",
+    "harness/verifier.py",
+)
 
 
 def _compact_ast_args(args: ast.arguments) -> str:
@@ -84,7 +87,10 @@ def _list_package_files(repo_root: Path, subdirs: tuple[str, ...]) -> list[str]:
                 continue
             if p.suffix.lower() not in (".py", ".mjs", ".js", ".json", ".md"):
                 continue
-            rels.append(p.relative_to(repo_root).as_posix())
+            rel = p.relative_to(repo_root).as_posix()
+            if any(rel.startswith(pref) for pref in _EXCLUDED_RELATIVE_PREFIXES):
+                continue
+            rels.append(rel)
     return rels
 
 
@@ -131,6 +137,12 @@ def generate_project_map(
     """Build a concise, live, unbiased ``PROJECT.md`` matching the actual loaded workbench version."""
     root = Path(repo_root).resolve()
     wb_override = Path(workbench_root).resolve() if workbench_root is not None else None
+    from harness.research.machine_card import (
+        ALLOWED_CARD_TOP_KEYS,
+        ALLOWED_METHOD_KEYS,
+        DEFAULT_MAX_INJECTED_CARD_BYTES,
+        MACHINE_CARD_SCHEMA,
+    )
     from workbench.candidate import Candidate
     from workbench.context import WorkbenchContext
     from workbench.kin_api import KinematicsWorkbenchAPI
@@ -164,8 +176,8 @@ def generate_project_map(
     hw_files = [f for f in files_list if f.startswith("hardware/")]
     core_files = [f for f in files_list if f.startswith("core/")]
     harness_files = [f for f in files_list if f.startswith("harness/")]
-    pi_files = [f for f in files_list if f.startswith("pi/")]
 
+    kin_method_names = [f"`{sig[1:].split('(', 1)[0]}`" for sig in kin_methods]
     lines = [
         "# Project Map (`spline-rpc-clean`)",
         "",
@@ -175,7 +187,7 @@ def generate_project_map(
         "## Quick Start & Unified Help Entry",
         "",
         "- **Unified on-demand API & troubleshooting lookup**: after `ctx = lab.fork(cid)`, call `print(ctx.help())`, `print(ctx.help('kin/'))`, `print(ctx.help('core/row'))`, or `print(ctx.help(search='candidate_id'))`.",
-        "- **`KinematicsWorkbenchAPI` (`ctx.kin`)**: " + ", ".join(kin_methods),
+        "- **`KinematicsWorkbenchAPI` (`ctx.kin`)**: " + ", ".join(kin_method_names) + " (full signatures below or via `ctx.help('kin/<name>')`).",
         "",
         "## Minimal Runnable Example",
         "",
@@ -212,7 +224,7 @@ def generate_project_map(
         "## Mounted Workspace Roots (`files.*`)",
         "",
         "- `source/` (read-only): exported public source tree and this `PROJECT.md`.",
-        "- `history/` (read-only): authorized development trajectories, logs (`HISTORY_INDEX.json`, `SOLVER_EVENTS.jsonl`, `BRANCHES.json`, `BATCHES_INDEX.jsonl`, `checkpoints/*.npz`, `key_controls/*.npz`), and staged reference materials.",
+        "- `history/` (read-only): authorized development trajectories, logs (`HISTORY_INDEX.json`, `SOLVER_EVENTS.jsonl`, `BRANCHES.json`, `BATCHES_INDEX.jsonl`, `checkpoints/*.npz`, `key_controls/*.npz`), and (when exported) cross-task physical trajectories under `history/physical_corpus/PHYSICAL_PANORAMA.json` and `history/physical_corpus/CORPUS_INDEX.json`.",
         "- `worktree/` (read/write in research mode): isolated copy of `workbench/` loaded by fresh subprocess turns.",
         "- `desk/` (read/write private persistent): your notes, analysis scripts, arrays (`.npz`), and reusable helper modules.",
         "  Private files stay private unless explicitly selected via `lab.submit(include=[...], ...)`.",
@@ -223,31 +235,32 @@ def generate_project_map(
         f"- **Workbench (`workbench/`, {len(wb_files)} files)**: " + ", ".join(f"`{f}`" for f in wb_files),
         f"- **Embodiment & Hardware (`hardware/`, {len(hw_files)} files)**: " + ", ".join(f"`{f}`" for f in hw_files[:12]),
         f"- **Simulation & Frozen Contracts (`core/`, {len(core_files)} files)**: `core/sim/bimanual.py`, `core/sim/command_plan.py`, `core/sim/bimanual_replay.py`, `core/frozen/{{export_original_reset,phase_interactions,final_review}}.py`",
-        f"- **Execution & Research Harness (`harness/`, {len(harness_files)} files)**: `harness/native_contract_eval.py`, `harness/service.py`, `harness/verifier.py`, `harness/research/{{cases,history_export,materialize,runner,_worker,snapshot,judge}}.py`",
-        f"- **Host Controllers (`pi/`, {len(pi_files)} files)**: `pi/session.mjs`, `pi/context.mjs`, `pi/research.mjs`, `pi/research_sources.mjs`",
+        f"- **Runtime Execution Harness (`harness/`, {len(harness_files)} files)**: `harness/native_contract_eval.py`, `harness/service.py`",
         "",
         "## Live Public Signatures (Research Sandbox)",
         "",
         "- **`lab` sandbox API**: `lab.list_cases()`, `lab.open(case_id)`, `lab.fork(case_id)`, `lab.budget_status()`, `lab.submit(ref=None, *, include=None, include_workbench=None, deliver=True, track=None, case_id=None, summary='', findings=())`, `lab.attach_image(rel_path, *, caption='')`",
-        "- **`files` sandbox API**: `list`, `read`, `read_lines`, `write`, `exists`, `stat`, `search`, `read_npz`, `write_npz`, `write_image(rel_path, array)` (write custom PNG/JPEG visualizations under `desk/` or `scratch/` and inspect them via `lab.attach_image`).",
+        "- **`files` sandbox API**: `list`, `read`, `read_lines`, `write`, `exists`, `stat`, `search(rel_path, pattern, *, max_hits=50, limit=None, regex=False)`, `read_npz`, `write_npz`, `write_image(rel_path, array)` (write custom PNG/JPEG visualizations under `desk/` or `scratch/` and inspect them via `lab.attach_image`).",
         "- **Visual inspection primitives on `ctx` (use native close-ups before diagnosing contact/posture from scalar drift alone)**:",
         "  - `ctx.show(ref=None, times_s=..., compare=('rgb', 'staged', 'sim'), focus='auto'|'left'|'right', scale='contact_closeup'|'manipulation'|'wide')`: **fastest 1-line native-resolution RGB vs staged vs sim close-up**; rendered comparison sheets are **automatically attached to your turn output** (no manual image assembly or `attach_image` needed).",
         "  - `ctx.read_rgb(t_s)`: returns native-resolution demonstration RGB `uint8 (H,W,3)` plus exact per-frame `K` (`3x3`), `T_world_camera` (`4x4`, OpenCV RDF), `T_camera_world`, `source_pts_s`, `frame_index` (for custom quantitative vision/overlay scripts).",
         "  - `ctx.render_sim(ref=None, t_s=0.0, *, lookat=None, distance=None, azimuth=None, elevation=None, fovy=None, cam_pose=None, K=None, width=640, height=480, collision=False, headlight_gain=None, brightness_gain=None, staged=False)`: free-viewpoint offscreen render on an isolated MuJoCo copy (never mutates `ctx` physics state); save custom plots via `files.write_image` + `lab.attach_image`.",
         "- **Dual-reference wrist telemetry**: `eval_native` telemetry reports both `wrist_drift_vs_pass1` (`reference_source='stage3_retarget'`) and `wrist_drift_vs_video` (`reference_source='raw_video'`) with peak timestamps.",
         "- **`WorkbenchContext` (metered inside lab)**: " + ", ".join(ctx_methods),
+        "- **`KinematicsWorkbenchAPI` (`ctx.kin`) full signatures**: " + ", ".join(kin_methods),
         "- **Note on metered `ctx.eval_native`**: Omit `max_workers` by default so the host applies its configured worker pool (positive integers are accepted and capped by the host `native_workers` budget). Before each MuJoCo call, `[meter]` prints exact planned vs remaining simulation steps.",
         "- **`Candidate`**: " + ", ".join(cand_methods),
         "",
         "## Cross-Turn Code Reuse & Sandbox Rules",
         "",
         "- Every Python turn runs in a fresh isolated process. In-memory variables do NOT persist across turns.",
-        "- **Legal cross-turn reuse**: save reusable helper code to `desk/<module_name>.py` (no leading underscore) using `files.write('desk/my_helper.py', ...)` and `import my_helper` in later turns (automatically AST-audited). Or edit whitelisted `worktree/workbench/{kin_api.py,_kin_comotion.py,kinematics_math.py,_stability_diag.py,_meta_cards.py,contact_diff.py,_research_*.py}`.",
+        "- **Legal cross-turn reuse**: save reusable helper code to `desk/<module_name>.py` (no leading underscore) using `files.write('desk/my_helper.py', ...)` and `import my_helper` in later turns (automatically AST-audited). Or edit whitelisted `worktree/workbench/{kin_api.py,_kin_comotion.py,_kin_contact_ik.py,_kin_contact_bridge.py,_kin_axial_gait.py,_kin_polish.py,_kin_ilc.py,kinematics_math.py,_stability_diag.py,_meta_cards.py,contact_diff.py,_research_*.py}`.",
         "- **Blocked by sandbox**: `open()`, `exec()`, `eval()`, `compile()`, `globals()`, `locals()`, `os`, `sys`, `subprocess`, private `_` attribute access, and direct unmetered `mj_step` on `ctx`.",
         "- **Dynamic dev branching**: to fork from any verified checkpoint, historical branch, or intermediate step (or re-integrate after editing upstream controls), use the host action `{\"action\": \"materialize_case\", \"base_case_id\": \"...\", \"branch_ref\": \"base|checkpoint:<id>|execution:<id>|batch:<batch>/<cand>\", \"start_step\": ..., \"end_reference_time_s\": ...}` (optional `upstream_controls_rel` / `draft_controls_rel` under `desk/` or `scratch/`).",
         "- **Three-track submission (`lab.submit`)**:",
         "  1. `track='dev_candidate'` (pass `ref=<Candidate|RolloutResult|dense_dict>`, `case_id=...`): saves a replayable local-window control for this dev video without leaking into `frozen_A1`/`WORKBENCH.patch`.",
         "  2. `track='method_workbench'` (pass `include=[...]`, `include_workbench=True`): freezes generalizable desk assets and workbench edits for independent cold-start evaluation.",
+        f"     - Optional `desk/A1_CARD.json` (`<= {int(DEFAULT_MAX_INJECTED_CARD_BYTES)}` B): if included, MUST use `schema={MACHINE_CARD_SCHEMA!r}`, top-level keys subset of `{sorted(ALLOWED_CARD_TOP_KEYS)}`, and `methods[i]` keys subset of `{sorted(ALLOWED_METHOD_KEYS)}` (omit `A1_CARD.json` to auto-generate signatures).",
         "  3. `track='negative_finding'` (`deliver=False`, `summary=...`, `findings=[...]`): archives evidenced negative results.",
         "",
         "## Units, Coordinates & Dual Clocks",

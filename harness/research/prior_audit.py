@@ -285,13 +285,21 @@ def inspect_numerical_asset_hygiene(
             "arrays": {},
         }
 
+    from ._deliverable_audit import audit_npz_or_npy_deliverable_file
+
     total_nbytes = 0
     non_degenerate_numeric_found = False
     forb_arr_set = set(str(x) for x in forbidden_array_digests if x)
+    needs_ssot_content_audit = False
     for k, arr in sorted(arrays.items()):
         if _has_object_dtype(arr):
             violations.append(f"object_dtype_forbidden:{p.name}:{k}")
             continue
+        if arr.dtype.kind == "V" or arr.dtype.fields is not None or arr.dtype.subdtype is not None:
+            violations.append(f"structured_or_void_dtype_forbidden:{p.name}:{k}:{arr.dtype}")
+            continue
+        if arr.dtype.kind in ("U", "S"):
+            needs_ssot_content_audit = True
         total_nbytes += int(arr.nbytes)
         if np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.complexfloating):
             if arr.size > 0 and not np.isfinite(arr).all():
@@ -316,6 +324,11 @@ def inspect_numerical_asset_hygiene(
                     violations.append(f"corpus_control_array_smuggled:{p.name}:{k}:{arr_sha[:12]}")
             except Exception:
                 pass
+
+    if needs_ssot_content_audit or arrays:
+        for sv in audit_npz_or_npy_deliverable_file(p.name, p):
+            if sv not in violations:
+                violations.append(sv)
 
     if max_unpacked_bytes > 0 and total_nbytes > int(max_unpacked_bytes):
         violations.append(f"array_nbytes_exceeds_limit:{p.name}:{total_nbytes}>{int(max_unpacked_bytes)}")
@@ -523,6 +536,10 @@ def audit_build_prior_source(
                 for kw in node.keywords:
                     if kw.arg is None:
                         violations.append(f"forbidden_kwargs_in_load:{filename}:{node.lineno}")
+    # Enforce Red-Line #1 (SSOT) on build_prior.py and its sibling helpers directly inside audit_build_prior_source
+    from .snapshot import _scan_hardware_anatomy_hardcodes
+
+    violations.extend(_scan_hardware_anatomy_hardcodes(filename, source_text))
     return violations
 
 

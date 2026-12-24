@@ -52,6 +52,24 @@ def load_contract(record, *, model_hash=None):
         near = vals["near_region_weight"]
         require(near.shape == vals["working_contact"].shape and np.isfinite(near).all() and np.all((near >= 0) & (near <= 1)), "Invalid rehearsal geometry weights")
     require(vals["reference_body_pose"].shape == (len(times), c, 7) and np.isfinite(vals["reference_body_pose"]).all(), "Coupling target poses invalid")
+    passive_names = r.get("passive_joint_names")
+    if passive_names is not None or "reference_passive_qpos" in vals:
+        require(
+            isinstance(passive_names, list)
+            and all(isinstance(name, str) and bool(name.strip()) for name in passive_names)
+            and len(passive_names) == len(set(passive_names)),
+            "Coupling passive_joint_names must be a list of unique non-empty joint names",
+        )
+        if passive_names:
+            require("reference_passive_qpos" in vals, "Coupling reference_passive_qpos missing for passive_joint_names")
+            pq = vals["reference_passive_qpos"]
+            require(
+                pq.shape == (len(times), len(passive_names)) and np.isfinite(pq).all(),
+                "Coupling reference_passive_qpos shape or finiteness invalid",
+            )
+        elif "reference_passive_qpos" in vals:
+            pq = vals["reference_passive_qpos"]
+            require(pq.shape == (len(times), 0), "Coupling reference_passive_qpos must be empty when passive_joint_names is empty")
     require(r["mode_names"] == list(MODE_NAMES) and r["region_names"] == list(REGIONS), "Coupling semantic order changed")
     if mode == REHEARSAL_MODE_GEOMETRIC_INIT:
         require(not any(k in vals for k in _GEOMETRIC_INIT_FORBIDDEN_ARRAYS), "geometric_init_v1 must not contain assisted arrays")

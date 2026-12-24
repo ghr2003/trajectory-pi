@@ -115,6 +115,7 @@ export function computeNormalizedPlanDigest({
   llmConfig = null,
   protocolDigest = '',
   evalTier = null,
+  solveVisualCheck = null,
 }) {
   let normRows;
   if (Array.isArray(caseSpecs) && caseSpecs.length > 0) {
@@ -152,6 +153,7 @@ export function computeNormalizedPlanDigest({
     cases: normRows,
     solve_budget: solveBudget && typeof solveBudget === 'object' ? solveBudget : null,
     llm: normLlm,
+    ...(solveVisualCheck && solveVisualCheck.enabled ? { solve_visual_check: solveVisualCheck } : {}),
   });
 }
 

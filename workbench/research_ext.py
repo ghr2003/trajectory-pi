@@ -283,8 +283,17 @@ def _exposed_signature_str(fn: Callable[..., Any]) -> str:
 
 
 def _snapshot_ctx_data(ctx: Any) -> dict[str, Any] | None:
-    d = getattr(ctx, "data", None)
+    d_int = getattr(ctx, "_data", None)
     m = getattr(ctx, "model", None)
+    if d_int is not None and m is not None and callable(getattr(ctx, "_set_internal_state_bytes", None)):
+        try:
+            spec = int(mujoco.mjtState.mjSTATE_INTEGRATION)
+            buf = np.empty(int(mujoco.mj_stateSize(m, spec)), dtype=np.float64)
+            mujoco.mj_getState(m, d_int, buf, spec)
+            return {"_integration_bytes": buf.tobytes()}
+        except Exception:
+            pass
+    d = d_int if d_int is not None else getattr(ctx, "data", None)
     if d is None or m is None:
         return None
     try:
@@ -306,7 +315,17 @@ def _snapshot_ctx_data(ctx: Any) -> dict[str, Any] | None:
 def _restore_ctx_data(ctx: Any, snap: Mapping[str, Any] | None) -> None:
     if not snap:
         return
-    d = getattr(ctx, "data", None)
+    if "_integration_bytes" in snap:
+        setter = getattr(ctx, "_set_internal_state_bytes", None)
+        if callable(setter):
+            try:
+                setter(snap["_integration_bytes"])
+                return
+            except Exception:
+                pass
+    d = getattr(ctx, "_data", None)
+    if d is None:
+        d = getattr(ctx, "data", None)
     m = getattr(ctx, "model", None)
     if d is None or m is None:
         return
@@ -327,6 +346,9 @@ def _restore_ctx_data(ctx: Any, snap: Mapping[str, Any] | None) -> None:
         if snap.get("xfrc_applied") is not None and int(getattr(m, "nbody", 0)) > 0:
             d.xfrc_applied[:] = snap["xfrc_applied"]
         mujoco.mj_forward(m, d)
+        sync_pub = getattr(ctx, "_sync_public_data", None)
+        if callable(sync_pub):
+            sync_pub()
     except Exception:
         pass
 
@@ -482,6 +504,10 @@ class _BoundExtensionCallable(metaclass=_FrozenProxyMeta):
             raise
         if read_only:
             _restore_ctx_data(ctx, snap)
+        else:
+            sync_pub = getattr(ctx, "_sync_public_data", None)
+            if callable(sync_pub):
+                sync_pub()
         wall_ms = (time.perf_counter() - t0) * 1000.0
         cand_digs: list[str] = []
         _collect_candidate_digests(res, cand_digs)

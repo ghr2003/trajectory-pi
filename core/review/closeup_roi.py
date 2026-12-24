@@ -32,6 +32,10 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import core  # noqa: F401
+from core.sim.passive_joints import (
+    apply_reference_passive_joints,
+    resolve_staged_passive_joint_tracks,
+)
 from library.review_triptych import (
     DEFAULT_FFMPEG_DECODE_TIMEOUT_S,
     _find_ffmpeg_exe,
@@ -989,6 +993,15 @@ def build_staged_snapshot_resolver(
     obj_poses = source.get("object_pose")
     obj_valid = source.get("object_valid")
     scene_t = np.asarray(t_arr, dtype=np.float64)
+    _, pj_pos, pj_qadrs = resolve_staged_passive_joint_tracks(
+        rm,
+        source,
+        expected_names=getattr(b, "monitored", None),
+        controlled_joint_ids=set(int(j) for j in getattr(b, "jids", ())),
+        scene_t=scene_t,
+        coupling_contract=getattr(scene, "coupling_contract", None),
+        coupling_arrays=getattr(scene, "coupling_arrays", None),
+    )
 
     def _resolve_staged(t_s: float) -> Mapping[str, Any] | None:
         ri = int(np.argmin(np.abs(scene_t - float(t_s))))
@@ -1028,6 +1041,8 @@ def build_staged_snapshot_resolver(
                 pose = obj_initial[sidx]
             if pose is not None and _is_valid_se3(pose):
                 set_free(rm, rd_staged, fid, pose)
+        if pj_qadrs:
+            apply_reference_passive_joints(rm, rd_staged, pj_qadrs, pj_pos[ri])
         rd_staged.time = float(scene_t[ri])
         mujoco.mj_forward(rm, rd_staged)
         state_vec = np.zeros((int_sz,), dtype=np.float64)

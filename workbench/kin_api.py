@@ -18,9 +18,8 @@ from ._arm_alignment import (
     resolve_scene_arm_alignment,
 )
 from ._kin_comotion import (
-    compute_contact_lag,
     resolve_object_reference_track,
-    solve_object_contact_comotion,
+    resolve_passive_joint_reference_track,
 )
 from ._mesh_witness import (
     _point_to_triangles_closest_and_dist,
@@ -73,9 +72,59 @@ def _joint_limits(model: mujoco.MjModel, jid: int, aid: int | None) -> tuple[flo
         lo = max(lo, float(model.jnt_range[jid, 0]))
         hi = min(hi, float(model.jnt_range[jid, 1]))
     if aid is not None and 0 <= aid < int(model.nu) and bool(model.actuator_ctrllimited[aid]):
-        lo = max(lo, float(model.actuator_ctrlrange[aid, 0]))
-        hi = min(hi, float(model.actuator_ctrlrange[aid, 1]))
+        from ._kin_hand_geom import resolve_affine_position_servo_map
+
+        try:
+            smap = resolve_affine_position_servo_map(
+                model,
+                np.array([int(aid)], dtype=np.int32),
+                np.array([int(jid)], dtype=np.int32),
+                'joint_limits',
+            )
+            dq_du = float(smap['dq_du'][0])
+            q_off = float(smap['q_offset'][0])
+            u_lo, u_hi = float(model.actuator_ctrlrange[aid, 0]), float(model.actuator_ctrlrange[aid, 1])
+            q_a = dq_du * u_lo + q_off
+            q_b = dq_du * u_hi + q_off
+            lo = max(lo, min(q_a, q_b))
+            hi = min(hi, max(q_a, q_b))
+        except ValueError:
+            # Non-position actuator (e.g. torque/velocity drive): ctrlrange is not in joint-angle units.
+            pass
     return (lo, hi)
+
+
+def _ctrl_to_joint_eq(model: mujoco.MjModel | None, ctrl_mat: np.ndarray, aids: Sequence[int]) -> np.ndarray:
+    """Map control targets to equilibrium joint angles using SSOT ``resolve_affine_position_servo_map``."""
+    out = np.asarray(ctrl_mat, dtype=np.float64).copy()
+    if model is None or out.ndim != 2 or out.shape[1] != len(aids) or len(aids) == 0:
+        return out
+    from ._kin_hand_geom import resolve_affine_position_servo_map
+
+    nu = int(model.nu)
+    njnt = int(model.njnt)
+    trn_joint = int(mujoco.mjtTrn.mjTRN_JOINT)
+    for col, aid_raw in enumerate(aids):
+        aid = int(aid_raw)
+        if not (0 <= aid < nu) or int(model.actuator_trntype[aid]) != trn_joint:
+            out[:, col] = np.nan
+            continue
+        jid = int(model.actuator_trnid[aid, 0])
+        if not (0 <= jid < njnt):
+            out[:, col] = np.nan
+            continue
+        try:
+            smap = resolve_affine_position_servo_map(
+                model,
+                np.array([aid], dtype=np.int32),
+                np.array([jid], dtype=np.int32),
+                'fidelity',
+            )
+            out[:, col] = out[:, col] * float(smap['dq_du'][0]) + float(smap['q_offset'][0])
+        except ValueError:
+            out[:, col] = np.nan
+            continue
+    return out
 
 
 def discover_active_chains(
@@ -408,17 +457,23 @@ def _mesh_hull_cache_entry(model: mujoco.MjModel, mesh_id: int) -> dict[str, Any
         eqs = np.asarray(hull.equations, dtype=np.float64)
         tris = np.asarray(verts[hull.simplices], dtype=np.float64)
         tri_normals = np.zeros((len(tris), 3), dtype=np.float64)
-        for idx, tri in enumerate(tris):
-            fc = np.mean(tri, axis=0)
-            fn = np.cross(tri[1] - tri[0], tri[2] - tri[0])
-            fn_norm = float(np.linalg.norm(fn))
-            if fn_norm > 1e-12:
-                fn = fn / fn_norm
-                if float(np.dot(fn, fc - center)) < 0.0:
-                    fn = -fn
-            elif idx < len(eqs):
-                fn = _unit_vec(eqs[idx, :3])
-            tri_normals[idx] = fn
+        if len(tris) > 0:
+            fc = np.mean(tris, axis=1)
+            fn = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+            fn_norm = np.linalg.norm(fn, axis=1)
+            good = fn_norm > 1e-12
+            if np.any(good):
+                tri_normals[good] = fn[good] / fn_norm[good, None]
+                flip = good & (np.einsum('ij,ij->i', tri_normals, fc - center[None, :]) < 0.0)
+                if np.any(flip):
+                    tri_normals[flip] *= -1.0
+            if np.any(~good) and len(eqs) == len(tris):
+                bad_idx = np.flatnonzero(~good)
+                en = eqs[bad_idx, :3]
+                en_norm = np.linalg.norm(en, axis=1)
+                ok_e = en_norm > 1e-12
+                if np.any(ok_e):
+                    tri_normals[bad_idx[ok_e]] = en[ok_e] / en_norm[ok_e, None]
         return {
             'verts': verts,
             'center': center,
@@ -717,13 +772,14 @@ def compute_all_chain_fidelity(
                     for hs, hm in hands_meta_map.items():
                         aids = [int(a) for a in (hm.get('actuator_ids') or ()) if 0 <= int(a) < ctrl.shape[1]]
                         if aids:
-                            q_mat_by_side[hs] = np.asarray(ctrl[:, aids], dtype=np.float64)
+                            q_mat_by_side[hs] = _ctrl_to_joint_eq(model, ctrl[:, aids], aids)
                             q_jnames_by_side[hs] = [str(n) for n in (hm.get('joint_names') or ())]
                             q_aids_by_side[hs] = aids
                 else:
-                    q_mat_by_side['default'] = np.asarray(ctrl, dtype=np.float64)
+                    all_aids = list(range(ctrl.shape[1]))
+                    q_mat_by_side['default'] = _ctrl_to_joint_eq(model, ctrl, all_aids)
                     q_jnames_by_side['default'] = act_names
-                    q_aids_by_side['default'] = list(range(ctrl.shape[1]))
+                    q_aids_by_side['default'] = all_aids
 
     # Slice time window
     w0 = float(t0) if t0 is not None else (float(times_s[0]) if times_s.size else 0.0)
@@ -915,7 +971,7 @@ class KinematicsWorkbenchAPI:
             return self._arm_alignment
         align = resolve_scene_arm_alignment(
             self._ctx.model,
-            self._ctx.data,
+            getattr(self._ctx, '_data', self._ctx.data),
             model_meta=self._ctx._static_meta,
             scene=self._ctx._scene,
             ref_tracks=self._ctx._ref_tracks,
@@ -1030,27 +1086,27 @@ class KinematicsWorkbenchAPI:
             reason='arm_kinematics_twin_unavailable',
         )
 
-    def surface_alignment(
+    def _surface_alignment(
         self,
         *args: Any,
         distmax_m: float = 5.0,
     ) -> list[dict[str, Any]]:
-        """Read-only convex-hull / primitive surface center, distance, and outward normal alignment.
+        """Internal convex-hull / primitive surface center, distance, and outward normal alignment.
 
-        Accepts either ``surface_alignment(link_ids, obj_id)`` (uses ``ctx.model, ctx.data``) or
-        ``surface_alignment(model, data, link_ids, obj_id)``.
+        Accepts either ``_surface_alignment(link_ids, obj_id)`` (uses ``ctx.model, ctx.data``) or
+        ``_surface_alignment(model, data, link_ids, obj_id)``.
         """
         if len(args) == 2:
-            model, data, link_ids, obj_id = self._ctx.model, self._ctx.data, args[0], args[1]
+            model, data, link_ids, obj_id = self._ctx.model, getattr(self._ctx, '_data', self._ctx.data), args[0], args[1]
         elif len(args) == 4:
             model, data, link_ids, obj_id = args[0], args[1], args[2], args[3]
         else:
             raise TypeError(
-                'surface_alignment expects (link_ids, obj_id) or (model, data, link_ids, obj_id), '
+                '_surface_alignment expects (link_ids, obj_id) or (model, data, link_ids, obj_id), '
                 f'got {len(args)} positional arguments'
             )
         m = self._ctx.model if model is None else model
-        d = self._ctx.data if data is None else data
+        d = getattr(self._ctx, '_data', self._ctx.data) if data is None else data
         meta_for_res = self._ctx._static_meta if m is self._ctx.model else None
         obj_bid, obj_explicit_gid = _resolve_body_or_geom(m, obj_id, model_meta=meta_for_res)
         obj_geoms = _body_geoms_for_surface(m, obj_bid, obj_explicit_gid)
@@ -1265,67 +1321,6 @@ class KinematicsWorkbenchAPI:
             hull_cache=self._hull_cache,
         )
 
-    def scan_hand_gaps(
-        self,
-        cand: Any,
-        side: str,
-        obj_id: Any,
-        times_s: Sequence[float] | np.ndarray,
-        geom_ids: Sequence[int] | np.ndarray | None = None,
-    ) -> dict[str, Any]:
-        """Evaluate command-pose signed gaps of ``cand`` against ``obj_id``'s reference track at ``times_s``.
-
-        Returns all ``hand_gaps`` arrays plus sampled command times ``t``, command indices ``ix``,
-        interpolated ``obj_pose``, object-frame witness points ``local[N,G,3]``, and object-frame
-        separation directions ``direction_local[N,G,3]``.
-        """
-        from ._kin_hand_geom import scan_hand_gaps_along_reference
-
-        return scan_hand_gaps_along_reference(self._ctx, self, cand, side, obj_id, times_s, geom_ids)
-
-    def fit_hand_landmarks(
-        self,
-        cand: Any,
-        side: str,
-        geom_ids: Sequence[int] | np.ndarray,
-        t_range: Sequence[float],
-        goal_world_m: Any,
-        *,
-        weight: Any = 1.0,
-        sigma_m: float = 0.001,
-        pos_m: Any = 0.004,
-        rot_rad: Any = 0.035,
-        joint_rad: Any = 0.12,
-        iters: int = 6,
-        smooth_s: float = 0.025,
-        ramp_s: float = 0.1,
-    ) -> tuple[Candidate, dict[str, Any]]:
-        """Damped Gauss-Newton IK fitting selected collision-geom centers toward ``goal_world_m`` over ``t_range``.
-
-        Returns ``(edited_cand, info)`` without mutating ``cand`` or ``ctx.data``. Regularization scales
-        ``pos_m``, ``rot_rad``, ``joint_rad`` can be scalars or per-axis arrays (0 locks an axis); deltas are
-        clipped to actuator bounds, optionally Gaussian-smoothed (``smooth_s``), and quintic-tapered (``ramp_s``).
-        """
-        from ._kin_hand_geom import fit_hand_landmarks as _fit_hand_landmarks
-
-        return _fit_hand_landmarks(
-            self._ctx,
-            self,
-            cand,
-            side,
-            geom_ids,
-            t_range,
-            goal_world_m,
-            weight=weight,
-            sigma_m=sigma_m,
-            pos_m=pos_m,
-            rot_rad=rot_rad,
-            joint_rad=joint_rad,
-            iters=iters,
-            smooth_s=smooth_s,
-            ramp_s=ramp_s,
-        )
-
     def force_to_ctrl_delta(
         self,
         side: str,
@@ -1393,19 +1388,18 @@ class KinematicsWorkbenchAPI:
         """Return authoritative reference 6-DoF pose trajectory for ``obj_id``."""
         return resolve_object_reference_track(self._ctx, obj_id, t0=t0, t1=t1)
 
-    def contact_lag(
+    def passive_joint_reference_track(
         self,
-        row: Any = 'actual',
-        t: float | None = None,
+        joint_or_part: Any,
         *,
-        t_range: Sequence[float] | None = None,
-        times_s: Sequence[float] | None = None,
-        side: str | None = None,
-    ) -> dict[str, Any]:
-        """Measure per-chain commanded-vs-actual joint lag (q_cmd - q_actual) and contact normal forces."""
-        return compute_contact_lag(
-            self._ctx, self, row=row, t=t, t_range=t_range, times_s=times_s, side=side
-        )
+        t0: float | None = None,
+        t1: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Return authoritative scalar passive-joint reference trajectory from scene coupling data, or ``None``."""
+        from ._kin_articulated_core import resolve_mechanism_record
+
+        rec = resolve_mechanism_record(self._ctx, joint_or_part)
+        return resolve_passive_joint_reference_track(self._ctx, rec['joint_name'], t0=t0, t1=t1)
 
     def clearance_map(
         self,
@@ -1418,70 +1412,921 @@ class KinematicsWorkbenchAPI:
         from ._primitives import compute_clearance_map
         return compute_clearance_map(self._ctx, self, obj_id, side=side, t=t, ref=ref)
 
-    def align_and_preload(
+    def sample_keyframe(self, cand: Any, side: str, t_s: float) -> dict[str, Any]:
+        """Sample nearest command-start hand keyframe ``{'t_s', 'pos_m', 'quat_wxyz', 'ctrl'}`` from ``cand``."""
+        from ._kin_contact_ik import sample_hand_keyframe
+        return sample_hand_keyframe(cand, side, t_s)
+
+    def transport_keyframe(
+        self,
+        keyframe: Any,
+        from_obj_pose: Sequence[float] | np.ndarray,
+        to_obj_pose: Sequence[float] | np.ndarray,
+    ) -> dict[str, Any]:
+        """Rigidly transport a hand keyframe between two 7D world object poses ``(xyz + wxyz)``."""
+        from ._kin_contact_ik import transport_hand_keyframe
+        return transport_hand_keyframe(keyframe, from_obj_pose, to_obj_pose, nu=int(self._ctx.model.nu))
+
+    def fit_contact_keyframe(
+        self,
+        side: str,
+        obj_id: Any,
+        obj_pose: Any,
+        prior_key: Any,
+        *,
+        goals: Mapping[int | str, Sequence[float] | np.ndarray] | None = None,
+        gaps: Mapping[int | str, float] | None = None,
+        pins: Mapping[int | str, tuple[Sequence[float] | np.ndarray, Sequence[float] | np.ndarray]] | None = None,
+        init_key: Any = None,
+        clear_m: float | None = 0.0015,
+        digit_clear_m: float | None = None,
+        floor_z_m: float | None = 0.0,
+        prior_scale: Sequence[float] = (0.015, 0.14, 0.24),
+        local_sigma_m: float | None = None,
+        goal_sigma_m: float = 0.003,
+        gap_sigma_m: float = 0.0008,
+        pin_sigma_m: float = 0.00025,
+        max_iters: int = 12,
+        snap_limits: bool = True,
+        limit_snap_tol_rad: float = 1e-4,
+        digit_scan_margin_m: float = 0.006,
+        step_limit_scale: float = 0.65,
+        max_step_fraction: float = 0.8,
+        conv_tol: float = 3e-3,
+    ) -> dict[str, Any]:
+        """Bounded damped least-squares contact-keyframe IK (private ``MjData``, zero ``ctx.data`` edits)."""
+        from ._kin_contact_ik import fit_contact_keyframe as _fit_contact_keyframe
+        return _fit_contact_keyframe(
+            self._ctx,
+            self,
+            side,
+            obj_id,
+            obj_pose,
+            prior_key,
+            goals=goals,
+            gaps=gaps,
+            pins=pins,
+            init_key=init_key,
+            clear_m=clear_m,
+            digit_clear_m=digit_clear_m,
+            floor_z_m=floor_z_m,
+            prior_scale=prior_scale,
+            local_sigma_m=local_sigma_m,
+            goal_sigma_m=goal_sigma_m,
+            gap_sigma_m=gap_sigma_m,
+            pin_sigma_m=pin_sigma_m,
+            max_iters=max_iters,
+            snap_limits=snap_limits,
+            limit_snap_tol_rad=limit_snap_tol_rad,
+            digit_scan_margin_m=digit_scan_margin_m,
+            step_limit_scale=step_limit_scale,
+            max_step_fraction=max_step_fraction,
+            conv_tol=conv_tol,
+        )
+
+    def apply_contact_preload(
+        self,
+        side: str,
+        obj_id: Any,
+        obj_pose: Any,
+        keyframe: Any,
+        normal_forces_n: Mapping[int | str, float],
+        *,
+        clip_to_bounds: bool = True,
+    ) -> dict[str, Any]:
+        """Apply inward normal preload forces (N) by geom ID, ``chain_id``, or ``region_tag`` via SSOT ``force_to_ctrl_delta``."""
+        from ._kin_contact_ik import apply_contact_preload as _apply_contact_preload
+        return _apply_contact_preload(
+            self._ctx,
+            self,
+            side,
+            obj_id,
+            obj_pose,
+            keyframe,
+            normal_forces_n,
+            clip_to_bounds=clip_to_bounds,
+        )
+
+    def roll_contact_keyframes(
+        self,
+        side: str,
+        obj_id: Any,
+        obj_pose: Any,
+        start_key: Any,
+        target_prior: Any,
+        *,
+        pin_geom_ids: Sequence[int | str],
+        steps: int = 4,
+        gap_m: float = 0.0,
+        **fit_kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        """Multi-step material-point-pinned contact rolling continuation between two postures on ``obj_id``."""
+        from ._kin_contact_ik import roll_contact_keyframes as _roll_contact_keyframes
+        return _roll_contact_keyframes(
+            self._ctx,
+            self,
+            side,
+            obj_id,
+            obj_pose,
+            start_key,
+            target_prior,
+            pin_geom_ids=pin_geom_ids,
+            steps=steps,
+            gap_m=gap_m,
+            **fit_kwargs,
+        )
+
+    def continue_moving_contact(
         self,
         cand: Any,
+        side: str,
         obj_id: Any,
-        chain_ids: Any,
-        t_range: Sequence[float],
-        preload_n: float | Mapping[str, float] | Sequence[float] = 2.0,
+        targets: Sequence[tuple[float, Any, Mapping[int | str, Sequence[float] | np.ndarray]]],
         *,
-        clearance_m: float | Mapping[str, float] | Sequence[float] = 0.0,
-        track_object: bool = False,
-        anchor_t: float | None = None,
-        ramp_s: float = 0.05,
-    ) -> Any:
-        """Align selected chains onto ``obj_id`` and apply physical virtual-work force preload (``EditOutcome``)."""
-        from ._primitives import align_and_preload_chains
-        return align_and_preload_chains(
+        history_weight: float = 0.35,
+        gap_m: float = 0.0004,
+        preload_n: float = 1.0,
+        **fit_kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        """Warm-started contact-keyframe continuation along a moving object ``[(t_s, obj_pose, goals), ...]``."""
+        from ._kin_contact_ik import continue_moving_contact as _continue_moving_contact
+        return _continue_moving_contact(
             self._ctx,
             self,
             cand,
+            side,
             obj_id,
-            chain_ids,
-            t_range,
+            targets,
+            history_weight=history_weight,
+            gap_m=gap_m,
             preload_n=preload_n,
-            clearance_m=clearance_m,
-            track_object=track_object,
-            anchor_t=anchor_t,
-            ramp_s=ramp_s,
+            **fit_kwargs,
         )
 
-    def follow_object_contacts(
+    def interpolate_hand_path(
         self,
-        cand: Candidate | RolloutResult,
-        obj_id: Any,
-        chain_ids: Any,
+        cand: Any,
+        side: str,
+        keyframes: Sequence[Any],
         *,
+        obj_track: Any = None,
+        smooth_s: float = 0.03,
+        ramp_in_s: float = 0.15,
+        end_s: float | None = None,
+        ramp_out_s: float = 0.0,
+    ) -> Candidate:
+        """PCHIP-interpolate ordered hand keyframes in object or world frame with $C^2$ ramps and bound clamping."""
+        from ._kin_contact_ik import interpolate_hand_path as _interpolate_hand_path
+        return _interpolate_hand_path(
+            self._ctx,
+            cand,
+            side,
+            keyframes,
+            obj_track=obj_track,
+            smooth_s=smooth_s,
+            ramp_in_s=ramp_in_s,
+            end_s=end_s,
+            ramp_out_s=ramp_out_s,
+        )
+
+    def sample_contact_loads(
+        self,
+        row: RolloutResult,
+        side: str,
+        obj_id: Any,
         t_range: Sequence[float],
-        anchor_t: float | None = None,
-        normal_preload_m: float | Mapping[str, float] | Sequence[float] = 0.0,
-        ramp_s: float = 0.05,
-        move_wrist: bool = True,
-        move_joints: bool = True,
-        damping: float = _DLS_DEFAULT_DAMPING,
-        max_joint_step_rad: float = _DLS_DEFAULT_MAX_JOINT_STEP_RAD,
-        sample_dt_s: float | None = None,
-        return_info: bool = False,
-    ) -> Candidate | tuple[Candidate, dict[str, Any]]:
-        """Co-move active chains (and optionally wrists) along ``obj_id``'s reference 6-DoF trajectory with inward surface-normal preload."""
-        from ._primitives import unwrap_candidate
-        return solve_object_contact_comotion(
+        *,
+        n_samples: int = 101,
+        force_threshold_n: float = 0.05,
+    ) -> dict[str, Any]:
+        """Sample actual executed contact normal forces (N) by region/chain & geom on a private ``MjData``."""
+        from ._kin_polish import sample_contact_loads as _sample_contact_loads
+        return _sample_contact_loads(
+            self._ctx,
+            row,
+            side,
+            obj_id,
+            t_range,
+            n_samples=n_samples,
+            force_threshold_n=force_threshold_n,
+        )
+
+    def review_rollout(
+        self,
+        row: RolloutResult,
+        side: str,
+        t_range: Sequence[float],
+        *,
+        obj_id: Any = None,
+        n_samples: int = 61,
+        include_trace: bool = False,
+        force_threshold_n: float = 0.05,
+        onset_fraction: float = 1.0 / 3.0,
+        pre_onset_window_s: float = 0.05,
+    ) -> dict[str, Any]:
+        """Compare executed rollout vs raw video (wrist, wrist-frame ``posture_mm``, per-chain ``chain_tip_review``, loads, and object tilt)."""
+        from ._kin_polish import review_rollout as _review_rollout
+        return _review_rollout(
             self._ctx,
             self,
-            unwrap_candidate(cand),
-            obj_id,
-            chain_ids,
-            t_range=t_range,
-            anchor_t=anchor_t,
-            normal_preload_m=normal_preload_m,
+            row,
+            side,
+            t_range,
+            obj_id=obj_id,
+            n_samples=n_samples,
+            include_trace=include_trace,
+            force_threshold_n=force_threshold_n,
+            onset_fraction=onset_fraction,
+            pre_onset_window_s=pre_onset_window_s,
+        )
+
+    def polish_trajectory(
+        self,
+        row: RolloutResult,
+        side: str,
+        t_range: Sequence[float],
+        *,
+        strengths: float | Sequence[float] = (0.2, 0.45, 0.8),
+        chains: Sequence[str] | None = None,
+        step_s: float = 0.05,
+        smooth_s: float = 0.105,
+        ramp_s: float = 0.35,
+        prior_scale: Sequence[float] = (0.014, 0.135, 0.35),
+        pin_sigma_m: float = 0.0004,
+        clear_m: float = 0.004,
+        self_clear_m: float = 0.0008,
+        clear_sigma_m: float = 0.00065,
+        anchor_m: float = 0.0,
+        joint_weight: float = 1.0,
+        guard_s: float = 0.0,
+        hold_end: bool = False,
+        max_iters: int = 6,
+        bound_penalty_weight: float = 500.0,
+        guard_pad_s: float = 0.055,
+        inner_iters: int = 4,
+        step_limit_scale: float = 0.56,
+        max_step_fraction: float = 0.62,
+        clear_scan_margin_m: float = 0.012,
+    ) -> list[Candidate]:
+        """Contact-pinned banded-Cholesky trajectory polish pulling toward raw video tracks (zero rollouts)."""
+        from ._kin_polish import polish_trajectory as _polish_trajectory
+        return _polish_trajectory(
+            self._ctx,
+            self,
+            row,
+            side,
+            t_range,
+            strengths=strengths,
+            chains=chains,
+            step_s=step_s,
+            smooth_s=smooth_s,
             ramp_s=ramp_s,
-            move_wrist=move_wrist,
-            move_joints=move_joints,
-            damping=damping,
-            max_joint_step_rad=max_joint_step_rad,
+            prior_scale=prior_scale,
+            pin_sigma_m=pin_sigma_m,
+            clear_m=clear_m,
+            self_clear_m=self_clear_m,
+            clear_sigma_m=clear_sigma_m,
+            anchor_m=anchor_m,
+            joint_weight=joint_weight,
+            guard_s=guard_s,
+            hold_end=hold_end,
+            max_iters=max_iters,
+            bound_penalty_weight=bound_penalty_weight,
+            guard_pad_s=guard_pad_s,
+            inner_iters=inner_iters,
+            step_limit_scale=step_limit_scale,
+            max_step_fraction=max_step_fraction,
+            clear_scan_margin_m=clear_scan_margin_m,
+        )
+
+    def trim_carry_pose(
+        self,
+        row: RolloutResult,
+        side: str,
+        obj_id: Any,
+        t_range: Sequence[float],
+        *,
+        gains: float | Sequence[float] = (0.35, 0.65, 0.95),
+        ramp_s: float = 0.22,
+        blur_s: float = 0.095,
+        lead_s: float = 0.02,
+        limit_m: float = 0.024,
+        limit_deg: float = 19.0,
+        position_weight: float = 1.0,
+        rotation_weight: float = 1.0,
+        pivot_weight: float = 1.0,
+        max_error_deg: float = 90.0,
+        hold_end: bool = False,
+        sample_dt_s: float = 0.012,
+        relative_to: Any = None,
+    ) -> list[Candidate]:
+        """Bounded ILC carry-pose trimming pivoted about ``obj_id`` (optional ``relative_to`` frame; zero rollouts)."""
+        from ._kin_ilc import trim_carry_pose as _trim_carry_pose
+        return _trim_carry_pose(
+            self._ctx,
+            self,
+            row,
+            side,
+            obj_id,
+            t_range,
+            gains=gains,
+            ramp_s=ramp_s,
+            blur_s=blur_s,
+            lead_s=lead_s,
+            limit_m=limit_m,
+            limit_deg=limit_deg,
+            position_weight=position_weight,
+            rotation_weight=rotation_weight,
+            pivot_weight=pivot_weight,
+            max_error_deg=max_error_deg,
+            hold_end=hold_end,
             sample_dt_s=sample_dt_s,
-            return_info=return_info,
+            relative_to=relative_to,
+        )
+
+    def retime_hand_window(
+        self,
+        cand: Any,
+        side: str,
+        times_s: Sequence[float],
+        delay_s: float,
+    ) -> Candidate:
+        """Smoothly delay or advance one hand over a 4-knot envelope ``(on, full, fade, off)``."""
+        from ._kin_ilc import retime_hand_window as _retime_hand_window
+        return _retime_hand_window(self._ctx, cand, side, times_s, delay_s)
+
+    def swing_about_object(
+        self,
+        cand: Any,
+        side: str,
+        obj_id: Any,
+        times_s: Sequence[float],
+        rotvec_deg: Sequence[float] | np.ndarray,
+        *,
+        translate_m: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
+    ) -> Candidate:
+        """Apply smooth 4-knot world rotation (``rotvec_deg``) about ``obj_id``'s reference track plus ``translate_m``."""
+        from ._kin_ilc import swing_about_object as _swing_about_object
+        return _swing_about_object(
+            self._ctx,
+            self,
+            cand,
+            side,
+            obj_id,
+            times_s,
+            rotvec_deg,
+            translate_m=translate_m,
+        )
+
+    def detect_rotation_strokes(
+        self,
+        obj_id: Any,
+        *,
+        t_range: Sequence[float] | None = None,
+        axis_world: Sequence[float] | np.ndarray | None = None,
+        min_speed_deg_s: float = 30.0,
+        min_arc_deg: float = 8.0,
+        merge_gap_s: float = 0.18,
+        smooth_s: float = 0.032,
+        side: str | None = None,
+    ) -> dict[str, Any]:
+        """Segment active axial-rotation bursts and inter-stroke reset windows from ``object_reference_track``."""
+        from ._kin_axial_gait import detect_rotation_strokes as _detect_rotation_strokes
+        return _detect_rotation_strokes(
+            self._ctx,
+            self,
+            obj_id,
+            t_range=t_range,
+            axis_world=axis_world,
+            min_speed_deg_s=min_speed_deg_s,
+            min_arc_deg=min_arc_deg,
+            merge_gap_s=merge_gap_s,
+            smooth_s=smooth_s,
+            side=side,
+        )
+
+    def plan_axial_gait(
+        self,
+        cand: Any,
+        side: str,
+        obj_id: Any,
+        strokes: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+        *,
+        axis_world: Sequence[float] | np.ndarray | None = None,
+        contact_geoms: Sequence[int | str] | None = None,
+        counter_side: str | None = None,
+        counter_angle_gain: float = 0.0,
+        normal_force_n: float = 4.0,
+        tangential_force_n: float = 0.0,
+        reset_normal_force_n: float = 0.0,
+        open_margin_m: float = 0.004,
+        axial_lift_m: float = 0.0,
+        stroke_axial_relief_m: float = 0.0,
+        unwind_fraction: float = 1.0,
+        stroke_scale: float = 1.0,
+        stroke_overrides: Mapping[int, Mapping[str, float]] | None = None,
+        knot_stride: int = 4,
+        ramp_s: float = 0.10,
+        smooth_s: float = 0.030,
+        lead_s: float = 0.0,
+        compensate_damping: bool = True,
+        prior_scale: Sequence[float] = (0.015, 0.14, 0.24),
+        pad_sigma_m: float = 0.0004,
+        orient_sigma_rad: float = 0.15,
+        auto_contact_tol_m: float = 0.002,
+        max_iters: int = 6,
+        exit_window_s: Sequence[float] | None = None,
+        exit_open_m: float = 0.010,
+        exit_lift_m: float = 0.012,
+        pad_schedule: Mapping[str, Any] | None = None,
+        self_clear_m: float | None = None,
+        self_clear_sigma_m: float = 0.0001,
+    ) -> Candidate:
+        """Synthesize a multi-stroke axial-rotation + release/reposition gait Candidate (zero hidden rollouts)."""
+        from ._kin_axial_gait import plan_axial_gait as _plan_axial_gait
+        return _plan_axial_gait(
+            self._ctx,
+            self,
+            cand,
+            side,
+            obj_id,
+            strokes,
+            axis_world=axis_world,
+            contact_geoms=contact_geoms,
+            counter_side=counter_side,
+            counter_angle_gain=counter_angle_gain,
+            normal_force_n=normal_force_n,
+            tangential_force_n=tangential_force_n,
+            reset_normal_force_n=reset_normal_force_n,
+            open_margin_m=open_margin_m,
+            axial_lift_m=axial_lift_m,
+            stroke_axial_relief_m=stroke_axial_relief_m,
+            unwind_fraction=unwind_fraction,
+            stroke_scale=stroke_scale,
+            stroke_overrides=stroke_overrides,
+            knot_stride=knot_stride,
+            ramp_s=ramp_s,
+            smooth_s=smooth_s,
+            lead_s=lead_s,
+            compensate_damping=compensate_damping,
+            prior_scale=prior_scale,
+            pad_sigma_m=pad_sigma_m,
+            orient_sigma_rad=orient_sigma_rad,
+            auto_contact_tol_m=auto_contact_tol_m,
+            max_iters=max_iters,
+            exit_window_s=exit_window_s,
+            exit_open_m=exit_open_m,
+            exit_lift_m=exit_lift_m,
+            pad_schedule=pad_schedule,
+            self_clear_m=self_clear_m,
+            self_clear_sigma_m=self_clear_sigma_m,
+        )
+
+    def synthesize_contact_span(
+        self,
+        cand: Any,
+        side: str,
+        obj_id: Any,
+        t_span: Sequence[float],
+        keyframe: Mapping[str, Any],
+        *,
+        normal_forces: Mapping[int | str, float] | Sequence[Mapping[int | str, float]] | None = None,
+        entry_s: float = 0.30,
+        exit_s: float = 0.30,
+        entry_lift_m: float = 0.010,
+        clear_m: float = 0.005,
+        digit_clear_m: float | None = 0.0008,
+        lead_s: float = 0.12,
+        smooth_s: float = 0.030,
+        guide_source: str = 'video',
+        guide_alpha: float = 1.0,
+        transition_knots: int = 5,
+        prior_scale: Sequence[float] = (0.015, 0.14, 0.24),
+        gap_sigma_m: float = 0.0008,
+        floor_z_m: float | None = 0.0,
+        max_iters: int = 10,
+    ) -> Candidate | list[Candidate]:
+        """Build clearance-projected entry, loaded object-relative carry, and exit Candidate(s) in one call."""
+        from ._kin_contact_bridge import synthesize_contact_span as _synthesize_contact_span
+        return _synthesize_contact_span(
+            self._ctx,
+            self,
+            cand,
+            side,
+            obj_id,
+            t_span,
+            keyframe,
+            normal_forces=normal_forces,
+            entry_s=entry_s,
+            exit_s=exit_s,
+            entry_lift_m=entry_lift_m,
+            clear_m=clear_m,
+            digit_clear_m=digit_clear_m,
+            lead_s=lead_s,
+            smooth_s=smooth_s,
+            guide_source=guide_source,
+            guide_alpha=guide_alpha,
+            transition_knots=transition_knots,
+            prior_scale=prior_scale,
+            gap_sigma_m=gap_sigma_m,
+            floor_z_m=floor_z_m,
+            max_iters=max_iters,
+        )
+
+    def discover_contact_spans(
+        self,
+        cand: Any = None,
+        *,
+        entities: Sequence[str] | None = None,
+        sides: Sequence[str] | None = None,
+        near_margin_m: float = 0.018,
+        tip_bias_m: float = 0.002,
+        accel_smooth_s: float = 0.04,
+        safety_factor: float = 2.0,
+        min_carry_force_n: float = 3.0,
+        contact_force_n: float = 1.0,
+        inertial_accel_cap_g: float = 2.0,
+    ) -> list[dict[str, Any]]:
+        """Discover contiguous contract spans, contact pads, bimanual partners, and physics-derived force estimates."""
+        from ._kin_span_compiler import discover_contact_spans as _discover_contact_spans
+        return _discover_contact_spans(
+            self._ctx,
+            self,
+            cand=cand,
+            entities=entities,
+            sides=sides,
+            near_margin_m=near_margin_m,
+            tip_bias_m=tip_bias_m,
+            accel_smooth_s=accel_smooth_s,
+            safety_factor=safety_factor,
+            min_carry_force_n=min_carry_force_n,
+            contact_force_n=contact_force_n,
+            inertial_accel_cap_g=inertial_accel_cap_g,
+        )
+
+    def balance_contact_forces(
+        self,
+        obj_id: Any,
+        obj_pose: Any,
+        contacts: Any,
+        *,
+        balance_ratio: float = 0.92,
+        gravity_comp: float = 1.0,
+        external_wrench_world: Sequence[float] | np.ndarray | None = None,
+        wrench_reg: float = 0.01,
+        wrist_feedforward: bool = True,
+        max_wrist_ff_m: float = 0.03,
+        max_wrist_ff_rad: float = 0.25,
+        clip_to_bounds: bool = True,
+    ) -> dict[str, Any]:
+        """Balance single-hand or bimanual contact forces in the 6D wrench nullspace with gravity & wrist feedforward."""
+        from ._kin_span_compiler import balance_contact_forces as _balance_contact_forces
+        return _balance_contact_forces(
+            self._ctx,
+            self,
+            obj_id,
+            obj_pose,
+            contacts,
+            balance_ratio=balance_ratio,
+            gravity_comp=gravity_comp,
+            external_wrench_world=external_wrench_world,
+            wrench_reg=wrench_reg,
+            wrist_feedforward=wrist_feedforward,
+            max_wrist_ff_m=max_wrist_ff_m,
+            max_wrist_ff_rad=max_wrist_ff_rad,
+            clip_to_bounds=clip_to_bounds,
+        )
+
+    def compile_contact_spans(
+        self,
+        cand: Any = None,
+        spans: Sequence[Mapping[str, Any]] | None = None,
+        *,
+        overrides: Mapping[int, Mapping[str, Any]] | None = None,
+        force_scales: float | Sequence[float] = 1.0,
+        safety_factor: float = 2.0,
+        min_carry_force_n: float = 3.0,
+        contact_force_n: float = 1.0,
+        inertial_accel_cap_g: float = 2.0,
+        balance_ratio: float = 0.92,
+        gravity_comp: float = 1.0,
+        wrench_reg: float = 0.01,
+        wrist_feedforward: bool = True,
+        max_wrist_ff_m: float = 0.03,
+        max_wrist_ff_rad: float = 0.25,
+        entry_s: float = 0.25,
+        exit_s: float = 0.25,
+        entry_lift_m: float = 0.0,
+        exit_lift_m: float = 0.0,
+        clear_m: float = 0.005,
+        digit_clear_m: float | None = 0.0006,
+        local_sigma_m: float | None = 0.018,
+        floor_z_m: float | None = 0.0,
+        lead_s: float = 0.015,
+        smooth_s: float = 0.025,
+        follow_excursion: float = 0.0,
+        restore_idle: float = 0.0,
+        guard_after_release: bool = False,
+        guard_margin_m: float = 0.006,
+        transition_knots: int = 5,
+        max_iters: int = 14,
+        return_report: bool = False,
+    ) -> Candidate | list[Candidate] | dict[str, Any]:
+        """Compile all active contract spans into balanced, clearance-projected Candidate(s) with shared IK across force_scales."""
+        from ._kin_span_compiler import compile_contact_spans as _compile_contact_spans
+        return _compile_contact_spans(
+            self._ctx,
+            self,
+            cand=cand,
+            spans=spans,
+            overrides=overrides,
+            force_scales=force_scales,
+            safety_factor=safety_factor,
+            min_carry_force_n=min_carry_force_n,
+            contact_force_n=contact_force_n,
+            inertial_accel_cap_g=inertial_accel_cap_g,
+            balance_ratio=balance_ratio,
+            gravity_comp=gravity_comp,
+            wrench_reg=wrench_reg,
+            wrist_feedforward=wrist_feedforward,
+            max_wrist_ff_m=max_wrist_ff_m,
+            max_wrist_ff_rad=max_wrist_ff_rad,
+            entry_s=entry_s,
+            exit_s=exit_s,
+            entry_lift_m=entry_lift_m,
+            exit_lift_m=exit_lift_m,
+            clear_m=clear_m,
+            digit_clear_m=digit_clear_m,
+            local_sigma_m=local_sigma_m,
+            floor_z_m=floor_z_m,
+            lead_s=lead_s,
+            smooth_s=smooth_s,
+            follow_excursion=follow_excursion,
+            restore_idle=restore_idle,
+            guard_after_release=guard_after_release,
+            guard_margin_m=guard_margin_m,
+            transition_knots=transition_knots,
+            max_iters=max_iters,
+            return_report=return_report,
+        )
+
+    def discover_passive_mechanisms(self) -> list[dict[str, Any]]:
+        """Enumerate compiled scalar passive joints (hinge/slide) with geometry, ranges, limit_margin, physical_range, and passive parameters."""
+        from ._kin_articulated import discover_passive_mechanisms as _discover_passive_mechanisms
+        return _discover_passive_mechanisms(self._ctx)
+
+    def mechanism_generalized_demand(
+        self,
+        joint_or_part: Any,
+        *,
+        q_target: float | None = None,
+        qdot: float = 0.0,
+        qddot: float = 0.0,
+        motion_dir: float | None = None,
+        base_pose: Any = None,
+    ) -> dict[str, Any]:
+        """Compute exact constraint-free 1-DoF generalized force/torque demand from private MuJoCo RNE + mass matrix + passive forces."""
+        from ._kin_articulated import mechanism_generalized_demand as _mechanism_generalized_demand
+        return _mechanism_generalized_demand(
+            self._ctx,
+            joint_or_part,
+            q_target=q_target,
+            qdot=qdot,
+            qddot=qddot,
+            motion_dir=motion_dir,
+            base_pose=base_pose,
+        )
+
+    def mechanism_demand_profile(
+        self,
+        joint_or_part: Any,
+        t_span: Sequence[float] | None = None,
+        *,
+        n_samples: int = 25,
+        base_pose: Any = None,
+    ) -> dict[str, Any]:
+        """Sweep reference passive-joint trajectory through constraint-free RNE to expose demand, gravity-assisted windows, and dead-center sign flips."""
+        from ._kin_articulated import mechanism_demand_profile as _mechanism_demand_profile
+        return _mechanism_demand_profile(
+            self._ctx,
+            self,
+            joint_or_part,
+            t_span,
+            n_samples=n_samples,
+            base_pose=base_pose,
+        )
+
+    def body_local_surface_frame(
+        self,
+        body_or_part: Any,
+        *,
+        t_s: float | None = None,
+        q_passive: float | Mapping[int | str, float] | None = None,
+        base_pose: Any = None,
+    ) -> dict[str, Any]:
+        """Inspect compiled collision geometry of any body/part: local AABB, thin-plate thickness/normal, world PCA axes, and opposing surface faces."""
+        from ._kin_articulated import body_local_surface_frame as _body_local_surface_frame
+        return _body_local_surface_frame(
+            self._ctx,
+            self,
+            body_or_part,
+            t_s=t_s,
+            q_passive=q_passive,
+            base_pose=base_pose,
+        )
+
+    def audit_mechanism_rollout(
+        self,
+        row: RolloutResult,
+        joint_or_part: Any,
+        t_span: Sequence[float] | None = None,
+        *,
+        n_samples: int = 41,
+        divergence_tol: float | None = None,
+        contact_threshold_n: float = 0.05,
+    ) -> dict[str, Any]:
+        """Audit a materialized native rollout against passive-joint reference & base stability, pinpointing exact first divergence."""
+        from ._kin_articulated import audit_mechanism_rollout as _audit_mechanism_rollout
+        return _audit_mechanism_rollout(
+            self._ctx,
+            self,
+            row,
+            joint_or_part,
+            t_span,
+            n_samples=n_samples,
+            divergence_tol=divergence_tol,
+            contact_threshold_n=contact_threshold_n,
+        )
+
+    def solve_mechanism_drive(
+        self,
+        side: str,
+        joint_or_part: Any,
+        keyframe: Mapping[str, Any],
+        *,
+        target_tau_q: float | None = None,
+        target_q_delta: float | None = None,
+        q_current: float | None = None,
+        qdot: float = 0.0,
+        qddot: float = 0.0,
+        base_pose: Any = None,
+        contact_geoms: Sequence[int | str] | None = None,
+        safety_factor: float = 1.5,
+        min_drive_effort: float = 0.0,
+        contact_distance_m: float = 0.015,
+        assist_mode: str = 'brake',
+        wrist_feedforward: bool = True,
+        max_wrist_ff_m: float = 0.03,
+        max_wrist_ff_rad: float = 0.25,
+        clip_to_bounds: bool = True,
+    ) -> dict[str, Any]:
+        """Unilateral 1-DoF Jacobian-projected contact force allocation and verified actuator preload for a passive hinge/slide."""
+        from ._kin_articulated import solve_mechanism_drive as _solve_mechanism_drive
+        return _solve_mechanism_drive(
+            self._ctx,
+            self,
+            side,
+            joint_or_part,
+            keyframe,
+            target_tau_q=target_tau_q,
+            target_q_delta=target_q_delta,
+            q_current=q_current,
+            qdot=qdot,
+            qddot=qddot,
+            base_pose=base_pose,
+            contact_geoms=contact_geoms,
+            safety_factor=safety_factor,
+            min_drive_effort=min_drive_effort,
+            contact_distance_m=contact_distance_m,
+            assist_mode=assist_mode,
+            wrist_feedforward=wrist_feedforward,
+            max_wrist_ff_m=max_wrist_ff_m,
+            max_wrist_ff_rad=max_wrist_ff_rad,
+            clip_to_bounds=clip_to_bounds,
+        )
+
+    def solve_base_stabilization(
+        self,
+        hold_side: str,
+        root_entity: Any,
+        hold_keyframe: Mapping[str, Any],
+        applied_wrench_world: Any,
+        *,
+        base_pose: Any = None,
+        passive_qpos: Mapping[int | str, float] | None = None,
+        support_normal_world: Any = None,
+        support_friction_mu: float | None = None,
+        contact_geoms: Sequence[int | str] | None = None,
+        safety_factor: float = 1.5,
+        contact_distance_m: float = 0.015,
+        wrist_feedforward: bool = True,
+        max_wrist_ff_m: float = 0.03,
+        max_wrist_ff_rad: float = 0.25,
+        clip_to_bounds: bool = True,
+    ) -> dict[str, Any]:
+        """Compute minimal downward stabilizing preload and verify actuator-realizable no-slip friction margin."""
+        from ._kin_articulated import solve_base_stabilization as _solve_base_stabilization
+        return _solve_base_stabilization(
+            self._ctx,
+            self,
+            hold_side,
+            root_entity,
+            hold_keyframe,
+            applied_wrench_world,
+            base_pose=base_pose,
+            passive_qpos=passive_qpos,
+            support_normal_world=support_normal_world,
+            support_friction_mu=support_friction_mu,
+            contact_geoms=contact_geoms,
+            safety_factor=safety_factor,
+            contact_distance_m=contact_distance_m,
+            wrist_feedforward=wrist_feedforward,
+            max_wrist_ff_m=max_wrist_ff_m,
+            max_wrist_ff_rad=max_wrist_ff_rad,
+            clip_to_bounds=clip_to_bounds,
+        )
+
+    def compile_mechanism_drive(
+        self,
+        cand: Any = None,
+        *,
+        joint_or_part: Any,
+        drive_side: str,
+        t_span: Sequence[float],
+        part_track_id: Any = None,
+        hold_side: str | None = None,
+        contact_geoms: Sequence[int | str] | None = None,
+        hold_contact_geoms: Sequence[int | str] | None = None,
+        force_scales: float | Sequence[float] = (1.0,),
+        safety_factor: float = 1.5,
+        min_drive_effort: float = 0.0,
+        contact_distance_m: float = 0.015,
+        max_auto_contacts: int = 2,
+        assist_mode: str = 'brake',
+        wrist_feedforward: bool = True,
+        n_knots: int = 5,
+        smooth_s: float = 0.03,
+        ramp_in_s: float = 0.15,
+        ramp_out_s: float = 0.15,
+        max_iters: int = 12,
+        return_report: bool = False,
+    ) -> Candidate | list[Candidate] | dict[str, Any]:
+        """Compile 1-DoF passive mechanism drive Candidate(s) sharing contact IK across ``force_scales``."""
+        from ._kin_articulated import compile_mechanism_drive as _compile_mechanism_drive
+        return _compile_mechanism_drive(
+            self._ctx,
+            self,
+            cand=cand,
+            joint_or_part=joint_or_part,
+            drive_side=drive_side,
+            t_span=t_span,
+            part_track_id=part_track_id,
+            hold_side=hold_side,
+            contact_geoms=contact_geoms,
+            hold_contact_geoms=hold_contact_geoms,
+            force_scales=force_scales,
+            safety_factor=safety_factor,
+            min_drive_effort=min_drive_effort,
+            contact_distance_m=contact_distance_m,
+            max_auto_contacts=max_auto_contacts,
+            assist_mode=assist_mode,
+            wrist_feedforward=wrist_feedforward,
+            n_knots=n_knots,
+            smooth_s=smooth_s,
+            ramp_in_s=ramp_in_s,
+            ramp_out_s=ramp_out_s,
+            max_iters=max_iters,
+            return_report=return_report,
+        )
+
+    def support_balance(
+        self,
+        obj_id: Any,
+        *,
+        applied_wrench_world: Any = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        applied_point_world_m: Any = None,
+        base_pose: Any = None,
+        passive_qpos: Mapping[int | str, float] | None = None,
+        support_normal_world: Any = None,
+        support_point_world_m: Any = None,
+        support_friction_mu: float | None = None,
+        pivot_axis_world: Any = None,
+        contact_friction_mu: float | None = None,
+    ) -> dict[str, Any]:
+        """Quasistatic planar support normal load, sliding friction margin, and overturning moment audit for ``obj_id``."""
+        from ._kin_articulated import support_balance_for_entity as _support_balance_for_entity
+        return _support_balance_for_entity(
+            self._ctx,
+            obj_id,
+            applied_wrench_world=applied_wrench_world,
+            applied_point_world_m=applied_point_world_m,
+            base_pose=base_pose,
+            passive_qpos=passive_qpos,
+            support_normal_world=support_normal_world,
+            support_point_world_m=support_point_world_m,
+            support_friction_mu=support_friction_mu,
+            pivot_axis_world=pivot_axis_world,
+            contact_friction_mu=contact_friction_mu,
         )
 
 

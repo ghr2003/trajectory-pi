@@ -263,22 +263,28 @@ def _set_frame_objects(
     obj_body_ids: Sequence[int],
     obj_poses_f: np.ndarray | None,
     obj_valid_f: np.ndarray | None,
+    passive_joint_qadrs: Sequence[int] | None = None,
+    passive_joint_pos_f: np.ndarray | None = None,
 ) -> None:
-    if obj_poses_f is None or not obj_body_ids:
-        return
-    for oi, obid in enumerate(obj_body_ids):
-        if obj_valid_f is not None and not bool(obj_valid_f[oi]):
-            continue
-        ob = int(obid)
-        if ob <= 0 or int(model.body_jntnum[ob]) < 1:
-            continue
-        jid = int(model.body_jntadr[ob])
-        if int(model.jnt_type[jid]) != int(mujoco.mjtJoint.mjJNT_FREE):
-            continue
-        qadr = int(model.jnt_qposadr[jid])
-        T = obj_poses_f[oi]
-        data.qpos[qadr:qadr + 3] = T[:3, 3]
-        data.qpos[qadr + 3:qadr + 7] = _mat3_to_quat_wxyz(T[:3, :3])
+    if obj_poses_f is not None and obj_body_ids:
+        for oi, obid in enumerate(obj_body_ids):
+            if obj_valid_f is not None and not bool(obj_valid_f[oi]):
+                continue
+            ob = int(obid)
+            if ob <= 0 or int(model.body_jntnum[ob]) < 1:
+                continue
+            jid = int(model.body_jntadr[ob])
+            if int(model.jnt_type[jid]) != int(mujoco.mjtJoint.mjJNT_FREE):
+                continue
+            qadr = int(model.jnt_qposadr[jid])
+            T = obj_poses_f[oi]
+            data.qpos[qadr:qadr + 3] = T[:3, 3]
+            data.qpos[qadr + 3:qadr + 7] = _mat3_to_quat_wxyz(T[:3, :3])
+    if passive_joint_qadrs and passive_joint_pos_f is not None:
+        for pi, qadr in enumerate(passive_joint_qadrs):
+            val = float(passive_joint_pos_f[pi])
+            if math.isfinite(val):
+                data.qpos[int(qadr)] = val
 
 
 def _set_hands_state(
@@ -725,6 +731,8 @@ def retarget_bimanual_demo2skill_finger_first(
     static_geom_ids: Sequence[int] | None = None,
     embodiment: Any | None = None,
     config: Demo2SkillFingerFirstConfig | None = None,
+    passive_joint_qadrs: Sequence[int] | None = None,
+    passive_joint_positions: np.ndarray | None = None,
 ) -> Retarget28DoFResult:
     """Solve chain-first penetration-free kinematic retargeting across all frames."""
     t_start = time.monotonic()
@@ -744,6 +752,37 @@ def retarget_bimanual_demo2skill_finger_first(
     obj_bids = [int(b) for b in (object_body_ids or ())]
     obj_p = None if object_poses is None else np.asarray(object_poses, dtype=np.float64)
     obj_v = None if object_valid is None else np.asarray(object_valid, dtype=bool)
+    raw_pj_qadrs = tuple(passive_joint_qadrs or ())
+    if any(isinstance(q, (bool, np.bool_)) for q in raw_pj_qadrs):
+        raise ValueError('passive_joint_qadrs must contain integer qpos addresses, not bool')
+    pj_qadrs = [int(q) for q in raw_pj_qadrs]
+    pj_pos: np.ndarray | None = None
+    if pj_qadrs or passive_joint_positions is not None:
+        if not pj_qadrs or passive_joint_positions is None:
+            raise ValueError('passive_joint_qadrs and passive_joint_positions must both be provided together')
+        if isinstance(passive_joint_positions, (bool, np.bool_)):
+            raise ValueError('passive_joint_positions must contain finite numbers, not bool')
+        if isinstance(passive_joint_positions, (list, tuple)):
+            _stk = list(passive_joint_positions)
+            while _stk:
+                _it = _stk.pop()
+                if isinstance(_it, (bool, np.bool_)):
+                    raise ValueError('passive_joint_positions must contain finite numbers, not bool')
+                if isinstance(_it, (list, tuple)):
+                    _stk.extend(_it)
+        raw_pj_pos = np.asarray(passive_joint_positions)
+        if raw_pj_pos.dtype == np.bool_ or (
+            raw_pj_pos.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in raw_pj_pos.flat)
+        ):
+            raise ValueError('passive_joint_positions must contain finite numbers, not bool')
+        pj_pos = np.asarray(raw_pj_pos, dtype=np.float64)
+        if pj_pos.shape != (n_frames, len(pj_qadrs)) or not bool(np.isfinite(pj_pos).all()):
+            raise ValueError(
+                f'passive_joint_positions must be finite with shape {(n_frames, len(pj_qadrs))}, got {pj_pos.shape}'
+            )
+        for qadr in pj_qadrs:
+            if not (0 <= qadr < int(model.nq)):
+                raise ValueError(f'passive_joint_qadr {qadr} out of bounds for model.nq={int(model.nq)}')
 
     hands_meta = _build_hand_kin_meta(model, hand_bindings)
     geom_to_hand, obj_geoms, static_geoms, excluded_pairs = _build_scene_collision_sets(
@@ -788,7 +827,11 @@ def retarget_bimanual_demo2skill_finger_first(
         seed_qs = [q.copy() for q in ref_qs_f]
 
         data.qpos[:] = base_qpos
-        _set_frame_objects(model, data, obj_bids, obj_pf, obj_vf)
+        _set_frame_objects(
+            model, data, obj_bids, obj_pf, obj_vf,
+            passive_joint_qadrs=pj_qadrs,
+            passive_joint_pos_f=None if pj_pos is None else pj_pos[fi],
+        )
         _set_hands_state(data, hands_meta, seed_wrists, seed_qs, hand_valid_f=hv_f)
         _clamp_hands_in_data(data, hands_meta, ref_wrists_f, cfg, hand_valid_f=hv_f)
 
@@ -907,7 +950,13 @@ def retarget_bimanual_demo2skill_finger_first(
                 continue
 
             data.qpos[:] = base_qpos
-            _set_frame_objects(model, data, obj_bids, None if obj_p is None else obj_p[fi], None if obj_v is None else obj_v[fi])
+            _set_frame_objects(
+                model, data, obj_bids,
+                None if obj_p is None else obj_p[fi],
+                None if obj_v is None else obj_v[fi],
+                passive_joint_qadrs=pj_qadrs,
+                passive_joint_pos_f=None if pj_pos is None else pj_pos[fi],
+            )
             _set_hands_state(data, hands_meta, cand_w, [cand_q[a:b] for a, b in q_slices], hand_valid_f=hv_f)
             _clamp_hands_in_data(data, hands_meta, wrists_in[fi], cfg, hand_valid_f=hv_f)
             _, sm_stats = _inspect_contacts(

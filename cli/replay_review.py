@@ -1397,13 +1397,26 @@ def run_blind_verifier_on_outputs(
     )
 
     if use_cache and bundle.composite_triptych_images:
-        cached = lookup_verifier_cache(out_p, v_cache_key)
+        sibling_cache_dirs: list[Path] = []
+        if out_p.parent.name == "outputs" and out_p.parent.is_dir() and not out_p.parent.is_symlink():
+            sibling_cache_dirs = [
+                p for p in sorted(out_p.parent.iterdir())
+                if p != out_p and p.is_dir() and not p.is_symlink()
+            ]
+        cached = lookup_verifier_cache(out_p, v_cache_key, extra_cache_dirs=sibling_cache_dirs)
         if cached is not None and isinstance(cached.get("verdict"), Mapping):
             verdict_doc = dict(cached["verdict"])
             verdict_doc["cache_hit"] = True
             verdict_doc["verifier_cache_key"] = v_cache_key
             verdict_doc["reference_window_s"] = [float(bundle.reference_window_s[0]), float(bundle.reference_window_s[1])]
             verdict_doc["composite_triptych_images"] = list(bundle.composite_triptych_images)
+            verdict_doc.pop("verdict_history_path", None)
+            hist_path_str: str | None = None
+            if cached.get("cache_source_dir"):
+                # Persist local VERIFIER_CACHE.json & immutable verdict_history entry so this output subdir stays self-contained.
+                hist_p = record_verifier_verdict(out_p, v_cache_key, verdict_doc)
+                hist_path_str = str(hist_p)
+                verdict_doc["verdict_history_path"] = hist_path_str
             verdict_path = _write_json_atomic(out_p / "INDEPENDENT_VERIFIER_VERDICT.json", verdict_doc)
             return {
                 "verdict_path": str(verdict_path),
@@ -1411,6 +1424,8 @@ def run_blind_verifier_on_outputs(
                 "bundle_anonymous_id": str(verdict_doc.get("anonymous_id") or bundle.anonymous_id),
                 "verifier_cache_hit": True,
                 "verifier_cache_key": v_cache_key,
+                **({"verifier_cache_source": str(cached["cache_source_dir"])} if cached.get("cache_source_dir") else {}),
+                **({"verdict_history_path": hist_path_str} if hist_path_str else {}),
             }
 
     if not bundle.composite_triptych_images:
@@ -1518,6 +1533,7 @@ def run_local_replay_review(
     from core.review.closeup_roi import CLOSEUP_RENDER_VERSION
     from harness.replay_cache import (
         compute_replay_cache_key,
+        seed_replay_cache_from_sibling,
         verify_replay_cache,
         write_replay_cache_manifest,
     )
@@ -1548,6 +1564,18 @@ def run_local_replay_review(
         if use_cache
         else None
     )
+    if use_cache and verified_manifest is None and out_dir.parent.name == "outputs" and out_dir.parent.is_dir() and not out_dir.parent.is_symlink():
+        sibling_out_dirs = [
+            p for p in sorted(out_dir.parent.iterdir())
+            if p != out_dir and p.is_dir() and not p.is_symlink()
+        ]
+        verified_manifest = seed_replay_cache_from_sibling(
+            out_dir,
+            replay_cache_key,
+            expected_closeup_key=closeup_cache_key,
+            expected_final_review_key=(final_review_cache_key if final_review else None),
+            sibling_dirs=sibling_out_dirs,
+        )
     replay_cache_hit = verified_manifest is not None
     manifest_dirty = not replay_cache_hit
 

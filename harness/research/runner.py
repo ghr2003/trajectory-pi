@@ -428,6 +428,7 @@ def run_session_turn(
     allowed_cases: Mapping[str, Mapping[str, Any]],
     desk_dir: str | Path,
     scratch_dir: str | Path,
+    ext_bundle_dir: str | Path | None = None,
     history_dir: str | Path | None = None,
     feedback_dir: str | Path | None = None,
     corpus_dir: str | Path | None = None,
@@ -506,8 +507,18 @@ def run_session_turn(
     art_dir = tpath.parent / "trial_artifacts" / sid_slug / cid_slug
     in_flight_marker = art_dir / "IN_FLIGHT.json"
 
+    eff_ext_bundle_dir: Path | None = None
+    if ext_bundle_dir is not None and str(ext_bundle_dir).strip():
+        raw_ext_b = Path(ext_bundle_dir)
+        if raw_ext_b.is_symlink():
+            raise PermissionError(f"Symlink forbidden for ext_bundle_dir: {raw_ext_b}")
+        eff_ext_bundle_dir = raw_ext_b.resolve()
+        if not eff_ext_bundle_dir.is_dir():
+            raise FileNotFoundError(f"ext_bundle_dir not found: {eff_ext_bundle_dir}")
+
     wb_tree_digest = _tree_content_digest(wb_p)
     pre_desk_digest = _tree_content_digest(desk_p)
+    ext_bundle_digest = _tree_content_digest(eff_ext_bundle_dir, reject_symlinks=True) if eff_ext_bundle_dir else "none"
     eff_feedback_dir = Path(feedback_dir).resolve() if (mode == "research" and feedback_dir is not None) else None
     history_digest = _tree_content_digest(Path(history_dir).resolve()) if history_dir else "none"
     feedback_digest = _tree_content_digest(eff_feedback_dir) if eff_feedback_dir else "none"
@@ -518,6 +529,7 @@ def run_session_turn(
         "code": code,
         "workbench_root": str(wb_p),
         "desk_dir": str(desk_p),
+        "ext_bundle_tree_digest": ext_bundle_digest,
         "history_tree_digest": history_digest,
         "feedback_tree_digest": feedback_digest,
         "corpus_tree_digest": corpus_digest,
@@ -604,6 +616,8 @@ def run_session_turn(
     if eff_corpus_dir is not None and eff_corpus_dir.exists():
         read_roots["corpus"] = str(eff_corpus_dir)
         ro_roots.append(str(eff_corpus_dir))
+    if eff_ext_bundle_dir is not None and eff_ext_bundle_dir.exists():
+        ro_roots.append(str(eff_ext_bundle_dir))
     if worktree_dir is not None and Path(worktree_dir).exists():
         wt_p = Path(worktree_dir).resolve()
         read_roots["worktree"] = str(wt_p)
@@ -821,6 +835,7 @@ def run_session_turn(
             "trusted_w0_workbench": _build_trusted_w0_workbench_baselines(),
             "allowed_cases": dict(allowed_cases),
             "scratch_dir": str(scratch_p),
+            "ext_bundle_dir": str(eff_ext_bundle_dir) if eff_ext_bundle_dir is not None else None,
             "read_roots": read_roots,
             "write_roots": write_roots,
             "ro_roots": sorted(set(ro_roots)),

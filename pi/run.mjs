@@ -138,6 +138,15 @@ try {
         process.stderr.write(
           `\n[session_relay] clean safe-point exit reason=${relayController.relayReason} turns=${relayController.sessionTurns} delta_s=${relayController.committedDeltaS.toFixed(2)} handoff=${finalized?.handoffPath ?? 'none'}\n`
         );
+      } else if (relayController && !relayController.taskFinished) {
+        const stopFinal = relayController.finalizeControllerReturn();
+        if (stopFinal?.cleanStopReason) {
+          process.stderr.write(
+            `\n[session_stop] clean stop exit reason=${stopFinal.cleanStopReason} turns=${relayController.sessionTurns} delta_s=${relayController.committedDeltaS.toFixed(2)}\n`
+          );
+        }
+      } else if (relayController?.taskFinished) {
+        relayController.finalizeControllerReturn();
       }
     } finally {
       await pendingWrites;

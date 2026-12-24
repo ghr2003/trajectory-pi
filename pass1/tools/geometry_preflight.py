@@ -30,7 +30,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -40,6 +40,11 @@ if str(REPO_ROOT) not in sys.path:
 import core  # noqa: E402,F401
 import pass1  # noqa: E402,F401
 
+from core.sim.passive_joints import (
+    apply_reference_passive_joints,
+    discover_model_passive_scalar_joints,
+    resolve_reference_passive_joints,
+)
 from authoring_adapter.native_scene import (
     interpolate_pose,
     native_clock,
@@ -96,6 +101,16 @@ try:
         up_axis_from_coordinate_frame_label,
         validate_rigid_se3_transform,
     )
+    from pass1.scene_adapter.auto_mechanism_discovery import (
+        VALID_AMBIGUOUS_POLICIES,
+        discover_articulated_mechanisms,
+        load_articulated_mechanisms_arg as _load_articulated_mechanisms_arg,
+        resolve_deployment_mass_priors,
+        seed_missing_parent_masses,
+        verify_compiled_articulated_mechanisms,
+    )
+    from pass1.scene_adapter.mechanism_fit import compute_relative_trajectory
+    from pass1.frontend.articulated_mocap import fold_articulated_mocap_objects
     from pass1.frontend.support_graph import (
         resolve_opening_initial_supports,
         topological_calibration_order,
@@ -112,6 +127,16 @@ except ImportError:
         up_axis_from_coordinate_frame_label,
         validate_rigid_se3_transform,
     )
+    from scene_adapter.auto_mechanism_discovery import (
+        VALID_AMBIGUOUS_POLICIES,
+        discover_articulated_mechanisms,
+        load_articulated_mechanisms_arg as _load_articulated_mechanisms_arg,
+        resolve_deployment_mass_priors,
+        seed_missing_parent_masses,
+        verify_compiled_articulated_mechanisms,
+    )
+    from scene_adapter.mechanism_fit import compute_relative_trajectory
+    from frontend.articulated_mocap import fold_articulated_mocap_objects
     from frontend.support_graph import (
         resolve_opening_initial_supports,
         topological_calibration_order,
@@ -224,6 +249,21 @@ def _run_non_hand_penetration_sweep(
             owners[geom] = "environment"
 
     policy = document["reference_refinement"]
+    expected_pj = discover_model_passive_scalar_joints(model)
+    pj_names, pj_pos_src, pj_qadrs = resolve_reference_passive_joints(
+        model,
+        products,
+        expected_names=expected_pj,
+        expected_frames=len(source_clock),
+        strict=True,
+    )
+    interp_passive = (
+        np.column_stack(
+            [np.interp(clock, source_clock, pj_pos_src[:, col]) for col in range(len(pj_names))]
+        ).astype(np.float64)
+        if pj_qadrs
+        else np.empty((len(clock), 0), dtype=np.float64)
+    )
     closest: dict[tuple[int, int], dict[str, Any]] = {}
     worst_static_gap_m: float | None = None
     worst_object_object_gap_m: float | None = None
@@ -231,6 +271,8 @@ def _run_non_hand_penetration_sweep(
     for idx, t_s in enumerate(clock):
         for name, joint_id in object_joints.items():
             set_free(model, sweep_data, joint_id, interp_tracks[name][idx], native=True)
+        if pj_qadrs:
+            apply_reference_passive_joints(model, sweep_data, pj_qadrs, interp_passive[idx])
         mujoco.mj_kinematics(model, sweep_data)
         mujoco.mj_comPos(model, sweep_data)
         mujoco.mj_collision(model, sweep_data)
@@ -275,6 +317,7 @@ def _run_non_hand_penetration_sweep(
     return {
         "passed": bool(max_excess <= 0.0),
         "native_samples": int(len(clock)),
+        "passive_joint_names": list(pj_names),
         "max_penetration_m": float(max_pen),
         "max_excess_m": float(max_excess),
         "worst_static_gap_m": worst_static_gap_m,
@@ -292,6 +335,8 @@ def run_geometry_preflight(
     *,
     scene_config: str | Path | None = None,
     object_meshes: Mapping[str, Any] | None = None,
+    articulated_mechanisms: str | Sequence[Mapping[str, Any]] | None = None,
+    ambiguous_mechanism_policy: str = "keep_free_with_receipt",
     support_height_m: float | None = None,
     source_up_axis: str = "auto",
     real_rgb_config: Mapping[str, Any] | None = None,
@@ -306,6 +351,11 @@ def run_geometry_preflight(
         raise ValueError(
             f"Unsupported physics_contact_profile={physics_contact_profile!r}; "
             f"expected one of {PHYSICS_CONTACT_PROFILES}"
+        )
+    if ambiguous_mechanism_policy not in VALID_AMBIGUOUS_POLICIES:
+        raise ValueError(
+            f"Unsupported ambiguous_mechanism_policy={ambiguous_mechanism_policy!r}; "
+            f"expected one of {VALID_AMBIGUOUS_POLICIES}"
         )
     normalized_cache_dir = normalize_collision_cache_dir(collision_cache_dir)
 
@@ -490,6 +540,126 @@ def run_geometry_preflight(
     shifted_obj_poses[:, :, 2, 3] += z_shift
     hand_kp_21_world[:, :, :, 2] += z_shift
 
+    raw_contact_arr = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
+    auto_mech_report_rec: dict[str, Any] | None = None
+    mech_spec_rec: dict[str, Any] | None = None
+    ambiguous_mech_pairs: list[dict[str, Any]] = []
+    if isinstance(articulated_mechanisms, str):
+        if articulated_mechanisms.strip().lower() != "auto":
+            raise ValueError(
+                f"Unsupported articulated_mechanisms string {articulated_mechanisms!r}; expected 'auto'"
+            )
+        phys_cfg = config.get("physics") or {}
+        priors = resolve_deployment_mass_priors(phys_cfg)
+        poses_map = {oid: shifted_obj_poses[:, oi] for oi, oid in enumerate(object_ids)}
+        meshes_map = {oid: (object_vertices[oid], object_faces[oid]) for oid in object_ids}
+        auto_report = discover_articulated_mechanisms(
+            poses_map,
+            meshes_by_obj=meshes_map,
+            explicit_masses_kg=object_masses,
+            density_kg_m3=priors["density_kg_m3"] if priors["default_mass_mode"] != "fixed" else None,
+            mass_clamp_kg=priors["mass_clamp_kg"],
+            fallback_mass_kg=priors["fallback_mass_kg"],
+        )
+        try:
+            from pass1.scene_adapter.rigid_attachment import discover_rigid_attachments
+        except ImportError:
+            from scene_adapter.rigid_attachment import discover_rigid_attachments
+        claimed_1dof_children = [
+            str(m["child_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
+        ]
+        claimed_1dof_parents = [
+            str(m["parent_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
+        ]
+        rigid_attach_report = discover_rigid_attachments(
+            object_ids,
+            shifted_obj_poses,
+            meshes_by_obj=meshes_map,
+            timestamps=pts_s,
+            z_table_m=0.0,
+            contact=raw_contact_arr,
+            hand_keypoints_21=hand_kp_21_world,
+            claimed_children=claimed_1dof_children,
+            claimed_parents=claimed_1dof_parents,
+            physics_cfg=phys_cfg,
+        )
+        auto_report["rigid_attachments"] = rigid_attach_report
+        if rigid_attach_report["attachment_specs"]:
+            auto_report["mechanism_spec"]["articulated_mechanisms"].extend(
+                rigid_attach_report["attachment_specs"]
+            )
+            attached_keys = {
+                (str(r["parent_id"]), str(r["child_id"])) for r in rigid_attach_report["attachment_specs"]
+            }
+            auto_report["ambiguous_pairs"] = [
+                p for p in auto_report["ambiguous_pairs"]
+                if (str(p.get("parent_id")), str(p.get("child_id"))) not in attached_keys
+                and (str(p.get("child_id")), str(p.get("parent_id"))) not in attached_keys
+            ]
+        auto_report_path = out / "AUTO_MECHANISM_REPORT.json"
+        mech_spec_path = out / "MECHANISM_SPEC.json"
+        serializable_report = {
+            k: v for k, v in auto_report.items() if k != "accepted_high_conf"
+        }
+        serializable_report["accepted_high_conf"] = [
+            {k: v for k, v in r.items() if k != "fit"} for r in auto_report["accepted_high_conf"]
+        ]
+        write_json(auto_report_path, serializable_report)
+        write_json(mech_spec_path, auto_report["mechanism_spec"])
+        auto_mech_report_rec = artifact(auto_report_path)
+        mech_spec_rec = artifact(mech_spec_path)
+        ambiguous_mech_pairs = list(auto_report["ambiguous_pairs"])
+        if ambiguous_mech_pairs and ambiguous_mechanism_policy == "fail_closed":
+            pairs_lbl = [f"{p['parent_id']}->{p['child_id']}" for p in ambiguous_mech_pairs]
+            raise ValueError(
+                f"Ambiguous articulated mechanism candidates {pairs_lbl} require adjudication "
+                f"(ambiguous_mechanism_policy='fail_closed'); inspect {auto_report_path}"
+            )
+        raw_articulated_decls = list(auto_report["mechanism_spec"]["articulated_mechanisms"])
+    else:
+        raw_articulated_decls = (
+            list(articulated_mechanisms)
+            if articulated_mechanisms is not None
+            else list(clip_meta.get("articulated_mechanisms") or ())
+        )
+    pre_fold_object_ids = list(object_ids)
+    pre_fold_poses = shifted_obj_poses
+    parts_by_parent: dict[str, list[dict[str, Any]]] = {}
+    child_tracks_by_parent: dict[str, list[dict[str, Any]]] = {}
+    passive_joint_names: list[str] = []
+    passive_joint_positions: np.ndarray | None = None
+    articulated_fold_records: list[dict[str, Any]] = []
+    contact_arr = raw_contact_arr
+    if raw_articulated_decls:
+        seed_missing_parent_masses(
+            raw_articulated_decls,
+            object_masses,
+            object_vertices=object_vertices,
+            object_faces=object_faces,
+            physics_cfg=config.get("physics"),
+        )
+        folded = fold_articulated_mocap_objects(
+            object_ids=pre_fold_object_ids,
+            shifted_obj_poses=pre_fold_poses,
+            raw_obj_valid=raw_obj_valid,
+            staged_mesh_paths=staged_mesh_paths,
+            object_vertices=object_vertices,
+            object_faces=object_faces,
+            object_masses=object_masses,
+            contact_arr=raw_contact_arr,
+            declarations=raw_articulated_decls,
+        )
+        object_ids = list(folded["top_object_ids"])
+        shifted_obj_poses = folded["top_obj_poses"]
+        raw_obj_valid = folded["top_obj_valid"]
+        contact_arr = folded["merged_contact"]
+        object_masses.update(folded["parent_total_masses"])
+        parts_by_parent = folded["parts_by_parent"]
+        child_tracks_by_parent = folded["child_tracks_by_parent"]
+        passive_joint_names = list(folded["passive_joint_names"])
+        passive_joint_positions = folded["passive_joint_positions"]
+        articulated_fold_records = list(folded["records"])
+
     records = (scene_cfg_data or {}).get("reviewed_static_supports", [])
     if records and scene_config is None:
         raise ValueError("Reviewed static geometry requires an explicit scene_config")
@@ -519,14 +689,24 @@ def run_geometry_preflight(
     scene_tracks = np.concatenate([shifted_obj_poses, static_tracks], axis=1)
 
     workspace_pts_list: list[np.ndarray] = [hand_kp_21_world.reshape(-1, 3)]
-    for oi, oid in enumerate(all_entity_ids[:-1]):
+    for oi, oid in enumerate(pre_fold_object_ids):
         v = object_vertices[oid]
         lo, hi = v.min(axis=0), v.max(axis=0)
         corners = np.array(
             [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])],
             dtype=np.float64,
         )
-        poses_oi = scene_tracks[:, oi]
+        poses_oi = pre_fold_poses[:, oi]
+        posed_corners = np.einsum("tij,cj->tci", poses_oi[:, :3, :3], corners) + poses_oi[:, None, :3, 3]
+        workspace_pts_list.append(posed_corners.reshape(-1, 3))
+    for ri, rname in enumerate(reviews.keys()):
+        v = object_vertices[rname]
+        lo, hi = v.min(axis=0), v.max(axis=0)
+        corners = np.array(
+            [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])],
+            dtype=np.float64,
+        )
+        poses_oi = static_tracks[:, ri]
         posed_corners = np.einsum("tij,cj->tci", poses_oi[:, :3, :3], corners) + poses_oi[:, None, :3, 3]
         workspace_pts_list.append(posed_corners.reshape(-1, 3))
     workspace_pts = np.concatenate(workspace_pts_list, axis=0)
@@ -540,7 +720,6 @@ def run_geometry_preflight(
     object_vertices[worktop_id] = worktop_verts
     object_faces[worktop_id] = worktop_faces
 
-    contact_arr = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
     upstream_contact_prov = clip_meta.get("contact_provenance")
     entity_phases, _, _ = infer_entity_phases_and_load_groups(
         reviewed_supports=reviews,
@@ -554,6 +733,7 @@ def run_geometry_preflight(
         worktop_id=worktop_id,
         contact=contact_arr,
         contact_provenance=upstream_contact_prov if isinstance(upstream_contact_prov, str) else None,
+        articulated_children=child_tracks_by_parent or None,
     )
 
     entities_kind = {oid: "free" for oid in object_ids}
@@ -601,6 +781,8 @@ def run_geometry_preflight(
                 if "default_mass_kg" not in physics:
                     raise ValueError(f"Declare entity_mass_kg[{oid!r}] or default_mass_kg in physics")
                 spec["mass_kg"] = physics["default_mass_kg"]
+        if oid in parts_by_parent:
+            spec["parts"] = copy.deepcopy(parts_by_parent[oid])
         entities_doc[oid] = spec
     for name in reviews:
         rev_spec = copy.deepcopy(dep_entity_cfg.get(name, {}))
@@ -631,25 +813,28 @@ def run_geometry_preflight(
         "initial_calibration": copy.deepcopy(config["initial_calibration"]),
         "reference_refinement": copy.deepcopy(config["reference_refinement"]),
     }
+    if "reference_config" in config:
+        document["reference_config"] = copy.deepcopy(config["reference_config"])
     resource_state = (deployment.get("compute_resources") or {}).get("state_dir")
     if resource_state:
         document["collision_cache_root"] = str(Path(resource_state).resolve().parent / ".coacd_cache")
 
     # T_world_object shape is (M, N, 4, 4), matching scene_adapter/adapter.py contract.
     T_world_object = np.transpose(scene_tracks, (1, 0, 2, 3)).copy()
+    asset_objects: list[dict[str, Any]] = []
+    for eid in all_entity_ids:
+        a_entry: dict[str, Any] = {
+            "id": eid,
+            "path": str(staged_mesh_paths[eid]),
+            "sha256": sha(staged_mesh_paths[eid]),
+        }
+        if eid in parts_by_parent:
+            a_entry["parts"] = copy.deepcopy(parts_by_parent[eid])
+        asset_objects.append(a_entry)
     products: dict[str, Any] = {
         "support_plane_world": np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64),
         "semantic_plane_entity": worktop_id,
-        "assets": {
-            "objects": [
-                {
-                    "id": eid,
-                    "path": str(staged_mesh_paths[eid]),
-                    "sha256": sha(staged_mesh_paths[eid]),
-                }
-                for eid in all_entity_ids
-            ]
-        },
+        "assets": {"objects": asset_objects},
         "fit": {
             "object_ids": np.asarray(all_entity_ids),
             "T_world_object": T_world_object,
@@ -659,10 +844,14 @@ def run_geometry_preflight(
         "frames": frames,
         "time_s": pts_s,
         "semantic_vertices": {eid: object_vertices[eid] for eid in all_entity_ids},
+        "entity_phases": copy.deepcopy(entity_phases),
         "phase_interaction_contract": compile_phases(
             {"entities": entity_phases}, frames.tolist(), pts_s.tolist()
         ),
     }
+    if passive_joint_names and passive_joint_positions is not None:
+        products["passive_joint_names"] = list(passive_joint_names)
+        products["passive_joint_positions"] = np.ascontiguousarray(passive_joint_positions, dtype=np.float64)
 
     inputs = Inputs(document, dep_path.parent)
     model_folder = out / "model_source"
@@ -702,6 +891,15 @@ def run_geometry_preflight(
         body.set("pos", fmt(pose[:3, 3]))
         body.set("quat", fmt(quat))
 
+    try:
+        from pass1.scene_adapter.passive_equilibrium import calibrate_passive_joint_equilibrium_xml
+    except ImportError:
+        from scene_adapter.passive_equilibrium import calibrate_passive_joint_equilibrium_xml
+    eq_audit = calibrate_passive_joint_equilibrium_xml(tree, model_folder, document, products, mapping)
+    if eq_audit.get("joints"):
+        write_json(model_folder / "PASSIVE_EQUILIBRIUM_AUDIT.json", eq_audit)
+        dynamics["_passive_joint_equilibrium"] = eq_audit
+
     model_path = model_folder / "scene.xml"
     ET.indent(tree)
     ET.ElementTree(tree).write(model_path, encoding="unicode")
@@ -724,6 +922,16 @@ def run_geometry_preflight(
         joint_id = int(model.body_jntadr[body_id])
         pose = products["fit"]["T_world_object"][fit_ids.index(spec["asset_id"]), 0]
         set_free(model, data, joint_id, pose, native=True)
+    expected_pj_t0 = discover_model_passive_scalar_joints(model)
+    _, pj_pos_t0, pj_qadrs_t0 = resolve_reference_passive_joints(
+        model,
+        products,
+        expected_names=expected_pj_t0,
+        expected_frames=len(products["frames"]),
+        strict=True,
+    )
+    if pj_qadrs_t0:
+        apply_reference_passive_joints(model, data, pj_qadrs_t0, pj_pos_t0[0])
     mujoco.mj_forward(model, data)
 
     calibration = copy.deepcopy(document["initial_calibration"])
@@ -779,7 +987,68 @@ def run_geometry_preflight(
             }
         )
 
-    passed = bool(initial_support_passed and cal_passed and sweep["passed"])
+    articulated_compile_verify: dict[str, Any] = {"passed": True, "mechanisms": [], "failures": []}
+    if articulated_fold_records:
+        q_ref_by_j: dict[str, np.ndarray] = {}
+        t_pc_src_by_j: dict[str, np.ndarray] = {}
+        joint_fold_records: list[dict[str, Any]] = []
+        rigid_fold_records: list[dict[str, Any]] = []
+        pre_idx = {oid: i for i, oid in enumerate(pre_fold_object_ids)}
+        for rec in articulated_fold_records:
+            jname = rec.get("joint_name")
+            if not jname or str(rec.get("joint_type")) == "rigid_attached":
+                rigid_fold_records.append(rec)
+                continue
+            jname = str(jname)
+            col_i = passive_joint_names.index(jname)
+            q_ref_by_j[jname] = np.asarray(passive_joint_positions[:, col_i], dtype=np.float64)
+            p_tr = pre_fold_poses[:, pre_idx[str(rec["parent_id"])]]
+            c_tr = pre_fold_poses[:, pre_idx[str(rec["child_id"])]]
+            t_pc_src_by_j[jname] = compute_relative_trajectory(p_tr, c_tr)
+            joint_fold_records.append(rec)
+        if joint_fold_records:
+            articulated_compile_verify = verify_compiled_articulated_mechanisms(
+                model,
+                mechanism_records=joint_fold_records,
+                q_ref_by_joint=q_ref_by_j,
+                T_parent_child_source_by_joint=t_pc_src_by_j,
+                initial_data=data if cal_passed else None,
+                run_mobility_check=True,
+                run_settle_check=bool(cal_passed),
+            )
+        if rigid_fold_records:
+            rigid_checks = []
+            d_rk = mujoco.MjData(model)
+            mujoco.mj_resetData(model, d_rk)
+            mujoco.mj_kinematics(model, d_rk)
+            for rec in rigid_fold_records:
+                p_bid = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"rgb_entity_{rec['parent_id']}"))
+                c_bid = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, str(rec["body_name"])))
+                ok_rb = p_bid >= 0 and c_bid >= 0 and int(model.body_parentid[c_bid]) == p_bid and int(model.body_jntnum[c_bid]) == 0
+                rigid_checks.append({"body_name": rec["body_name"], "parent_id": rec["parent_id"], "passed": bool(ok_rb)})
+                if not ok_rb:
+                    articulated_compile_verify["passed"] = False
+                    articulated_compile_verify["failures"].append(
+                        {"body_name": rec["body_name"], "reason": "rigid_attached_body_compile_mismatch"}
+                    )
+            articulated_compile_verify["rigid_attachments"] = rigid_checks
+        if not articulated_compile_verify["passed"]:
+            failures.append(
+                {
+                    "stage": "articulated_compile_verification",
+                    "reason": (
+                        "Post-compile articulated mechanism verification failed: "
+                        f"{articulated_compile_verify['failures']}"
+                    ),
+                }
+            )
+
+    passed = bool(
+        initial_support_passed
+        and cal_passed
+        and sweep["passed"]
+        and articulated_compile_verify["passed"]
+    )
     collision_summary = {
         name: {
             "method": entry.get("method"),
@@ -819,6 +1088,11 @@ def run_geometry_preflight(
         "initial_calibration": initial_calibration_report,
         "opening_reference_sync": opening_sync_report,
         "non_hand_native_sweep": sweep,
+        "articulated_mechanisms": articulated_fold_records,
+        "articulated_compile_verification": articulated_compile_verify,
+        "auto_mechanism_report": auto_mech_report_rec,
+        "mechanism_spec": mech_spec_rec,
+        "ambiguous_mechanism_pairs": ambiguous_mech_pairs,
         "failures": failures,
         "wall_seconds": float(time.monotonic() - started),
     }
@@ -833,6 +1107,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True, type=Path, help="Fresh preflight output directory")
     parser.add_argument("--scene-config", type=Path, default=None, help="Optional scene config.json")
     parser.add_argument("--object-meshes", type=Path, default=None, help="Optional object meshes JSON")
+    parser.add_argument(
+        "--articulated-mechanisms",
+        type=str,
+        default=None,
+        help="Optional 'auto', JSON path, or inline JSON list declaring 1-DoF parent-child articulated mechanisms",
+    )
+    parser.add_argument(
+        "--ambiguous-mechanism-policy",
+        choices=list(VALID_AMBIGUOUS_POLICIES),
+        default="keep_free_with_receipt",
+        help="How to handle AMBIGUOUS pairs under --articulated-mechanisms auto (default: keep_free_with_receipt)",
+    )
     parser.add_argument("--support-height-m", type=float, default=None, help="Optional explicit support Z height")
     parser.add_argument("--real-rgb-config", type=str, default=None, help="Optional real RGB config for camera up-axis inference")
     parser.add_argument(
@@ -867,6 +1153,8 @@ def main(argv: list[str] | None = None) -> int:
         args.out,
         scene_config=args.scene_config,
         object_meshes=_load_object_meshes_arg(args.object_meshes),
+        articulated_mechanisms=_load_articulated_mechanisms_arg(args.articulated_mechanisms),
+        ambiguous_mechanism_policy=args.ambiguous_mechanism_policy,
         support_height_m=args.support_height_m,
         source_up_axis=args.source_up_axis,
         real_rgb_config=_load_real_rgb_config_arg(args.real_rgb_config),
