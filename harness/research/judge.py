@@ -238,23 +238,43 @@ def _render_bound_blind_evidence(
     contact_diff_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render anonymized overview + native-RGB ROI close-up visual evidence and validate blind bundle hygiene."""
+    from core.review.evidence_keyframes import (
+        extract_object_motion_series_from_states,
+        load_rgb_valid_info_for_video,
+    )
     from .cases import decode_clip_rgb_frame_with_meta, resolve_clip_video_path, resolve_scene_visual_hooks
     from .judge_evidence import render_closeup_evidence_sheet, select_evidence_keyframes
     from workbench.renderer import PersistentRenderer
 
-    keyframes = select_evidence_keyframes(
-        win_s,
-        trace_rows=trace_rows,
-        diagnostics=contact_diff_summary,
-        max_overview_frames=6,
-    )
-    sample_ts = [float(kf["time_s"]) for kf in keyframes]
     rgb_res, staged_res, cam_track = resolve_scene_visual_hooks(
         scene, priv["clip_path"], priv["config_path"], priv["reference_path"]
     )
     video_path = resolve_clip_video_path(priv["clip_path"], priv["config_path"])
-    rows_render: list[dict[str, Any]] = []
+    rgb_valid_info = load_rgb_valid_info_for_video(video_path)
+
     ref_times_sim = np.asarray(dense["reference_time_s"], dtype=np.float64)
+    obj_motion_series = (
+        extract_object_motion_series_from_states(
+            scene.m,
+            getattr(scene, "b", None),
+            ref_times_sim[: len(states_int)],
+            states_int,
+            win_s,
+        )
+        if isinstance(states_int, np.ndarray) and states_int.ndim == 2 and len(states_int) > 1
+        else None
+    )
+    keyframes = select_evidence_keyframes(
+        win_s,
+        trace_rows=trace_rows,
+        diagnostics=contact_diff_summary,
+        object_motion_series=obj_motion_series,
+        max_overview_frames=6,
+        rgb_valid_info=rgb_valid_info,
+        camera_track=cam_track,
+    )
+    sample_ts = [float(kf["time_s"]) for kf in keyframes]
+    rows_render: list[dict[str, Any]] = []
     rgb_frame_diagnostics: list[dict[str, Any]] = []
     n_rgb_delivered = 0
     for ts in sample_ts:
@@ -1114,6 +1134,50 @@ def _classify_side_outcome(
     return "passed" if vis == "PASS" else "failed"
 
 
+def check_single_pair_regression(
+    ra: Mapping[str, Any] | None,
+    rb: Mapping[str, Any] | None,
+    *,
+    planned_spec: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single-source-of-truth regression detector for one completed (Arm A, Arm B) pair.
+
+    Used identically by ``build_pair_report`` and ``cli.research check-pair-regression`` (for
+    ``blind_val_loop`` early-stop-on-regression). NEVER triggers on ``undecided``, missing cells,
+    or infrastructure/timeout stop reasons.
+    """
+    cid = str((planned_spec or {}).get("case_id") or (ra or rb or {}).get("case_id") or "")
+    errs_a = _audit_cell_integrity(ra, planned_spec=planned_spec, cell_label=f"A:{cid}")
+    errs_b = _audit_cell_integrity(rb, planned_spec=planned_spec, cell_label=f"B:{cid}")
+    side_a = _classify_side_outcome(ra, planned_spec=planned_spec)
+    side_b = _classify_side_outcome(rb, planned_spec=planned_spec)
+    a_phys = bool(ra and ra.get("physics_qualified") and not errs_a)
+    b_phys = bool(rb and rb.get("physics_qualified") and not errs_b)
+    b_stop = str(rb.get("session_stop_reason") or "").strip().lower() if isinstance(rb, Mapping) else ""
+    b_infra_undecided = bool(errs_b) or (b_stop in _UNDECIDED_SESSION_STOP_REASONS) or (side_b == "undecided" and not b_phys)
+
+    joint_regression = bool(side_a == "passed" and side_b == "failed")
+    physics_regression = bool(ra is not None and rb is not None and a_phys and not b_phys and not b_infra_undecided)
+    is_regression = bool(joint_regression or physics_regression)
+    reason = None
+    if joint_regression:
+        reason = "only_A_passed"
+    elif physics_regression:
+        reason = "physics_regression"
+
+    return {
+        "is_regression": is_regression,
+        "reason": reason,
+        "joint_regression": joint_regression,
+        "physics_regression": physics_regression,
+        "A_state": side_a,
+        "B_state": side_b,
+        "A_physics": a_phys if ra is not None else None,
+        "B_physics": b_phys if rb is not None else None,
+        "integrity_errors": [*errs_a, *errs_b],
+    }
+
+
 def _collect_tool_usage_diagnostics(root: Path, snap: Mapping[str, Any]) -> dict[str, Any]:
     """Read-only diagnostic summary of newly introduced workbench/desk tools referenced in Group B solve sessions.
 
@@ -1548,13 +1612,89 @@ def build_pair_report(
     only_b_passed: list[str] = []
     both_failed: list[str] = []
     unknown_or_incomplete: list[str] = []
+    skipped_early_stop: list[str] = []
     physics_regressions: list[str] = []
     integrity_errors: list[str] = []
 
-    for spec in planned_cases:
+    plan_allows_early_stop = bool(isinstance(plan_doc, Mapping) and plan_doc.get("early_stop_on_regression"))
+    summary_early_stopped = bool(pilot_meta.get("early_stopped_on_regression"))
+    if (plan_allows_early_stop or summary_early_stopped) and str(scope) in ("sealed_formal", "unseen_video_transfer"):
+        pairing_errors.append("early_stop_forbidden_in_formal_scope")
+
+    # Detect & validate strict contiguous-prefix & stop-at-first-regression invariant for blind_val_loop
+    early_stop_prefix_len: int | None = None
+    if (
+        str(scope) == "blind_val_loop"
+        and plan_allows_early_stop
+        and summary_early_stopped
+        and len(planned_cases) > 1
+    ):
+        first_absent = None
+        for idx_p, spec_p in enumerate(planned_cases):
+            cid_p = str(spec_p["case_id"])
+            seed_p = _norm_seed(spec_p.get("seed", 0))
+            has_a = (cid_p, seed_p, "A") in indexed
+            has_b = (cid_p, seed_p, "B") in indexed
+            if not has_a and not has_b:
+                first_absent = idx_p
+                break
+        if first_absent == 0:
+            pairing_errors.append("early_stop_violates_contiguous_prefix_invariant")
+        elif first_absent is not None and first_absent >= 1:
+            prefix_complete = all(
+                ((str(s["case_id"]), _norm_seed(s.get("seed", 0)), "A") in indexed)
+                and ((str(s["case_id"]), _norm_seed(s.get("seed", 0)), "B") in indexed)
+                for s in planned_cases[:first_absent]
+            )
+            suffix_empty = all(
+                ((str(s["case_id"]), _norm_seed(s.get("seed", 0)), "A") not in indexed)
+                and ((str(s["case_id"]), _norm_seed(s.get("seed", 0)), "B") not in indexed)
+                for s in planned_cases[first_absent:]
+            )
+            if prefix_complete and suffix_empty:
+                prefix_reg_flags = [
+                    bool(
+                        check_single_pair_regression(
+                            indexed[(str(s["case_id"]), _norm_seed(s.get("seed", 0)), "A")],
+                            indexed[(str(s["case_id"]), _norm_seed(s.get("seed", 0)), "B")],
+                            planned_spec=s,
+                        )["is_regression"]
+                    )
+                    for s in planned_cases[:first_absent]
+                ]
+                if not any(prefix_reg_flags):
+                    pairing_errors.append("early_stop_claimed_without_confirmed_regression")
+                elif not prefix_reg_flags[-1] or any(prefix_reg_flags[:-1]):
+                    pairing_errors.append("early_stop_not_stopped_at_first_regression")
+                else:
+                    early_stop_prefix_len = first_absent
+            else:
+                pairing_errors.append("early_stop_violates_contiguous_prefix_invariant")
+
+    for idx_case, spec in enumerate(planned_cases):
         cid = str(spec["case_id"])
         cseed = _norm_seed(spec.get("seed", 0))
         label = cid if sum(1 for x in planned_cases if str(x["case_id"]) == cid) == 1 else f"{cid}#s{cseed}"
+        if early_stop_prefix_len is not None and idx_case >= early_stop_prefix_len:
+            skipped_early_stop.append(label)
+            paired_cases_detail.append({
+                "case_id": cid,
+                "seed": cseed,
+                "outcome": "skipped_early_stop",
+                "A_state": "skipped_early_stop",
+                "B_state": "skipped_early_stop",
+                "A_physics": None,
+                "B_physics": None,
+                "A_visual": "SKIPPED",
+                "B_visual": "SKIPPED",
+                "A_formal_joint_pass": False,
+                "B_formal_joint_pass": False,
+                "A_max_valid_time_s": None,
+                "B_max_valid_time_s": None,
+                "max_valid_delta_s": None,
+            })
+            continue
+
         ra = indexed.get((cid, cseed, "A"))
         rb = indexed.get((cid, cseed, "B"))
         if ra is None:
@@ -1569,13 +1709,12 @@ def build_pair_report(
         pairing_errors.extend(errs_a)
         pairing_errors.extend(errs_b)
 
-        side_a = _classify_side_outcome(ra, planned_spec=spec)
-        side_b = _classify_side_outcome(rb, planned_spec=spec)
-        a_phys = bool(ra and ra.get("physics_qualified") and not errs_a)
-        b_phys = bool(rb and rb.get("physics_qualified") and not errs_b)
-        b_stop = str(rb.get("session_stop_reason") or "").strip().lower() if isinstance(rb, Mapping) else ""
-        b_infra_undecided = bool(errs_b) or (b_stop in _UNDECIDED_SESSION_STOP_REASONS) or (side_b == "undecided" and not b_phys)
-        if ra is not None and rb is not None and a_phys and not b_phys and not b_infra_undecided:
+        reg_chk = check_single_pair_regression(ra, rb, planned_spec=spec)
+        side_a = reg_chk["A_state"]
+        side_b = reg_chk["B_state"]
+        a_phys = bool(reg_chk["A_physics"])
+        b_phys = bool(reg_chk["B_physics"])
+        if reg_chk["physics_regression"]:
             physics_regressions.append(label)
 
         # Undecided / missing takes STRICT precedence over win/loss/both_failed!
@@ -1655,6 +1794,14 @@ def build_pair_report(
         seeds_by_case.setdefault(str(pc["case_id"]), set()).add(_norm_seed(pc.get("seed", 0)))
 
     for pc in paired_cases_detail:
+        if pc.get("outcome") == "skipped_early_stop":
+            pc["A_cell_id"] = None
+            pc["B_cell_id"] = None
+            pc["A_cost"] = {}
+            pc["B_cost"] = {}
+            pc["A_first_failure"] = None
+            pc["B_first_failure"] = None
+            continue
         cid = str(pc["case_id"])
         cseed = _norm_seed(pc.get("seed", 0))
         allow_legacy = len(seeds_by_case.get(cid) or ()) <= 1
@@ -1817,6 +1964,7 @@ def build_pair_report(
         sess_rows = [
             pc.get(f"{g}_cost") if isinstance(pc.get(f"{g}_cost"), Mapping) else {}
             for pc in paired_cases_detail
+            if pc.get("outcome") != "skipped_early_stop"
         ] if planned_cases else []
         solve_tokens, tok_ok = _sum_optional_metric(sess_rows, "total_tokens")
         solve_calls, calls_ok = _sum_optional_metric(sess_rows, "model_calls")
@@ -1912,6 +2060,9 @@ def build_pair_report(
         "pairing_valid": pairing_valid,
         "pairing_errors": pairing_errors,
         "integrity_errors": integrity_errors,
+        "early_stopped_on_regression": bool(early_stop_prefix_len is not None),
+        "n_evaluated_pairs": int(early_stop_prefix_len) if early_stop_prefix_len is not None else len(planned_cases),
+        "n_skipped_early_stop": len(skipped_early_stop),
         "verdict": verdict,
         "recommendation": recommendation,
         "pending_cases": list(unknown_or_incomplete),
@@ -1921,6 +2072,7 @@ def build_pair_report(
             "only_B_passed": only_b_passed,
             "both_failed": both_failed,
             "unknown_or_incomplete": unknown_or_incomplete,
+            "skipped_early_stop": skipped_early_stop,
             "physics_regressions": physics_regressions,
         },
         "regressions": all_regressions,

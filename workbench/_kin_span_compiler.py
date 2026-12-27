@@ -49,7 +49,12 @@ from ._kin_contact_ik import (
     sample_hand_keyframe,
     transport_hand_keyframe,
 )
-from ._kin_hand_geom import _as_float_array, _resolve_hand_kinematics
+from ._kin_hand_geom import _as_float_array, _resolve_hand_kinematics, get_static_meta_fast
+from ._kin_memo import (
+    canonical_digest,
+    chains_signature_for_sides,
+    compute_model_fingerprint,
+)
 from .candidate import Candidate, _copy_mutable_dense
 from .kin_api import _resolve_body_or_geom
 from .kinematics_math import Pose, quat_hemisphere_align, quat_normalize_wxyz
@@ -246,7 +251,7 @@ def _resolve_live_friction_mu(
 
 
 def _resolve_hand_meta_entry(ctx: Any, side: str) -> Mapping[str, Any]:
-    hands = (ctx.meta or {}).get('hands') or ()
+    hands = get_static_meta_fast(ctx).get('hands') or ()
     for h in hands:
         if isinstance(h, Mapping) and str(h.get('side') or '') == str(side):
             return h
@@ -641,7 +646,7 @@ def discover_contact_spans(
     if t_ref.size < 2:
         return []
     t_lo, t_hi = float(t_ref[0]), float(t_ref[-1])
-    dt_med = float(np.median(np.diff(t_ref))) if t_ref.size > 1 else float((ctx.meta or {}).get('dt_s') or 0.01)
+    dt_med = float(np.median(np.diff(t_ref))) if t_ref.size > 1 else float(get_static_meta_fast(ctx).get('dt_s') or 0.01)
     min_seg_dur = max(dt_med, 1e-3)
 
     phase_map = _extract_entity_phase_map((ctx.meta or {}).get('phase_contract'))
@@ -649,7 +654,7 @@ def discover_contact_spans(
         return []
 
     hand_order = [str(h) for h in (dense.get('hand_order') or ())]
-    meta_hands = [str(h['side']) for h in ((ctx.meta or {}).get('hands') or ()) if isinstance(h, Mapping) and h.get('side')]
+    meta_hands = [str(h['side']) for h in (get_static_meta_fast(ctx).get('hands') or ()) if isinstance(h, Mapping) and h.get('side')]
     avail_sides = list(dict.fromkeys(meta_hands or hand_order))
     if side_filter is not None:
         avail_sides = [s for s in avail_sides if s in side_filter]
@@ -767,7 +772,7 @@ def discover_contact_spans(
             if ep_g is not None:
                 tip_set.add(int(ep_g))
 
-        for reg in ((ctx.meta or {}).get('regions') or {}).values():
+        for reg in (get_static_meta_fast(ctx).get('regions') or {}).values():
             if isinstance(reg, Mapping) and str(reg.get('hand') or '') == s and reg.get('region'):
                 rtag = str(reg['region'])
                 for gid in reg.get('geom_ids') or ():
@@ -1017,12 +1022,14 @@ def balance_contact_forces(
     first_t_s = first_kf.get('t_s') if isinstance(first_kf, Mapping) else None
     pose7 = _resolve_obj_pose7(ctx, kin_api, obj_id, obj_pose, keyframe=first_kf, fallback_t_s=first_t_s)
 
-    obj_body_id, _ = _resolve_body_or_geom(m, obj_id, ctx.meta)
+    static_meta = get_static_meta_fast(ctx)
+    obj_body_id, obj_explicit_gid = _resolve_body_or_geom(m, obj_id, static_meta)
+    from .kin_api import KinematicsWorkbenchAPI, _body_geoms_for_surface
     from ._kin_articulated import (
-    diagnose_wrench_counterexample,
-    effective_pair_friction,
-    inspect_body_load_scope,
-)
+        diagnose_wrench_counterexample,
+        effective_pair_friction,
+        inspect_body_load_scope,
+    )
 
     scope_info = inspect_body_load_scope(m, obj_body_id)
     if external_wrench_world is None and not scope_info['is_whole_free_rigid']:
@@ -1047,15 +1054,90 @@ def balance_contact_forces(
         g_vec = np.asarray(m.opt.gravity, dtype=np.float64).reshape(3)
         w_target = np.concatenate([-grav_c * mass_kg * g_vec, np.zeros(3, dtype=np.float64)])
 
-    hand_entries: list[dict[str, Any]] = []
-    all_pts: list[np.ndarray] = []
-    all_f_raw: list[np.ndarray] = []
-
+    prepared_hands: list[dict[str, Any]] = []
     for side_s, (kf_raw, nf_raw) in contacts_map.items():
         p, q, u, t_s = _unpack_keyframe(kf_raw, nu)
         root_bid, root_jnt, chain_gids, _aids, _jids = _resolve_hand_kinematics(m, kin_api.chains, side_s, None)
         chain_gid_set = set(chain_gids.tolist())
         req_gids, req_forces = _resolve_pad_forces_for_hand(m, kin_api.chains, side_s, kf_raw, nf_raw, chain_gid_set)
+        wrist_aids = (
+            _resolve_wrist_site_actuators_local(m, root_bid, _resolve_hand_meta_entry(ctx, side_s))
+            if do_wff
+            else []
+        )
+        prepared_hands.append({
+            'side': side_s,
+            'root_body_id': root_bid,
+            'root_jnt_id': root_jnt,
+            'pos_m': p,
+            'quat_wxyz': q,
+            'ctrl': u,
+            't_s': t_s,
+            'geom_ids': req_gids,
+            'req_forces_n': req_forces,
+            'wrist_aids': wrist_aids,
+        })
+
+    _use_fast_bal = (
+        isinstance(kin_api, KinematicsWorkbenchAPI)
+        and 'hand_gaps' not in kin_api.__dict__
+        and 'force_to_ctrl_delta' not in kin_api.__dict__
+        and type(kin_api).hand_gaps is KinematicsWorkbenchAPI.hand_gaps
+        and type(kin_api).force_to_ctrl_delta is KinematicsWorkbenchAPI.force_to_ctrl_delta
+    )
+    memo = getattr(kin_api, '_ik_memo', None) if _use_fast_bal else None
+    memo_key: str | None = None
+    if memo is not None and memo.enabled and memo.max_entries > 0:
+        obj_geoms_key = tuple(int(g) for g in _body_geoms_for_surface(m, obj_body_id, obj_explicit_gid))
+        memo_key = canonical_digest(
+            'balance_contact_forces.v1',
+            compute_model_fingerprint(m),
+            chains_signature_for_sides(kin_api.chains, [e['side'] for e in prepared_hands]),
+            str(obj_id),
+            int(obj_body_id),
+            obj_geoms_key,
+            pose7,
+            was_single_tuple,
+            bal_r,
+            grav_c,
+            external_wrench_world is not None,
+            w_target,
+            w_reg,
+            do_wff,
+            max_dp,
+            max_dr,
+            do_clip,
+            tuple(
+                (
+                    e['side'],
+                    e['pos_m'],
+                    e['quat_wxyz'],
+                    e['ctrl'],
+                    e['t_s'],
+                    tuple(int(g) for g in e['geom_ids']),
+                    tuple(float(f) for f in e['req_forces_n']),
+                    tuple(int(a) for a in e['wrist_aids']),
+                )
+                for e in prepared_hands
+            ),
+        )
+        cached = memo.get(memo_key)
+        if cached is not None:
+            if len(cached['keyframes']) == 1 or was_single_tuple:
+                cached['keyframe'] = next(iter(cached['keyframes'].values()))
+            return cached
+
+    hand_entries: list[dict[str, Any]] = []
+    all_pts: list[np.ndarray] = []
+    all_f_raw: list[np.ndarray] = []
+
+    for prep in prepared_hands:
+        side_s = prep['side']
+        p = prep['pos_m']
+        q = prep['quat_wxyz']
+        u = prep['ctrl']
+        req_gids = prep['geom_ids']
+        req_forces = prep['req_forces_n']
 
         g_res = kin_api.hand_gaps(side_s, p, q, u, obj_id, pose7, req_gids)
         pts_w = np.asarray(g_res['point'][0], dtype=np.float64)
@@ -1070,15 +1152,16 @@ def balance_contact_forces(
         start_col = sum(len(e['geom_ids']) for e in hand_entries)
         hand_entries.append({
             'side': side_s,
-            'root_body_id': root_bid,
-            'root_jnt_id': root_jnt,
+            'root_body_id': prep['root_body_id'],
+            'root_jnt_id': prep['root_jnt_id'],
             'pos_m': p,
             'quat_wxyz': q,
             'ctrl': u,
-            't_s': t_s,
+            't_s': prep['t_s'],
             'geom_ids': req_gids,
             'obj_geom_ids': obj_gids_s,
             'req_forces_n': req_forces,
+            'wrist_aids': prep['wrist_aids'],
             'points_w': pts_w,
             'normals_w': n_out,
             'f_raw': f_raw,
@@ -1156,8 +1239,7 @@ def balance_contact_forces(
         wff_applied = False
         w_sat = False
         if do_wff:
-            hand_meta = _resolve_hand_meta_entry(ctx, side_s)
-            wrist_aids = _resolve_wrist_site_actuators_local(m, ent['root_body_id'], hand_meta)
+            wrist_aids = ent['wrist_aids']
             if len(wrist_aids) == 6:
                 stiff = _compute_wrist_stiffness_world(m, ent['root_body_id'], ent['root_jnt_id'], wrist_aids, p, q)
                 f_net_s = np.sum(f_tot_s, axis=0)
@@ -1253,6 +1335,8 @@ def balance_contact_forces(
         )
     if len(keyframes_out) == 1 or was_single_tuple:
         result['keyframe'] = next(iter(keyframes_out.values()))
+    if memo is not None and memo_key is not None:
+        memo.put(memo_key, result)
     return result
 
 
@@ -1728,7 +1812,7 @@ def _apply_post_release_clearance_guard(
     dense = _copy_mutable_dense(dense_ro)
     t_ref = np.asarray(dense['reference_time_s'][:-1], dtype=np.float64)
     t_act = np.asarray(dense['actual_time_s'][:-1], dtype=np.float64)
-    dt_act = float(np.median(np.diff(t_act))) if t_act.size > 1 else float((ctx.meta or {}).get('dt_s') or 0.01)
+    dt_act = float(np.median(np.diff(t_act))) if t_act.size > 1 else float(get_static_meta_fast(ctx).get('dt_s') or 0.01)
     a_mat = np.asarray(dense['actuator_target'], dtype=np.float64).copy()
     modified = False
 
@@ -1877,7 +1961,7 @@ def compile_contact_spans(
     if t_ref.size < 3:
         raise ValueError('Candidate horizon must have at least 3 control steps')
     t_lo, t_hi = float(t_ref[0]), float(t_ref[-1])
-    dt_act = float(np.median(np.diff(t_act))) if t_act.size > 1 else float((ctx.meta or {}).get('dt_s') or 0.01)
+    dt_act = float(np.median(np.diff(t_act))) if t_act.size > 1 else float(get_static_meta_fast(ctx).get('dt_s') or 0.01)
     if not (math.isfinite(dt_act) and dt_act > 0.0):
         raise ValueError('Candidate actual_time_s must strictly advance')
 

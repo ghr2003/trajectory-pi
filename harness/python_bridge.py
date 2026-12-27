@@ -341,6 +341,9 @@ def ingest_workbench_python_evidence(
         _t_raw = _rget(rec, "times_s")
         _s_raw = _rget(rec, "sampled_times_s")
         _m_raw = _rget(rec, "missing_times_s")
+        from harness.pass1_loader import resolve_hand_reference_provenance_for_tools
+
+        _hand_prov = resolve_hand_reference_provenance_for_tools(tools, scene=getattr(ctx, "_scene", None))
         wg.record_show_visual_evidence(
             tools.root,
             candidate_id=rcid or "unknown",
@@ -355,6 +358,7 @@ def ingest_workbench_python_evidence(
             missing_times_s=list(_m_raw) if _m_raw is not None else [],
             camera_fallback=_rget(rec, "camera_fallback"),
             is_three_way_complete=_rget(rec, "is_three_way_complete"),
+            hand_3d_gt_available=bool(_hand_prov["hand_3d_gt_available"]),
             contact_plan_digest=_rget(rec, "contact_plan_digest"),
             head_revision=head_rev,
             start_state_digest=start_state_digest,

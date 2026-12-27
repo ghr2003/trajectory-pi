@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -34,6 +35,7 @@ from trajectory_harness.repair.files import publish, read
 from trajectory_protocol.bindings import digest
 from trajectory_protocol.scene_identity import resolve_request_identity
 from trajectory_protocol.tool_policy import allowed_tools
+from verifier.provider_auth import validate_controller_model_config  # noqa: E402
 
 
 def checked(record, base):
@@ -1109,8 +1111,13 @@ def extract_element_relations(request_path, bound, *, input_manifest_doc=None, c
         else:
             frontend_doc = {}
 
-    is_mocap = frontend_doc.get("input_source_mode") == "optional_mocap_frontend"
-    default_stage1_source = "stage1_authoring_relation" if is_mocap else "stage1_visual_relation"
+    input_mode = str(frontend_doc.get("input_source_mode") or "")
+    is_mocap = input_mode == "optional_mocap_frontend"
+    default_stage1_source = (
+        "stage1_authoring_relation"
+        if input_mode in ("optional_mocap_frontend", "rgbd_frontend")
+        else "stage1_visual_relation"
+    )
 
     results = []
 
@@ -1175,7 +1182,7 @@ def extract_element_relations(request_path, bound, *, input_manifest_doc=None, c
             recon = hints_doc.get("reconstruction")
             if isinstance(recon, dict) and isinstance(recon.get("relations"), list) and recon["relations"]:
                 reviewer = (recon.get("review") or {}).get("reviewer") if isinstance(recon.get("review"), dict) else None
-                h_source = "stage1_authoring_relation" if (is_mocap or reviewer == "optional_mocap_frontend") else "stage1_visual_relation"
+                h_source = "stage1_authoring_relation" if (is_mocap or reviewer in ("optional_mocap_frontend", "pass1_intake_canonical")) else "stage1_visual_relation"
                 declared_sources.append((recon["relations"], h_source))
             break
 
@@ -1683,7 +1690,12 @@ def make_graph(
     run_key = digest(dict(request=sha256(request_path),release=manifest["release_id"],output=machine["repair"]["source_config"]))
     limits = {name:None for name in (
         "candidate_steps","native_steps","native_verifications","max_model_turns","max_tool_calls","max_jobs",
-        "max_input_tokens","max_output_tokens","max_elapsed_s")}
+        "max_input_tokens","max_output_tokens","max_elapsed_s","max_provider_cost")}
+    raw_cost_cap = ((machine.get("repair") or {}).get("budget") or {}).get("max_provider_cost")
+    if raw_cost_cap is not None:
+        if isinstance(raw_cost_cap, bool) or not isinstance(raw_cost_cap, (int, float)) or not math.isfinite(float(raw_cost_cap)) or float(raw_cost_cap) < 0:
+            raise ValueError(f"Invalid repair.budget.max_provider_cost: {raw_cost_cap!r}")
+        limits["max_provider_cost"] = float(raw_cost_cap)
     if numerical.get("mode") != "meter_only":
         raise ValueError("The generic machine must explicitly select meter_only or supply a separately frozen budget policy")
     lock = deployment_path.parent/"dependencies/LOCK_MANIFEST.json"
@@ -1749,6 +1761,23 @@ def make_graph(
         quality_review_doc["hand_draft_diagnostics"] = copy.deepcopy(req_doc["hand_draft_diagnostics"])
     if isinstance(req_doc.get("publication_qualification"), dict):
         quality_review_doc["publication_qualification"] = copy.deepcopy(req_doc["publication_qualification"])
+    # Forward compact evidence_preflight / evidence_tier provenance from Pass-1 into Pass-2 quality_review (SSOT fail-closed on forgery).
+    from pass1.frontend.evidence_provenance import (
+        enforce_manifest_provenance_integrity as _enforce_ev_integrity,
+        summarize_evidence_preflight as _build_ev_preflight,
+    )
+    _front_manifest_doc = None
+    _fm_ref = prep_doc.get("frontend_manifest") if isinstance(prep_doc, dict) else None
+    if isinstance(_fm_ref, dict) and _fm_ref.get("path"):
+        _fm_p = Path(bound["preparation"]).resolve().parent / _fm_ref["path"]
+        if _fm_p.is_file():
+            _front_manifest_doc = read(_fm_p)
+    _enforce_ev_integrity(_front_manifest_doc, request_doc=req_doc if isinstance(req_doc, dict) else None)
+    _ev_pre = _build_ev_preflight(manifest_doc=_front_manifest_doc, request_doc=req_doc)
+    if isinstance(_ev_pre, dict):
+        quality_review_doc["evidence_preflight"] = _ev_pre
+        if _ev_pre.get("evidence_tier"):
+            quality_review_doc["evidence_tier"] = _ev_pre["evidence_tier"]
     if bound.get("staging_director_check_path") is not None:
         quality_review_doc["staging_director_publication_check"] = file_ref(bound["staging_director_check_path"])
     if isinstance(bound.get("stage3_overview_paths"), dict):
@@ -2009,6 +2038,112 @@ def verified_deployment(deployment):
     return manifest
 
 
+def check_mujoco_version_parity(
+    machine_doc: dict,
+    *,
+    allow_mismatch: bool = False,
+) -> tuple[str, dict]:
+    """Fail-fast check ensuring local Pass-2 worker_python matches the Pass-1 compiler MuJoCo version."""
+    import mujoco
+
+    compiler_ver = str(mujoco.__version__)
+    compiler_py = str(sys.executable)
+    repair = machine_doc.get("repair") if isinstance(machine_doc.get("repair"), dict) else {}
+    compute = machine_doc.get("compute") if isinstance(machine_doc.get("compute"), dict) else {}
+    ssh = machine_doc.get("ssh") if isinstance(machine_doc.get("ssh"), dict) else {}
+
+    source_field = None
+    worker_py_raw = None
+    for field_name, cand in (
+        ("repair.worker_python", repair.get("worker_python")),
+        ("compute.python", compute.get("python")),
+        ("python", machine_doc.get("python")),
+        ("ssh.worker_python", ssh.get("worker_python")),
+        ("ssh.python", ssh.get("python")),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            source_field = field_name
+            worker_py_raw = cand.strip()
+            break
+
+    parity_doc: dict = {
+        "compiler_python": compiler_py,
+        "compiler_mujoco_version": compiler_ver,
+        "worker_python": worker_py_raw,
+        "worker_python_source": source_field,
+        "worker_mujoco_version": None,
+        "allow_mismatch_override": bool(allow_mismatch),
+    }
+
+    if not worker_py_raw:
+        parity_doc["status"] = "skipped_unconfigured"
+        return compiler_ver, parity_doc
+
+    if "${" in worker_py_raw:
+        parity_doc["status"] = "skipped_template_placeholder"
+        return compiler_ver, parity_doc
+
+    if "/" in worker_py_raw or Path(worker_py_raw).is_absolute():
+        wp = Path(worker_py_raw)
+        if not wp.is_file() or not os.access(wp, os.X_OK):
+            parity_doc["status"] = "skipped_remote_host"
+            return compiler_ver, parity_doc
+        probe_exe = str(wp)
+    else:
+        found = shutil.which(worker_py_raw)
+        if not found:
+            parity_doc["status"] = "skipped_remote_host"
+            return compiler_ver, parity_doc
+        probe_exe = found
+
+    parity_doc["resolved_worker_python"] = probe_exe
+    try:
+        proc = subprocess.run(
+            [probe_exe, "-c", "import mujoco; print(mujoco.__version__)"],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+    except Exception as exc:
+        parity_doc["error"] = str(exc)
+        if allow_mismatch:
+            parity_doc["status"] = "probe_failed_allowed_override"
+            return compiler_ver, parity_doc
+        raise RuntimeError(
+            f"MuJoCo version parity probe failed for worker_python={probe_exe!r} "
+            f"(compiler={compiler_py!r} uses mujoco=={compiler_ver}): {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        parity_doc["error"] = f"exit={proc.returncode}:{err_tail}"
+        if allow_mismatch:
+            parity_doc["status"] = "probe_failed_allowed_override"
+            return compiler_ver, parity_doc
+        raise RuntimeError(
+            f"MuJoCo version parity probe failed (exit {proc.returncode}) for worker_python={probe_exe!r} "
+            f"(compiler={compiler_py!r} uses mujoco=={compiler_ver}): {err_tail}"
+        )
+
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    worker_ver = lines[-1] if lines else ""
+    parity_doc["worker_mujoco_version"] = worker_ver
+    if worker_ver == compiler_ver:
+        parity_doc["status"] = "verified"
+        return compiler_ver, parity_doc
+
+    if allow_mismatch:
+        parity_doc["status"] = "mismatch_allowed_override"
+        return compiler_ver, parity_doc
+
+    raise RuntimeError(
+        f"MuJoCo version parity mismatch: Pass-1 compiler ({compiler_py}) has mujoco=={compiler_ver}, "
+        f"while Pass-2 worker ({probe_exe}, from {source_field}) has mujoco=={worker_ver}. "
+        f"Align environments or pass --allow-mujoco-version-mismatch to override explicitly."
+    )
+
+
 def _prepare_protocol_store_and_freeze(
     *,
     out: Path,
@@ -2018,6 +2153,8 @@ def _prepare_protocol_store_and_freeze(
     machine_input_path: Path,
     deployment_path: Path,
     pipeline_root: str,
+    compiler_mujoco_version: str | None = None,
+    mujoco_version_parity: dict | None = None,
 ) -> Path:
     from trajectory_protocol.bindings import canonical, file_digest
     from trajectory_protocol.validation import validate
@@ -2214,12 +2351,16 @@ def _prepare_protocol_store_and_freeze(
     publish(store_dir / "DOMAIN.json", domain_cfg)
     frozen_machine["repair"].pop("evaluation_artifact_id", None)
     frozen_machine["repair"].pop("timing_policy_source", None)
+    if compiler_mujoco_version is None or mujoco_version_parity is None:
+        compiler_mujoco_version, mujoco_version_parity = check_mujoco_version_parity(
+            frozen_machine,
+            allow_mismatch=True,
+        )
+    frozen_machine["compiler_mujoco_version"] = str(compiler_mujoco_version)
+    frozen_machine["mujoco_version_parity"] = dict(mujoco_version_parity)
     run_machine_path = out / "RUN_MACHINE.json"
     publish(run_machine_path, frozen_machine)
     return run_machine_path
-
-
-AUTHORIZED_ASTRA_MODEL_IDS = ("gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra")
 
 
 def main():
@@ -2234,18 +2375,29 @@ def main():
                         help="Optional explicit physics_contact_profile (e.g. sharpa_se_pyrua_r49.v1)")
     parser.add_argument("--retarget-constraints-profile", default=None, choices=list(VALID_RETARGET_CONSTRAINTS_PROFILES),
                         help="Optional explicit retarget_constraints_profile (e.g. kinematic_bounded_v1)")
+    parser.add_argument("--max-provider-cost", type=float, default=None,
+                        help="Optional hard USD provider cost cap frozen into Pass-2 budget limits (default: None / unbounded)")
+    parser.add_argument("--allow-mujoco-version-mismatch", action="store_true",
+                        help="Explicitly override fail-fast MuJoCo version parity check between Pass-1 compiler and Pass-2 worker_python")
     args = parser.parse_args()
     request, deployment, template = (getattr(args, key).resolve(strict=True)
                                       for key in ("request","deployment","machine"))
     manifest = verified_deployment(deployment)
     manifest_path = deployment.parent / "RELEASE_MANIFEST.json"
     machine = read(template)
+    compiler_mujoco_version, mujoco_version_parity = check_mujoco_version_parity(
+        machine,
+        allow_mismatch=bool(args.allow_mujoco_version_mismatch),
+    )
     model_cfg = machine.get("model") or {}
-    if (model_cfg.get("id") not in AUTHORIZED_ASTRA_MODEL_IDS
-            or model_cfg.get("provider") != "openai-codex"
-            or model_cfg.get("thinking") != "high"
-            or model_cfg.get("retry") != dict(enabled=True, maxRetries=2)):
-        raise ValueError("Generic machine must declare the authorized Astra high controller")
+    validate_controller_model_config(
+        model_cfg,
+        has_custom_models_path=bool(machine.get("models_path") or machine.get("has_custom_models_path")),
+    )
+    if args.max_provider_cost is not None:
+        if not math.isfinite(float(args.max_provider_cost)) or float(args.max_provider_cost) < 0:
+            raise ValueError(f"--max-provider-cost must be a non-negative finite number, got {args.max_provider_cost!r}")
+        machine.setdefault("repair", {}).setdefault("budget", {})["max_provider_cost"] = float(args.max_provider_cost)
     remote = Path(manifest["remote_root"])
     machine["release"] = dict(manifest_path=str(manifest_path),**{key:manifest[key]
                               for key in ("release_id","catalog_digest","protocol_digest","remote_root")})
@@ -2307,6 +2459,8 @@ def main():
         machine_input_path=machine_input,
         deployment_path=deployment,
         pipeline_root=machine["compute"]["pipeline_root"],
+        compiler_mujoco_version=compiler_mujoco_version,
+        mujoco_version_parity=mujoco_version_parity,
     )
     # Materialize verified non-binding Stage 3 overview, key process windows, and read-only INTENT_PRIOR
     # into the prepared Pass 2 workspace so ctx.intent() and reviewers discover them deterministically.

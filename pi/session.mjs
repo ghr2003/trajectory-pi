@@ -7,6 +7,15 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import { domainTools, invokeDomain, invokeInternalRepairRead, canonical, parseEnvelope, sanitizeBlindText } from './domain.mjs';
 import { verifyController } from './release.mjs';
 import { localModelRuntime } from './model_runtime.mjs';
+import {
+  assertModelCapabilities,
+  assertProviderAuthConfigured,
+  defaultTransportForProvider,
+  formatProviderPreflightSummary,
+  isCodexSubscriptionProvider,
+  normalizeProvider,
+  sanitizeCredentialPathForProvider,
+} from './provider_auth.mjs';
 import { invokeLlmBridge } from './llm_bridge.mjs';
 import {
   buildAuthoritativeCompactionBinding,
@@ -21,17 +30,43 @@ import { bindModelBudget, chargeTool, verifyBudgetBinding } from './budget.mjs';
 import {
   PRODUCTION_SANDBOX_REUSE_GUIDE,
   TURN1_RECON_GUIDANCE,
-  WORKBENCH_KIN_REFERENCE,
   WORKBENCH_META_AND_CONVENTIONS,
   WORKBENCH_PITFALLS,
+  buildWorkbenchKinReference,
+  resolveWorkbenchPromptRouting,
 } from './workbench_prompt_reference.mjs';
 
 const here = dirname(new URL('.', import.meta.url).pathname);
 
-export const SYSTEM_PROMPT = `Synthesize and physically repair Pass 2 bimanual manipulation trajectories from the committed head until \`task_end\` (or \`stop_after_reference_s\`) is committed and \`finish\` completes independent unassisted replay.
+export function buildSystemPrompt(routingOrSummary = null) {
+  const routing = routingOrSummary === null || routingOrSummary === undefined
+    ? { hand3dGtAvailable: true, hasPassiveMechanisms: true }
+    : resolveWorkbenchPromptRouting(routingOrSummary);
+  const isStrongPrior = routing.hand3dGtAvailable !== false;
+  const kinReference = buildWorkbenchKinReference({
+    hand3dGtAvailable: routing.hand3dGtAvailable,
+    hasPassiveMechanisms: routing.hasPassiveMechanisms,
+  });
+  const missionAnchor = isStrongPrior
+    ? `Real RGB demonstration video is ground truth (Stage 3 \`'ref'\` is only a kinematic prior).`
+    : `Real RGB demonstration video is the sole visual ground truth (Stage-3 hand tracks are noisy monocular estimates; compare Real RGB directly against Candidate Sim and do not waste image width or effort inspecting \`'staged'\`).`;
+  const showCompareExpr = isStrongPrior ? `compare=('rgb', 'staged', 'sim')` : `compare=('rgb', 'sim')`;
+  const showVisionLine = isStrongPrior
+    ? `  - \`rec = ctx.show(row, times_s=[t0, t1], *, compare=('rgb', 'staged', 'sim'), scale='manipulation')\` -> 3-way Real RGB vs Stage 3 vs Candidate Sim (pass \`scale='contact_closeup'\` for close contact checks; \`contact_plan\` is optional)`
+    : `  - \`rec = ctx.show(row, times_s=[t0, t1], *, compare=('rgb', 'sim'), scale='manipulation')\` -> 2-way Real RGB vs Candidate Sim (pass \`compare=('rgb', 'sim', 'top')\` when checking clearance/depth, \`scale='contact_closeup'\` for close contact checks; omit \`'staged'\`; \`contact_plan\` is optional)`;
+  const watchVisionLine = isStrongPrior
+    ? `  - \`ctx.watch(t0, t1, *, mode='rgb_and_staged', ref=None)\` (supports \`mode='rgb'\` for pure Real RGB filmstrip, \`mode='rgb_and_candidate'\` with \`ref=row\`, or \`mode='rgb_and_staged'\`)`
+    : `  - \`ctx.watch(t0, t1, *, mode='rgb', ref=None)\` (use \`mode='rgb'\` for pure Real RGB filmstrips or \`mode='rgb_and_candidate'\` with \`ref=row\`; skip \`'staged'\`)`;
+  const startStepLine = isStrongPrior
+    ? `1. **Start**. Reuse the opening \`baseline_eval\` with \`ctx.load_batch(batch_ref)\` when it covers the same head and window. Otherwise evaluate \`ctx.base()\`. Check the first failure, \`ctx.intent(t0, t1, include_staged_reference=True)\` and Real RGB.`
+    : `1. **Start**. Reuse the opening \`baseline_eval\` with \`ctx.load_batch(batch_ref)\` when it covers the same head and window. Otherwise evaluate \`ctx.base()\`. Inspect the Real RGB demonstration first via \`ctx.watch(..., mode='rgb')\` alongside the first failure and \`ctx.intent(t0, t1)\`.`;
+  const visualCommitLine = isStrongPrior
+    ? `3. **3-way visual check & incremental \`commit\`**: Before committing across a contact transition, call \`ctx.show(row, times_s=[...], compare=('rgb', 'staged', 'sim'))\`. Then call \`commit\` and advance incrementally at natural phase boundaries.`
+    : `3. **RGB-vs-Sim visual check & incremental \`commit\`**: Before committing across a contact transition, call \`ctx.show(row, times_s=[...], compare=('rgb', 'sim'))\` (add \`'top'\` when checking clearance). Then call \`commit\` and advance incrementally at natural phase boundaries.`;
+  return `Synthesize and physically repair Pass 2 bimanual manipulation trajectories from the committed head until \`task_end\` (or \`stop_after_reference_s\`) is committed and \`finish\` completes independent unassisted replay.
 
 ## 1. Mission & Success Criteria (Highest Priority)
-- **Offline video-to-dataset fidelity**: Real RGB demonstration video is ground truth (Stage 3 \`'ref'\` is only a kinematic prior). Success requires BOTH:
+- **Offline video-to-dataset fidelity**: ${missionAnchor} Success requires BOTH:
   1. **Frozen EvaluationContract physics acceptance** through \`task_end\` in independent unassisted float64 MuJoCo replay.
   2. **Whole-hand visual & kinematic fidelity to Real RGB**: natural wrist pose & elevation, accurate functional contact placement, arm reachability (when enforced on robot-arm scenes), and **faithful posture across EVERY kinematic chain (including all non-contact idle chains)** — never trade object tolerances for unnatural wrist twists or distorted idle chains.
 - **No administrative busywork**: Physics acceptance (\`eval_native\` / \`FINAL_REVIEW.json\`) and independent blind visual checks (pre-commit \`midrun_visual_check\` + \`finish\` blind review) run automatically. \`ctx.goal\` is strictly optional (use \`ctx.goal.status()\` to read committed progress vs \`task_end_reference_s\`); do **not** spend turns creating \`operational_goals\`, \`contact_plan\` tables, or \`solver_hypotheses\` forms. Once physics and Real RGB visual fidelity are acceptable, \`commit\` and advance immediately.
@@ -52,18 +87,18 @@ ${WORKBENCH_META_AND_CONVENTIONS}
   - Each fresh native batch adds an automatic \`[eval]\` line for its best row, even with no print. Check \`video_peak\` against human tracks separately from \`stage3_peak\`, \`smooth\` (executed q / commanded c), \`diag\` (\`idle_max\`/\`act_max\` chain posture drift, \`arm_new_viol\`, \`slip\`), per-object \`load_share\` and \`contact_fraction\`. These are diagnostics. Inspect the actual selected row via \`r.slice_telemetry\`, \`r.contact_telemetry\` and RGB before committing. Unmeasured values remain unknown.
   - \`ctx.intent(t0, t1, *, include_staged_reference=False)\` -> raw video anchor (\`hand_tracks\`/\`ref_track\`, \`anchor_source\`, \`upstream_stage3_vs_raw_video\`)
   - \`ctx.set_state(ref, t)\` / \`ctx.snapshot_state(ref, t)\` / \`ctx.contact_frame(entity_a=None, entity_b=None, *, ref=row, t=t)\` / \`ctx.load_batch(batch_ref, *, load_features=False)\` / \`ctx.history(times_s=...)\`
-${WORKBENCH_KIN_REFERENCE}
+${kinReference}
 ${WORKBENCH_PITFALLS}
 - **Batch workflow**. When useful, build alternatives with NumPy, evaluate them together and inspect a selected row in the same script. The solver chooses the method. For example, with \`outs\` and \`times\` already defined:
   \`\`\`python
   br = ctx.eval_native(outs, stop_on_failure=True)
   print(ctx.diagnose(br, detail=False)['rows'])
   if br.best is not None and br.best.qualified:
-      ctx.show(br.best, times_s=times, compare=('rgb', 'staged', 'sim'))
+      ctx.show(br.best, times_s=times, ${showCompareExpr})
   \`\`\`
 - **Vision (\`ctx.show\` / \`ctx.watch\`)**:
-  - \`rec = ctx.show(row, times_s=[t0, t1], *, compare=('rgb', 'staged', 'sim'), scale='manipulation')\` -> 3-way Real RGB vs Stage 3 vs Candidate Sim (pass \`scale='contact_closeup'\` for close contact checks; \`contact_plan\` is optional)
-  - \`ctx.watch(t0, t1, *, mode='rgb_and_staged', ref=None)\` (or \`mode='rgb_and_candidate'\`, \`ref=row\`)
+${showVisionLine}
+${watchVisionLine}
 ${PRODUCTION_SANDBOX_REUSE_GUIDE}
 - Optional extra details or help search? Call \`print(ctx.help('kin/<name>'))\`, \`print(ctx.help('kin/'))\`, or \`print(ctx.help(search='...'))\`.
 
@@ -72,16 +107,19 @@ ${PRODUCTION_SANDBOX_REUSE_GUIDE}
 - **First success first (no plateau grinding)**: Once a candidate passes frozen physics (\`qualified=True\`, no preflight failures), \`ctx.show\` shows no obvious Real RGB defect (including idle chains), and further tweaks hit diminishing returns or oscillation, call \`commit\` immediately instead of over-polishing. Pre-commit \`midrun_visual_check\` is non-destructive and zero-rewind: if approved it locks progress right away; if blocked, committed head stays untouched and it returns the exact \`blocking_axes\` and \`objective_discrepancy\` for a single targeted fix.
 - **Round-trip budget**: Every tool round-trip adds model reasoning latency; combine related diagnostics, multi-candidate \`eval_native\` sweeps, \`br.best\` inspection, and \`ctx.show(br.best, ...)\` in the same Python call (\`timeout_s\` defaults to 30 s, explicitly configurable up to 120 s) instead of separate follow-up turns solely for \`load_batch\` printing or \`ctx.show\`. Use \`opening_summary['baseline_eval']['head_geometry']['objects'][oid]['local_aabb_m']\` and \`ctx.math.mesh_local_points\` instead of manually unpacking \`model.mesh_vert\`.
 ${TURN1_RECON_GUIDANCE}
-1. **Start**. Reuse the opening \`baseline_eval\` with \`ctx.load_batch(batch_ref)\` when it covers the same head and window. Otherwise evaluate \`ctx.base()\`. Check the first failure, \`ctx.intent(t0, t1, include_staged_reference=True)\` and Real RGB.
+${startStepLine}
 2. **Solve**. Batch related trials when practical to reduce round trips. Keep idle chains close to the demonstration and check load distribution and continuity across seams. For longer scripts set \`timeout_s\` explicitly (default 30 s, up to 120 s).
-3. **3-way visual check & incremental \`commit\`**: Before committing across a contact transition, call \`ctx.show(row, times_s=[...], compare=('rgb', 'staged', 'sim'))\`. Then call \`commit\` and advance incrementally at natural phase boundaries.
+${visualCommitLine}
 
 ## 4. Exact 4 External Tools
 - \`python({code, timeout_s?, window_s?})\`: Read-only workbench sandbox (never mutates committed head).
-- \`commit({batch_ref, candidate_id, checkpoint_id? | requested_prefix_steps?, expected_head_revision?, commit?, episode_id?})\`: Commits a verified prefix (\`candidate_id=row.cid\`, \`batch_ref=row.batch_ref\`, \`checkpoint_id=row.best_checkpoint_id\`; \`commit=False\` previews without mutating head). Check \`actionable_summary\` for progress vs \`task_end\` and seam smoothness.
+- \`commit({batch_ref, candidate_id, checkpoint_id? | requested_prefix_steps?, expected_head_revision?, commit?, episode_id?})\`: Commits a verified prefix (\`candidate_id=row.cid\`, \`batch_ref=row.batch_ref\`; omit \`requested_prefix_steps\` or pass \`checkpoint_id=row.best_checkpoint_id\` to commit all \`N\` controls / \`N+1\` states; \`commit=False\` previews without mutating head). Check \`actionable_summary\` for progress vs \`task_end\` and seam smoothness.
 - \`rewind({before_reference_time_s, reason, expected_head_revision?})\`: Rewinds only to the earliest offending boundary whenever drift, distorted idle chains, or downstream failure occurs.
 - \`finish({})\` checks readiness before independent replay and visual review at \`task_end\`. A short-run stop target does not replace the task end. If critical evidence is occluded or a physical constraint is unresolvable (for example, missing scene support in the frozen model after exhausting rewind and alternative contact geometry), inspect adjacent real frames and if still unresolved report \`STOP_REASON: blocked_needs_human\` on its own line.
 - Never emit \`STOP_REASON\` early while budget remains and \`rewind\` / alternative contact geometry can advance toward \`task_end\`. Optional read-only research deliverables may appear under \`ctx.workspace.keys('research_offer/')\`; inspect, adapt, or ignore them based strictly on real demonstration and physics verification.`;
+}
+
+export const SYSTEM_PROMPT = buildSystemPrompt();
 
 export const READ_ONLY_HANDOFF_TOOLS = Object.freeze(
   new Set([
@@ -135,6 +173,7 @@ function expandUserOrBasePath(raw, baseDir = null) {
 
 export function resolveSessionAuthOptions(config = {}, configPath = null, agentDir = null) {
   const cfgBase = configPath ? dirname(resolve(configPath)) : null;
+  const provider = normalizeProvider(config?.model?.provider, 'openai-codex');
   const rawParent = typeof config?.parent_run_dir === 'string' && config.parent_run_dir.trim()
     ? expandUserOrBasePath(config.parent_run_dir, cfgBase)
     : null;
@@ -142,15 +181,19 @@ export function resolveSessionAuthOptions(config = {}, configPath = null, agentD
     ? expandUserOrBasePath(config.relay_metadata.previous_controller_dir, cfgBase)
     : null;
 
-  let credentialPath = expandUserOrBasePath(config?.codex_auth_path, cfgBase);
-  if (!credentialPath) {
-    const envCred = expandUserOrBasePath(process.env.CODEX_AUTH_PATH, null);
-    if (envCred && existsSync(envCred)) {
-      credentialPath = envCred;
-    } else {
-      const defaultCodex = resolve(homedir(), '.codex', 'auth.json');
-      if (existsSync(defaultCodex)) credentialPath = defaultCodex;
+  let credentialPath = null;
+  if (isCodexSubscriptionProvider(provider)) {
+    credentialPath = expandUserOrBasePath(config?.codex_auth_path, cfgBase);
+    if (!credentialPath) {
+      const envCred = expandUserOrBasePath(process.env.CODEX_AUTH_PATH, null);
+      if (envCred && existsSync(envCred)) {
+        credentialPath = envCred;
+      } else {
+        const defaultCodex = resolve(homedir(), '.codex', 'auth.json');
+        if (existsSync(defaultCodex)) credentialPath = defaultCodex;
+      }
     }
+    credentialPath = sanitizeCredentialPathForProvider(provider, credentialPath);
   }
 
   const pickAgentFile = (explicitRaw, filename) => {
@@ -169,9 +212,12 @@ export function resolveSessionAuthOptions(config = {}, configPath = null, agentD
   };
 
   return {
+    provider,
     credentialPath,
     authPath: pickAgentFile(config?.auth_path, 'auth.json'),
     modelsPath: pickAgentFile(config?.models_path, 'models.json'),
+    baseUrl: config?.model?.base_url ?? config?.base_url ?? null,
+    api: config?.model?.api ?? null,
   };
 }
 
@@ -639,13 +685,13 @@ function formatPhaseItem(phase) {
   return [tkind, ent, role, rng || bnd].filter(Boolean).join(':') || JSON.stringify(phase);
 }
 
-function extractRequestedPrefixSteps(input) {
+export function extractRequestedPrefixSteps(input) {
   const raw = input?.requested_prefix_steps ?? input?.prefix_steps;
   if (Number.isSafeInteger(raw) && raw >= 0) return raw;
   if (typeof raw === 'string' && /^\s*\d+\s*$/.test(raw)) return Number(raw.trim());
   const ckpt = typeof input?.checkpoint_id === 'string' ? input.checkpoint_id.trim() : '';
   if (ckpt) {
-    const m = ckpt.match(/^ckpt_(\d+)_[0-9a-f]{12}$/);
+    const m = ckpt.match(/^ckpt_(\d+)_[0-9a-f]+$/);
     if (m) return Number(m[1]);
   }
   return null;
@@ -842,6 +888,7 @@ export function createSessionRelayController({
   midrunChecker = null,
   midrunBridge = null,
   getContextMetrics = () => ({}),
+  getHand3dGtAvailable = () => true,
 } = {}) {
   const policy = normalizeRelayPolicy(config);
   const midrunPolicy = normalizeMidrunVisualCheckPolicy(config);
@@ -1374,12 +1421,18 @@ export function createSessionRelayController({
                 ? ` slice=[${sliceReview.slice_window_s[0]}..${sliceReview.slice_window_s[1]}s]`
                 : '';
             const cardText = extremaStr ? ` Extrema (${extremaStr}).` : '';
+            const isWeakPrior = getHand3dGtAvailable() === false;
+            const showHint = isWeakPrior
+              ? "RGB-vs-Sim ctx.show(row, ..., compare=('rgb', 'sim'))"
+              : "3-Way ctx.show(row, ..., compare=('rgb', 'staged', 'sim'))";
+            const inspectHint = isWeakPrior
+              ? 'Inspect Real RGB vs Native Sim visual & contact comparison via python, or re-run commit to confirm.'
+              : 'Inspect 3-Way RGB/staged/Native visual & contact comparison via python, or re-run commit to confirm.';
             return {
               block: true,
               reason:
-                `Pre-commit soft review (${dedupKey}): commit slice${winStr} crosses ${phases} without candidate-bound 3-Way ` +
-                `ctx.show(row, ..., compare=('rgb', 'staged', 'sim')) or positive contact_diff evidence.${cardText} ` +
-                'Inspect 3-Way RGB/staged/Native visual & contact comparison via python, or re-run commit to confirm.',
+                `Pre-commit soft review (${dedupKey}): commit slice${winStr} crosses ${phases} without candidate-bound ` +
+                `${showHint} or positive contact_diff evidence.${cardText} ${inspectHint}`,
             };
           }
 
@@ -1432,12 +1485,18 @@ export function createSessionRelayController({
           const phases = rawList.length > 0 ? rawList.map(formatPhaseItem).join(', ') : 'new phase transition';
           const extremaStr = formatSliceExtremaSummary(cand.slice_extrema_facts);
           const cardText = extremaStr ? ` Extrema (${extremaStr}).` : '';
+          const isWeakPrior2 = getHand3dGtAvailable() === false;
+          const showHint2 = isWeakPrior2
+            ? "RGB-vs-Sim ctx.show(row, ..., compare=('rgb', 'sim'))"
+            : "3-Way ctx.show(row, ..., compare=('rgb', 'staged', 'sim'))";
+          const inspectHint2 = isWeakPrior2
+            ? 'Inspect Real RGB vs Native Sim visual & contact comparison via python, or re-run commit to confirm.'
+            : 'Inspect 3-Way RGB/staged/Native visual & contact comparison via python, or re-run commit to confirm.';
           return {
             block: true,
             reason:
-              `Pre-commit soft review (${dedupKey}): candidate enters ${phases} without candidate-bound 3-Way ` +
-              `ctx.show(row, ..., compare=('rgb', 'staged', 'sim')) or positive contact_diff evidence.${cardText} ` +
-              'Inspect 3-Way RGB/staged/Native visual & contact comparison via python, or re-run commit to confirm.',
+              `Pre-commit soft review (${dedupKey}): candidate enters ${phases} without candidate-bound ` +
+              `${showHint2} or positive contact_diff evidence.${cardText} ${inspectHint2}`,
           };
         };
 
@@ -1617,7 +1676,7 @@ export function createSessionRelayController({
                 }
                 const authOpts = resolveSessionAuthOptions(config, configPath, agentDir);
                 const bridgeOpts = {
-                  provider: config.model?.provider ?? 'openai-codex',
+                  provider: authOpts.provider,
                   model: config.model?.id ?? 'gpt-6.3-astra',
                   thinking: midrunPolicy.thinking,
                   system_prompt: bundle.system_prompt,
@@ -1626,6 +1685,8 @@ export function createSessionRelayController({
                   ...(authOpts.credentialPath ? { credential_path: authOpts.credentialPath } : {}),
                   ...(authOpts.authPath ? { auth_path: authOpts.authPath } : {}),
                   ...(authOpts.modelsPath ? { models_path: authOpts.modelsPath } : {}),
+                  ...(authOpts.baseUrl ? { base_url: authOpts.baseUrl } : {}),
+                  ...(authOpts.api ? { api: authOpts.api } : {}),
                 };
                 const bridgeFn = typeof midrunBridge === 'function' ? midrunBridge : invokeLlmBridge;
                 const timeoutSig = AbortSignal.timeout(midrunPolicy.timeoutMs);
@@ -2303,22 +2364,35 @@ export async function createTrajectorySession(config, configPath, options = {}) 
   const cwd = resolve(dirname(configPath), config.run_root);
   const agentDir = resolve(cwd, 'pi');
   await mkdir(agentDir, { recursive: true });
-  const provider = config.model?.provider ?? 'openai-codex';
+  const provider = normalizeProvider(config.model?.provider, 'openai-codex');
   const id = config.model?.id ?? 'gpt-6.3-astra';
   const sessionAuth = resolveSessionAuthOptions(config, configPath, agentDir);
   const modelRuntime =
     options.modelRuntime ??
     (await localModelRuntime({
+      provider,
       credentialPath: sessionAuth.credentialPath,
       authPath: sessionAuth.authPath,
       modelsPath: sessionAuth.modelsPath,
-      requiredModelId: provider === 'openai-codex' ? id : undefined,
+      requiredModelId: id,
+      baseUrl: sessionAuth.baseUrl,
+      api: sessionAuth.api,
     }));
   bindModelBudget(modelRuntime, config, configPath, options.budgetOptions ?? {});
   const model = modelRuntime.getModel(provider, id);
   if (!model) throw new Error(`Pi model interface: ${provider}/${id} is unavailable. Configure this provider through Pi models.json.`);
   const thinkingLevel = config.model?.thinking ?? 'high';
-  if (!model.input.includes('image')) throw new Error(`Pi model interface: ${provider}/${id} does not accept images.`);
+  assertModelCapabilities(model, { thinking: thinkingLevel, requireImage: true });
+  if (!options.modelRuntime) {
+    assertProviderAuthConfigured(modelRuntime, provider);
+    process.stderr.write(
+      `${formatProviderPreflightSummary(model, {
+        thinking: thinkingLevel,
+        maxInputTokens: config.context?.maxInputTokens ?? null,
+        maxOutputTokens: model.maxTokens ?? null,
+      })}\n`,
+    );
+  }
   const tools = options.tools ?? (await domainTools(config, configPath));
   let budgetBinding = null;
   if (options.verifyBudget !== false && (!options.tools || options.verifyBudget === true)) {
@@ -2412,7 +2486,8 @@ export async function createTrajectorySession(config, configPath, options = {}) 
   if (!retry || typeof retry.enabled !== 'boolean' || !Number.isInteger(retry.maxRetries) || retry.maxRetries < 0) {
     throw new Error('Frozen model configuration must declare retry.enabled and retry.maxRetries');
   }
-  const settingsManager = SettingsManager.inMemory({ transport: config.transport ?? 'auto', compaction: context.compaction, retry });
+  const effectiveTransport = defaultTransportForProvider(provider, config.transport) ?? 'auto';
+  const settingsManager = SettingsManager.inMemory({ transport: effectiveTransport, compaction: context.compaction, retry });
   const sol = { observationPack: false, onlineContextCompact: false, evidencePreservingReducer: false, ...config.sol };
   if (sol.onlineContextCompact || sol.evidencePreservingReducer) {
     throw new Error('Unstructured SoL compaction is disabled for ledger DecisionPackets; use the installed structured context reducer.');
@@ -2427,6 +2502,30 @@ export async function createTrajectorySession(config, configPath, options = {}) 
     const { DEFAULT_CONFIG } = await jiti.import(resolve(here, 'node_modules/sol-pi/src/sol-pi/config.ts'));
     factories.push(pi => registerConfiguredFeatures(pi, { ...DEFAULT_CONFIG, ...sol, actionFusion: false }));
   }
+  const readOpeningSummaryFromDiskSync = () => {
+    const cfgDir = dirname(resolve(configPath));
+    const baseDirs = [cwd, config.parent_run_dir, config.root].filter(v => typeof v === 'string' && v.trim().length > 0);
+    const seen = new Set();
+    for (const dir of baseDirs) {
+      const summaryPath = resolve(cfgDir, dir, 'repair', 'OPENING_SUMMARY.json');
+      if (seen.has(summaryPath)) continue;
+      seen.add(summaryPath);
+      try {
+        if (!existsSync(summaryPath)) continue;
+        const doc = JSON.parse(readFileSync(summaryPath, 'utf8'));
+        if (doc && typeof doc === 'object' && !Array.isArray(doc)) return doc;
+      } catch {
+        // try next candidate base dir
+      }
+    }
+    return null;
+  };
+  const initialOpeningSummary =
+    options.openingSummary && typeof options.openingSummary === 'object'
+      ? options.openingSummary
+      : readOpeningSummaryFromDiskSync();
+  const initialSystemPrompt = initialOpeningSummary ? buildSystemPrompt(initialOpeningSummary) : SYSTEM_PROMPT;
+
   const contextController = trajectoryContext({
     directory: resolve(agentDir, 'context'),
     config: context.config,
@@ -2438,7 +2537,7 @@ export async function createTrajectorySession(config, configPath, options = {}) 
       tool_policy_digest: config.tool_policy_digest,
     },
     tools: tools.deployment?.definitions ?? tools,
-    systemPrompt: SYSTEM_PROMPT,
+    systemPrompt: initialSystemPrompt,
     chargeTool: (callId, name) => chargeTool(config, configPath, callId, name),
     fetchSnapshot: ({ episode_id, job_id } = {}) =>
       invokeInternalRepairRead(
@@ -2450,6 +2549,10 @@ export async function createTrajectorySession(config, configPath, options = {}) 
       ),
   });
   factories.push(contextController);
+  const initialRouting = initialOpeningSummary
+    ? resolveWorkbenchPromptRouting(initialOpeningSummary)
+    : { hand3dGtAvailable: true, hasPassiveMechanisms: true, detected: false };
+  let latchedHand3dGtAvailable = initialRouting.hand3dGtAvailable !== false;
   const relayController = createSessionRelayController({
     controllerDir: dirname(resolve(configPath)),
     agentDir,
@@ -2459,8 +2562,24 @@ export async function createTrajectorySession(config, configPath, options = {}) 
     midrunChecker: options.midrunChecker ?? null,
     midrunBridge: options.midrunBridge ?? null,
     getContextMetrics: () => contextController.getTokenMetrics(),
+    getHand3dGtAvailable: () => latchedHand3dGtAvailable,
   });
   factories.push(relayController.extension);
+  let latchedRoutedSystemPrompt = initialOpeningSummary ? initialSystemPrompt : null;
+  factories.push(pi => {
+    pi.on('before_agent_start', event => {
+      const promptText = typeof event?.prompt === 'string' ? event.prompt : '';
+      if (promptText) {
+        const routed = resolveWorkbenchPromptRouting(promptText);
+        if (routed.detected) {
+          latchedHand3dGtAvailable = routed.hand3dGtAvailable !== false;
+          latchedRoutedSystemPrompt = buildSystemPrompt(routed);
+        }
+      }
+      if (!latchedRoutedSystemPrompt) return undefined;
+      return { systemPrompt: latchedRoutedSystemPrompt };
+    });
+  });
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -2471,7 +2590,7 @@ export async function createTrajectorySession(config, configPath, options = {}) 
     noThemes: true,
     noContextFiles: true,
     extensionFactories: factories,
-    systemPrompt: SYSTEM_PROMPT,
+    systemPrompt: initialSystemPrompt,
   });
   await resourceLoader.reload();
   const errors = resourceLoader.getExtensions().errors;
@@ -2503,5 +2622,5 @@ export async function createTrajectorySession(config, configPath, options = {}) 
     session.dispose();
     throw new Error(`Pi changed the requested model/thinking level; expected ${id}/${thinkingLevel}`);
   }
-  return { session, modelRuntime, sol, sessionManager, context: context.config, budgetBinding, contextController, relayController };
+  return { session, modelRuntime, sol, sessionManager, context: context.config, budgetBinding, contextController, relayController, systemPrompt: initialSystemPrompt };
 }

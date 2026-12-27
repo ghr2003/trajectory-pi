@@ -210,15 +210,31 @@ export function estimateResearchMessageTokens(message) {
   return Math.ceil(chars / 3.5) + images * DEFAULT_EST_TOKENS_PER_IMAGE + 16;
 }
 
-export function countLiveImages(messages) {
+function isTurnZeroOpeningImageBlock(msg, msgIdx, blk) {
+  if (!blk || blk.type !== 'image') return false;
+  return Boolean(
+    msgIdx === 0
+    || blk.is_opening_image === true
+    || (msg?.role === 'user' && blk.role === 'overview_only')
+  );
+}
+
+export function countLiveImages(messages, { excludeOpening = false } = {}) {
   let n = 0;
-  for (const m of messages || []) {
+  for (let idx = 0; idx < (messages || []).length; idx += 1) {
+    const m = messages[idx];
     if (!Array.isArray(m?.content)) continue;
     for (const blk of m.content) {
-      if (blk?.type === 'image') n += 1;
+      if (blk?.type !== 'image') continue;
+      if (excludeOpening && isTurnZeroOpeningImageBlock(m, idx, blk)) continue;
+      n += 1;
     }
   }
   return n;
+}
+
+export function countLiveToolImages(messages) {
+  return countLiveImages(messages, { excludeOpening: true });
 }
 
 /**
@@ -257,7 +273,8 @@ export function applyHighWatermarkBatchArchive(
   const calibratedEst = anchorValid
     ? Math.max(Math.round(rawEst * effScale), Math.round(Number(lastApiPromptTokens)))
     : Math.round(rawEst * effScale);
-  const liveImages = countLiveImages(messages);
+  // Exclude pinned Turn-0 user overview images from toolResult image watermark counting & eviction!
+  const liveImages = countLiveToolImages(messages);
 
   const needImagePrune = liveImages >= imageHighWatermark;
   const needTokenPrune = Boolean(allowSoftTokenArchive) && calibratedEst >= softArchiveTokens;
@@ -282,7 +299,7 @@ export function applyHighWatermarkBatchArchive(
     let changed = false;
     const newBlocks = [];
     for (const blk of m.content) {
-      if (blk?.type === 'image' && idx < protectedStartIdx && imagesToDrop > 0) {
+      if (blk?.type === 'image' && !isTurnZeroOpeningImageBlock(m, idx, blk) && idx < protectedStartIdx && imagesToDrop > 0) {
         imagesToDrop -= 1;
         archivedImages += 1;
         changed = true;

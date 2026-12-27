@@ -5,7 +5,7 @@ import math
 
 from .adapter import read_json, sha, require, ref, Inputs
 from frontend.retarget_refresh import verified_origin
-from frontend.run import initial_support, participating_hands, phases_by_hand, validate_scene_entities
+from pass1.frontend.contracts import initial_support, participating_hands, phases_by_hand, validate_scene_entities
 
 
 def robot_for_hand(config, side):
@@ -21,6 +21,8 @@ def build_input_manifest(frontend_path, deployment_path, hints_path):
     require(frontend.get('schema') == 'video_only_frontend_manifest_v1' and
             frontend.get('status') == 'conversion_complete', 'Fresh frontend conversion is not complete')
     require(frontend.get('uses_egodex_labels') is False, 'Frontend must declare RGB-only inputs')
+    from pass1.frontend.evidence_provenance import enforce_manifest_provenance_integrity
+    enforce_manifest_provenance_integrity(frontend)
     require(hints.get('schema') == 'video_only_agent_hints_v1', 'Current RGB hints envelope required')
     require(frontend['hints_sha256'] == sha(hints_path), 'Hints differ from the completed frontend run')
     source = frontend['source']; video = Path(source['video']).resolve()
@@ -78,14 +80,21 @@ def build_input_manifest(frontend_path, deployment_path, hints_path):
                 spec['mass_kg'] = physics['default_mass_kg']
         entities[name] = spec
     intent = {}
-    is_mocap_frontend = frontend.get('input_source_mode') == 'optional_mocap_frontend'
+    input_mode = str(frontend.get('input_source_mode') or '')
+    is_mocap_frontend = input_mode == 'optional_mocap_frontend'
+    is_rgbd_frontend = input_mode == 'rgbd_frontend'
     descriptions = [x.get('text', x.get('note', x['role'])) for x in hints['reconstruction'].get('objects', []) if x['role'] in entities]
-    desc_prefix = 'Mocap reference interaction: ' if is_mocap_frontend else 'RGB-reviewed interaction: '
+    if is_mocap_frontend:
+        desc_prefix = 'Mocap reference interaction: '
+    elif is_rgbd_frontend:
+        desc_prefix = 'RGB-D metric interaction: '
+    else:
+        desc_prefix = 'RGB-reviewed interaction: '
     intent.setdefault('description', desc_prefix + '; '.join(descriptions))
     reviewer = (hints['reconstruction'].get('review') or {}).get('reviewer')
     default_rel_source = (
         'stage1_authoring_relation'
-        if is_mocap_frontend or reviewer == 'optional_mocap_frontend'
+        if is_mocap_frontend or reviewer in ('optional_mocap_frontend', 'pass1_intake_canonical')
         else 'stage1_visual_relation'
     )
     preserved_relations = []

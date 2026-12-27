@@ -7,7 +7,7 @@ rendering, or Pass 2 freezing:
   1. Stage 1 (`frontend.mocap_frontend.build_mocap_frontend`):
      Converts a verified non-EgoDex canonical mocap clip (TACO/GRAB) into a
      SHA-256-bound `FRONTEND_MANIFEST.json`, `inputs/HINTS.json`, virtual
-     `source/video.mp4`, and calibrated Sharpa SDK retarget (`joint_rgb.retarget`).
+     `source/video.mp4`, and calibrated Sharpa SDK retarget (`pass1.retarget.sharpa`).
   2. Stage 2 (`frontend.mocap_frontend.build_mocap_semantic_spec_and_state`):
      Deterministically derives `VIDEO_SEMANTIC_SPEC.json` and `AUTHORING_STATE.json`
      with 0 LLM tokens and zero task/object hardcoding.
@@ -64,7 +64,7 @@ except ImportError:
         VALID_AMBIGUOUS_POLICIES,
         load_articulated_mechanisms_arg as _load_articulated_mechanisms_arg,
     )
-from frontend.run import write as write_json
+from pass1.frontend.contracts import write as write_json
 try:
     from pass1.tools.geometry_preflight import (
         normalize_collision_cache_dir,
@@ -141,12 +141,103 @@ def _run_prepare_from_pass1(
     machine_path: Path,
     pass2_out: Path,
     *,
+    draft_dir: Path | None = None,
+    stage3_mode: str | None = None,
+    allow_hand_draft_diagnostics: bool | None = None,
     physics_contact_profile: str | None = None,
     retarget_constraints_profile: str | None = None,
 ) -> dict[str, Any]:
     tool = Path(__file__).resolve().with_name("prepare_from_pass1.py")
     if not tool.is_file():
         raise FileNotFoundError(f"prepare_from_pass1.py not found at {tool}")
+    dep_orig = Path(deployment_path).resolve()
+    eff_dep = dep_orig
+    mach_doc: dict[str, Any] = {}
+    try:
+        raw_mach = json.loads(Path(machine_path).read_text(encoding="utf-8"))
+        if isinstance(raw_mach, dict):
+            mach_doc = raw_mach
+    except (OSError, json.JSONDecodeError):
+        mach_doc = {}
+    # Stage-4 prepare_from_pass1 requires a release-bound DEPLOYMENT.json adjacent to RELEASE_MANIFEST.json.
+    # If caller passed a working host Pass-1 deployment outside the release dir, resolve compute.deployment from
+    # MACHINE.json and route through upgrade_grounding_bridge.py so cryptographic release binding holds cleanly.
+    if not (eff_dep.parent / "RELEASE_MANIFEST.json").is_file():
+        comp_cfg = mach_doc.get("compute") if isinstance(mach_doc.get("compute"), Mapping) else {}
+        cand_dep_raw = comp_cfg.get("deployment") if isinstance(comp_cfg, Mapping) else None
+        if cand_dep_raw:
+            cand_dep = Path(str(cand_dep_raw)).resolve()
+            if cand_dep.is_file() and (cand_dep.parent / "RELEASE_MANIFEST.json").is_file():
+                eff_dep = cand_dep
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    repo_root_str = str(Path(__file__).resolve().parents[2])
+    comp_env = (mach_doc.get("compute") or {}).get("environment") if isinstance(mach_doc.get("compute"), Mapping) else None
+    if isinstance(comp_env, Mapping):
+        for ek, ev in comp_env.items():
+            if not isinstance(ek, str) or ev is None:
+                continue
+            if ek == "PYTHONPATH":
+                existing_pp = env.get("PYTHONPATH", "")
+                parts = [p for p in [repo_root_str, existing_pp, str(ev)] if p]
+                env["PYTHONPATH"] = os.pathsep.join(parts)
+            elif ek not in env:
+                env[ek] = str(ev)
+
+    input_manifest_p = (Path(draft_dir).resolve() / "scene/INPUT_MANIFEST.json") if draft_dir is not None else None
+    upgrade_tool = Path(__file__).resolve().with_name("upgrade_grounding_bridge.py")
+    use_upgrade_bridge = (
+        eff_dep != dep_orig
+        and input_manifest_p is not None
+        and input_manifest_p.is_file()
+        and upgrade_tool.is_file()
+    )
+    if use_upgrade_bridge:
+        out_grounding = Path(pass2_out).resolve() / "grounding_pyrua"
+        out_bridge = Path(pass2_out).resolve() / "bridge_pyrua"
+        cmd = [
+            sys.executable,
+            "-B",
+            str(upgrade_tool),
+            "--input-manifest",
+            str(input_manifest_p),
+            "--request",
+            str(request_path),
+            "--output-grounding-dir",
+            str(out_grounding),
+            "--output-bridge-dir",
+            str(out_bridge),
+            "--deployment",
+            str(eff_dep),
+            "--machine",
+            str(machine_path),
+        ]
+        if stage3_mode is not None:
+            cmd.extend(["--stage3-mode", str(stage3_mode)])
+        if allow_hand_draft_diagnostics is True:
+            cmd.append("--allow-hand-draft-diagnostics")
+        elif allow_hand_draft_diagnostics is False:
+            cmd.append("--no-allow-hand-draft-diagnostics")
+        if physics_contact_profile is not None:
+            cmd.extend(["--physics-contact-profile", physics_contact_profile])
+        if retarget_constraints_profile is not None:
+            cmd.extend(["--retarget-constraints-profile", retarget_constraints_profile])
+        completed = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"upgrade_grounding_bridge.py failed (exit {completed.returncode}):\n"
+                f"STDOUT:\n{completed.stdout[-2000:]}\nSTDERR:\n{completed.stderr[-2000:]}"
+            )
+        run_machine = out_bridge / "RUN_MACHINE.json"
+        store_domain = out_bridge / "store/DOMAIN.json"
+        return {
+            "status": "frozen",
+            "mode": "upgrade_grounding_bridge",
+            "output": str(Path(pass2_out).resolve()),
+            "run_machine": artifact(run_machine),
+            "domain_config": artifact(store_domain),
+        }
+
     cmd = [
         sys.executable,
         "-B",
@@ -154,7 +245,7 @@ def _run_prepare_from_pass1(
         "--request",
         str(request_path),
         "--deployment",
-        str(deployment_path),
+        str(eff_dep),
         "--machine",
         str(machine_path),
         "--output",
@@ -164,7 +255,6 @@ def _run_prepare_from_pass1(
         cmd.extend(["--physics-contact-profile", physics_contact_profile])
     if retarget_constraints_profile is not None:
         cmd.extend(["--retarget-constraints-profile", retarget_constraints_profile])
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     completed = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if completed.returncode != 0:
         raise RuntimeError(
@@ -175,6 +265,7 @@ def _run_prepare_from_pass1(
     store_domain = pass2_out / "store/DOMAIN.json"
     return {
         "status": "frozen",
+        "mode": "prepare_from_pass1",
         "output": str(pass2_out.resolve()),
         "run_machine": artifact(run_machine),
         "domain_config": artifact(store_domain),
@@ -420,6 +511,12 @@ def prepare_mocap_pass1(
             if not _accepts_kwarg(run_freeze, "retarget_constraints_profile"):
                 raise TypeError("freeze_fn does not accept retarget_constraints_profile")
             freeze_kwargs["retarget_constraints_profile"] = retarget_constraints_profile
+        if _accepts_kwarg(run_freeze, "draft_dir"):
+            freeze_kwargs["draft_dir"] = draft_dir
+        if _accepts_kwarg(run_freeze, "stage3_mode"):
+            freeze_kwargs["stage3_mode"] = stage3_mode
+        if _accepts_kwarg(run_freeze, "allow_hand_draft_diagnostics"):
+            freeze_kwargs["allow_hand_draft_diagnostics"] = allow_hand_draft_diagnostics
         summary["pass2"] = run_freeze(request_path, dep, m_path, pass2_dir, **freeze_kwargs)
         summary["status"] = "pass2_ready"
 

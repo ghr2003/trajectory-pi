@@ -203,6 +203,16 @@ def _discover_unhanded_quiet_indices(
 
     if not selected and bool(no_hand[0]):
         selected = [0]
+
+    # When parent_entity rests in the environment at reset (t=0), unconditionally include frame 0
+    # in quiet_indices so slight monocular frame-0 velocity jitter never causes calibrate_initial_state
+    # to skip frame-0 gravity-equilibrium friction calibration and collapse an open lid/arm at t=0.
+    doc_ents = document.get("entities") if isinstance(document.get("entities"), Mapping) else {}
+    ent_cfg = doc_ents.get(parent_entity) if isinstance(doc_ents.get(parent_entity), Mapping) else {}
+    init_sup = ent_cfg.get("initial_support") if isinstance(ent_cfg.get("initial_support"), Mapping) else {}
+    if str(init_sup.get("mode") or "").strip().lower() == "environment":
+        if 0 not in selected:
+            selected = [0, *selected]
     return sorted(set(selected))[:8]
 
 
@@ -335,6 +345,52 @@ def _compute_child_lever_arm_m(model: mujoco.MjModel, data: mujoco.MjData, jid: 
         perp = rel - float(np.dot(rel, axis)) * axis
         max_r = max(float(np.linalg.norm(perp)), 0.01)
     return float(max_r)
+
+
+def compute_passive_joint_explicit_probe_effort(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    jid: int,
+    child_bid: int,
+    *,
+    force_budget_n: float,
+    lever_arm_m: float | None = None,
+) -> tuple[float, float]:
+    """SSOT single-hand explicit mobility probe effort shared by Stage-3 passive_equilibrium and Stage-F verifier.
+
+    Returns ``(explicit_probe_effort, resolved_lever_arm_m)``.
+    """
+    is_hinge = int(model.jnt_type[jid]) == int(mujoco.mjtJoint.mjJNT_HINGE)
+    if lever_arm_m is not None and math.isfinite(float(lever_arm_m)) and float(lever_arm_m) > 0.0:
+        eff_lever = float(lever_arm_m) if is_hinge else 1.0
+    else:
+        eff_lever = _compute_child_lever_arm_m(model, data, jid, child_bid) if is_hinge else 1.0
+    return float(force_budget_n) * float(eff_lever) * 0.5, float(eff_lever)
+
+
+def resolve_hand_force_budget_n(
+    document: Mapping[str, Any] | None,
+    cfg: PassiveEquilibriumConfig | None = None,
+) -> tuple[float, str]:
+    """Public SSOT wrapper resolving single-hand preview force budget from scene document or DEPLOYMENT.json."""
+    if isinstance(document, Mapping):
+        # Support both flattened scene document and nested DEPLOYMENT.json (backend.scene_adapter.*).
+        backend = document.get("backend") if isinstance(document.get("backend"), Mapping) else document
+        sa = backend.get("scene_adapter") if isinstance(backend.get("scene_adapter"), Mapping) else backend
+        cfg_src = (
+            document
+            if isinstance(document.get("physics"), Mapping)
+            else (sa if isinstance(sa.get("physics"), Mapping) else backend)
+        )
+        eff_cfg = cfg if cfg is not None else resolve_passive_equilibrium_config(cfg_src)
+        if "reference_config" not in document:
+            if isinstance(sa.get("reference_config"), Mapping):
+                return _resolve_hand_force_budget_n({"reference_config": sa["reference_config"]}, eff_cfg)
+            if isinstance(backend.get("reference_config"), Mapping):
+                return _resolve_hand_force_budget_n({"reference_config": backend["reference_config"]}, eff_cfg)
+        return _resolve_hand_force_budget_n(document, eff_cfg)
+    eff_cfg = cfg if cfg is not None else resolve_passive_equilibrium_config({})
+    return float(eff_cfg.default_hand_force_budget_n), "default_single_hand_preview_budget_25N"
 
 
 def _resolve_hand_force_budget_n(document: Mapping[str, Any], cfg: PassiveEquilibriumConfig) -> tuple[float, str]:
@@ -716,7 +772,14 @@ def calibrate_passive_joint_equilibrium_xml(
         model.dof_solimp[dof] = fric_solimp
         try:
             # Explicit probe effort derived from single-hand budget (never auto-scaled to huge frictionloss).
-            explicit_probe_effort = float(force_budget_n) * float(lever_arm_m) * 0.5
+            explicit_probe_effort, _ = compute_passive_joint_explicit_probe_effort(
+                model,
+                data,
+                jid,
+                child_bid,
+                force_budget_n=force_budget_n,
+                lever_arm_m=lever_arm_m,
+            )
             # Reset to frame 0 for mobility audit.
             row0 = p_pos[0] if (p_pos is not None and len(p_pos) > 0) else None
             _set_scene_frame_state(

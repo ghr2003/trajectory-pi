@@ -1019,6 +1019,7 @@ def decode_clip_rgb_frame_with_meta(
 ) -> dict[str, Any]:
     """Decode one real demonstration RGB frame with explicit delivery status (never disguises placeholders)."""
     import core  # noqa: F401
+    from core.review._video_stream import resolve_video_seek_time_s
     from library.review_triptych import _try_decode_video_frame
 
     t_req = float(time_s)
@@ -1033,12 +1034,19 @@ def decode_clip_rgb_frame_with_meta(
                 src_pts_s = float(camera_track["pts"][cidx])
                 src_frame_idx = int(camera_track["frames"][cidx])
 
+    seek_pts_s = resolve_video_seek_time_s(
+        video_path,
+        time_s=t_req,
+        source_pts_s=src_pts_s,
+        frame_index=src_frame_idx,
+        relative_to_start=True,
+    )
     img, status = _try_decode_video_frame(
         video_path,
         t_req,
         int(width),
         int(height),
-        source_pts_s=src_pts_s,
+        source_pts_s=seek_pts_s if seek_pts_s is not None else src_pts_s,
         frame_index=src_frame_idx,
     )
     if (img is None or status != "delivered") and video_path is not None and Path(video_path).is_file():

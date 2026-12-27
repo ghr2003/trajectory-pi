@@ -805,11 +805,15 @@ print(json.dumps(res, ensure_ascii=False, allow_nan=False))
 
 
 def pass1_run_argv(joint_python, release, video, hints, output, *, known_meshes=None):
-    argv=[str(joint_python),'-B',str(Path(release)/'pipeline/run.py'),'--video',str(video),
-          '--deployment',str(Path(release)/'DEPLOYMENT.json'),'--hints',str(hints),
-          '--output',str(output),'--agent-trajectory']
+    """Build argv for the unified pass1.intake CLI."""
+    argv = [
+        str(joint_python), '-B', '-m', 'pass1.intake',
+        '--input', str(video),
+        '--deployment', str(Path(release) / 'DEPLOYMENT.json'),
+        '--out', str(output),
+    ]
     if known_meshes is not None:
-        argv.extend(['--known-meshes',str(known_meshes)])
+        argv.extend(['--meshes', str(known_meshes)])
     return argv
 
 
@@ -1017,7 +1021,11 @@ def main(argv=None):
     parser.add_argument('--stage3-lookahead-buffer-s',type=float,default=DEFAULT_STAGE3_LOOKAHEAD_BUFFER_S,help='Stage 3 authoring lookahead within each window, in seconds (default: 1.5). Native evidence determines the committed prefix.')
     parser.add_argument('--alternating-stop-after-s',type=float,default=None,help='Optional reference-time stop cap in seconds for staged alternating validation runs')
     parser.add_argument('--stop-after-reference-s',type=float,default=None,help='Independent clean-stop reference time (s) for continuous Pass 2 once a qualified committed prefix reaches >= T with no pending_execution (triggers independent formal_reset prefix replay)')
-    parser.add_argument('--model',type=str,default=None,help='Optional Astra model ID override (defaults to machine.json model.id, keeping thinking=high)')
+    parser.add_argument('--provider',type=str,default=None,help='Optional LLM provider override (e.g. openai-codex or openai; defaults to machine.json model.provider)')
+    parser.add_argument('--model',type=str,default=None,help='Optional controller model ID override (defaults to machine.json model.id, keeping thinking=high)')
+    parser.add_argument('--base-url',type=str,default=None,help='Optional OpenAI-compatible relay base URL override')
+    parser.add_argument('--api',type=str,default=None,help='Optional Pi API protocol override (e.g. openai-responses or openai-completions)')
+    parser.add_argument('--max-provider-cost',type=float,default=None,help='Optional hard USD provider cost cap frozen into Pass-2 budget limits')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--project',type=Path,default=HERE)
     parser.add_argument('--poll-seconds',type=int,default=30)
@@ -1089,13 +1097,13 @@ def main(argv=None):
         parser.error('Resume flags require --author-session')
     if args.resume_pass2 and not args.published_pass1:
         parser.error('--resume-pass2 requires --published-pass1')
-    if args.resume_pass2 and args.model:
-        parser.error('--model cannot be combined with --resume-pass2; resumed Pass-2 relays inherit the frozen controller model')
+    if args.resume_pass2 and (args.model or args.provider or args.base_url or args.api or args.max_provider_cost is not None):
+        parser.error('--provider/--model/--base-url/--api/--max-provider-cost cannot be combined with --resume-pass2; resumed Pass-2 relays inherit the frozen controller policy')
     for path in (args.refit_from,args.published_pass1,args.cached_frontend):
         if path and not Path(path).is_absolute():parser.error('Remote Pass-1 inputs must be absolute paths')
     project=args.project.resolve()
     sys.path.insert(0,str(project))
-    from release_tools import canonical,current,ssh
+    from pass1.tools._remote_release import canonical, current, ssh
     from pipeline import find_budget_stop
     release,manifest,profile=current()
     if not (Path(release['manifest']).parent/'DEPLOYED.json').is_file():
@@ -1150,9 +1158,21 @@ def main(argv=None):
         local.mkdir(parents=True,exist_ok=False)
     if not args.resume_pass2:
         (local/PASS1_PRODUCTION_CONFIG_FILENAME).write_bytes(canonical(pass1_config_doc)+b'\n')
-    if args.model:
+    if args.model or args.provider or args.base_url or args.api or args.max_provider_cost is not None:
         override_cfg=read(template)
-        override_cfg.setdefault('model',{})['id']=args.model
+        model_ov=override_cfg.setdefault('model',{})
+        if args.provider:
+            model_ov['provider']=args.provider
+        if args.model:
+            model_ov['id']=args.model
+        if args.base_url:
+            model_ov['base_url']=args.base_url
+        if args.api:
+            model_ov['api']=args.api
+        if args.max_provider_cost is not None:
+            if not math.isfinite(float(args.max_provider_cost)) or float(args.max_provider_cost) < 0:
+                parser.error('--max-provider-cost must be a non-negative finite number')
+            override_cfg.setdefault('repair',{}).setdefault('budget',{})['max_provider_cost']=float(args.max_provider_cost)
         override_path=local/'MACHINE_OVERRIDE.json'
         override_path.write_bytes(canonical(override_cfg)+b'\n')
         template=override_path
@@ -1377,37 +1397,9 @@ def main(argv=None):
             run = Path(submission['trajectory_request']['path']).parent
         stage('authoring', submission)
     elif args.refit_from:
-        cache=remote_python("""
-import json,sys,tempfile
-from pathlib import Path
-release,old,map_root=map(Path,sys.argv[1:4])
-sys.path.insert(0,str(release/'tools'))
-from refit_cached_video import cached_sources,write
-sources=cached_sources(old)
-work=Path(tempfile.mkdtemp(prefix='astra_cached_refit.',dir=map_root))
-write(work/'ANCHOR_SOURCE.json',sources)
-print(json.dumps(dict(workspace=str(work),video=sources['video']['path'])))
-""",remote,args.refit_from,compute['root'])
-        anchor_receipt=''
-        if args.refresh_mesh_anchors:
-            chosen=cloud('hints',cache['video'],cache['workspace'],refresh_mesh_anchors=True)
-            anchor_receipt=json.dumps(chosen['anchor_review'])
-            stage('mesh_anchor_review',chosen)
-        cached=remote_python("""
-import json,subprocess,sys
-from pathlib import Path
-release,old,work=map(Path,sys.argv[1:4])
-with (work/'PASS1.log').open('xb',buffering=0) as log:
-    cmd=[sys.executable,'-B',str(release/'tools/refit_cached_video.py'),str(old),str(work)]
-    if sys.argv[4]:cmd.append(sys.argv[4])
-    proc=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,cwd=release)
-    print(json.dumps(dict(pid=proc.pid,run=str(work/'run'),workspace=str(work),log=log.name,
-                          components=str(work/'assembly'/'SCENE.json'))))
-""",remote,args.refit_from,cache['workspace'],anchor_receipt)
-        run=Path(cached['run'])
-        workspace=Path(cached['workspace'])
-        launch=cached
-        stage('pass1_started',launch)
+        raise ValueError(
+            '--refit-from / legacy SAM-3D cached refit has been retired; use python -m pass1.intake instead.'
+        )
     else:
         workspace=Path(remote_python(
             "import json,sys,tempfile; print(json.dumps(tempfile.mkdtemp(prefix='astra_rgb.',dir=sys.argv[1])))",
@@ -1423,15 +1415,11 @@ with (work/'PASS1.log').open('xb',buffering=0) as log:
             if not file.is_absolute():
                 raise FileNotFoundError(file)
             remote_video=file
-        hints=cloud('hints',remote_video,workspace)['hints']['path']
         remote_known_meshes=None
         if args.known_meshes is not None:
             km_path=Path(args.known_meshes)
             if km_path.is_file():
-                pipeline_dir=str((project/'code/pipeline') if (project/'code/pipeline').is_dir() else (project/'pipeline'))
-                if pipeline_dir not in sys.path:
-                    sys.path.insert(0,pipeline_dir)
-                from frontend.known_meshes import validate_known_meshes
+                from pass1.geometry.mesh_io import validate_known_meshes
                 validated_km=validate_known_meshes(km_path.resolve())
                 remote_km_dir=workspace/'known_meshes'
                 remote_python("from pathlib import Path; import sys; Path(sys.argv[1]).mkdir(parents=True,exist_ok=True); print('null')",remote_km_dir)
@@ -1450,16 +1438,17 @@ with (work/'PASS1.log').open('xb',buffering=0) as log:
                 remote_known_meshes=km_path
         run=workspace/'run'
         launch=remote_python(
-            "import json,subprocess,sys; from pathlib import Path; "
-            "r,v,h,o=map(Path,sys.argv[1:5]); km=sys.argv[5]; d=json.loads((r/'DEPLOYMENT.json').read_text()); "
+            "import json,os,subprocess,sys; from pathlib import Path; "
+            "r,v,o=map(Path,sys.argv[1:4]); km=sys.argv[4]; d=json.loads((r/'DEPLOYMENT.json').read_text()); "
             "log=(o.parent/'PASS1.log').open('xb',buffering=0); "
-            "cmd=[d['joint_python'],'-B',str(r/'pipeline/run.py'),'--video',str(v),"
-            "'--deployment',str(r/'DEPLOYMENT.json'),'--hints',str(h),'--output',str(o),'--agent-trajectory']; "
-            "cmd=cmd+(['--known-meshes',km] if km else []); "
+            "cmd=[d['joint_python'],'-B','-m','pass1.intake','--input',str(v),"
+            "'--deployment',str(r/'DEPLOYMENT.json'),'--out',str(o)]; "
+            "cmd=cmd+(['--meshes',km] if km else []); "
+            "env=dict(os.environ,PYTHONPATH=str(r)+':'+str(r/'pass1')); "
             "p=subprocess.Popen(cmd,"
-            "cwd=r,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True); "
+            "cwd=r,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True); "
             "print(json.dumps({'pid':p.pid,'run':str(o),'log':log.name}))",
-            remote,remote_video,hints,run,str(remote_known_meshes) if remote_known_meshes is not None else '')
+            remote,remote_video,run,str(remote_known_meshes) if remote_known_meshes is not None else '')
         stage('pass1_started',launch)
     if args.published_pass1:
         completed=run_status(run,{})
@@ -1800,7 +1789,10 @@ print(json.dumps(dict(trajectory_request=ref,reference_video=video)))
         })
     else:
         bridge=workspace/'frozen_protocol'
-        clean={key:value for key,value in read(template).items() if key not in ('network','codex_auth_path','transport')}
+        raw_tpl=read(template)
+        clean={key:value for key,value in raw_tpl.items() if key not in ('network','codex_auth_path','auth_path','models_path','transport')}
+        if raw_tpl.get('models_path'):
+            clean['has_custom_models_path']=True
         ready=remote_python(
             "import json,subprocess,sys; from pathlib import Path; "
             "r,request,w,o=map(Path,sys.argv[1:5]); sh=sys.argv[5] if len(sys.argv)>5 and sys.argv[5] else ''; "

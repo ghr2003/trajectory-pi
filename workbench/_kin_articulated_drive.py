@@ -44,13 +44,15 @@ from ._kin_contact_ik import (
     fit_contact_keyframe,
     interpolate_hand_path,
     sample_hand_keyframe,
+    transport_hand_keyframe,
 )
 from ._kin_hand_geom import (
     compute_wrist_compliance_feedforward,
+    get_static_meta_fast,
     resolve_wrist_site_actuators,
 )
 from .candidate import Candidate
-from .kinematics_math import quat_normalize_wxyz
+from .kinematics_math import Pose, quat_normalize_wxyz
 
 # Publicly exposed, overridable solver defaults (zero hidden thresholds).
 DEFAULT_SAFETY_FACTOR: float = 1.5
@@ -70,7 +72,7 @@ def _rot_to_quat_wxyz(rot: Rotation) -> np.ndarray:
 
 
 def _resolve_hand_meta_entry(ctx: Any, side: str) -> Mapping[str, Any]:
-    meta = ctx.meta if isinstance(ctx.meta, Mapping) else {}
+    meta = get_static_meta_fast(ctx)
     for h in (meta.get('hands') or ()):
         if isinstance(h, Mapping) and str(h.get('side') or '') == str(side):
             return h
@@ -775,6 +777,49 @@ def solve_base_stabilization(
     }
 
 
+def _resolve_init_kf_ref_pose7(
+    init_kf: Mapping[str, Any],
+    tr_track: Mapping[str, Any],
+    fallback_pose7: np.ndarray,
+    *,
+    label: str,
+) -> np.ndarray:
+    """Resolve 7D reference object pose for ``init_keyframe`` / ``hold_init_keyframe`` cleanly without ``c0``."""
+    raw_op = init_kf.get('obj_pose')
+    if raw_op is not None:
+        if isinstance(raw_op, Pose):
+            arr = as_float_array(f'{label}.obj_pose', raw_op.as_pose7()).reshape(-1)
+        elif isinstance(raw_op, Mapping):
+            p_r = raw_op.get('pos_m', raw_op.get('pos_world_m', raw_op.get('pos')))
+            q_r = raw_op.get('quat_wxyz', raw_op.get('quat'))
+            if p_r is None or q_r is None:
+                raise ValueError(f"{label}.obj_pose mapping must provide position and 'quat_wxyz'")
+            p_a = as_float_array(f'{label}.obj_pose.pos', p_r).reshape(-1)
+            q_a = as_float_array(f'{label}.obj_pose.quat_wxyz', q_r).reshape(-1)
+            if p_a.size != 3 or q_a.size != 4:
+                raise ValueError(f'{label}.obj_pose mapping must have 3D pos and 4D quat_wxyz')
+            arr = np.concatenate([p_a, q_a])
+        else:
+            arr = as_float_array(f'{label}.obj_pose', raw_op).reshape(-1)
+        if arr.size != 7:
+            raise ValueError(f'{label}.obj_pose must be 7D xyz+wxyz, got shape {arr.shape}')
+        qn = float(np.linalg.norm(arr[3:7]))
+        if not math.isfinite(qn) or qn < 1e-8:
+            raise ValueError(f'{label}.obj_pose quaternion has near-zero norm')
+        out = arr.copy()
+        out[3:7] /= qn
+        return out
+
+    raw_ts = init_kf.get('t_s')
+    if raw_ts is not None:
+        t_kf = require_finite_float(f'{label}.t_s', raw_ts)
+        rt = np.asarray(tr_track['times_s'], dtype=np.float64).reshape(-1)
+        if rt.size > 0:
+            p_s, q_s = interp_pose_track_local(rt, tr_track['pos_world_m'], tr_track['quat_wxyz'], np.array([t_kf]))
+            return np.concatenate([p_s[0], q_s[0]]).astype(np.float64)
+    return np.asarray(fallback_pose7, dtype=np.float64).copy()
+
+
 def _select_sorted_span_contact_geoms(
     ctx: Any,
     base_cand: Candidate,
@@ -790,6 +835,7 @@ def _select_sorted_span_contact_geoms(
     filter_controllable: bool,
     fixed_test_dir: np.ndarray | None,
     label: str,
+    prior_keyframes: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[int]:
     """Select closest (and finger-controllable when wrist FF is absent) collision geoms across span knots."""
     n_g = len(side_gids)
@@ -799,7 +845,11 @@ def _select_sorted_span_contact_geoms(
     best_n_out = np.full((n_g, 3), np.nan, dtype=np.float64)
     knot_kfs: list[dict[str, Any]] = []
     for idx_k, tk in enumerate(knot_ts.tolist()):
-        kf_k = sample_hand_keyframe(base_cand, side, float(tk))
+        kf_k = (
+            dict(prior_keyframes[idx_k])
+            if prior_keyframes is not None
+            else sample_hand_keyframe(base_cand, side, float(tk))
+        )
         knot_kfs.append(kf_k)
         gk = kin_api.hand_gaps(side, kf_k['pos_m'], kf_k['quat_wxyz'], kf_k['ctrl'], target_body_id, target_poses7[idx_k], list(side_gids))
         gv = np.asarray(gk['gap'][0], dtype=np.float64)
@@ -883,6 +933,9 @@ def compile_mechanism_drive(
     ramp_in_s: float = 0.15,
     ramp_out_s: float = 0.15,
     max_iters: int = 12,
+    init_keyframe: Mapping[str, Any] | None = None,
+    hold_init_keyframe: Mapping[str, Any] | None = None,
+    prior_scale: Sequence[float] | None = None,
     return_report: bool = False,
 ) -> Candidate | list[Candidate] | dict[str, Any]:
     """White-box 1-DoF mechanism drive compiler sharing keyframe contact IK across ``force_scales``."""
@@ -898,6 +951,16 @@ def compile_mechanism_drive(
     dist_thr = require_finite_float('contact_distance_m', contact_distance_m, min_val=0.0)
     max_c = max(1, int(max_auto_contacts))
     do_wff = require_bool('wrist_feedforward', wrist_feedforward)
+
+    fit_extra_kwargs: dict[str, Any] = {}
+    if prior_scale is not None:
+        ps_arr = require_float_seq('prior_scale', prior_scale)
+        if ps_arr.size != 3 or bool(np.any(ps_arr <= 0.0)):
+            raise ValueError(f'prior_scale must be 3 positive finite floats, got {prior_scale!r}')
+        fit_extra_kwargs['prior_scale'] = (float(ps_arr[0]), float(ps_arr[1]), float(ps_arr[2]))
+
+    if hold_init_keyframe is not None and hold_side is None:
+        raise ValueError('hold_init_keyframe requires hold_side to be specified')
 
     if isinstance(force_scales, (int, float)) and not isinstance(force_scales, bool):
         scales = [float(force_scales)]
@@ -937,6 +1000,17 @@ def compile_mechanism_drive(
     qdot_knots = np.gradient(q_knots, knot_ts)
     qddot_knots = np.gradient(qdot_knots, knot_ts) if k_cnt >= 3 else np.zeros_like(q_knots)
 
+    m_nu = int(m.nu)
+    drive_prior_kfs: list[dict[str, Any]] | None = None
+    if init_keyframe is not None:
+        unpack_kf(init_keyframe, m_nu)
+        drive_ref_pose7 = _resolve_init_kf_ref_pose7(init_keyframe, tr_part, poses7[0], label='init_keyframe')
+        drive_prior_kfs = []
+        for idx_k, tk in enumerate(knot_ts.tolist()):
+            tr_kf = transport_hand_keyframe(init_keyframe, drive_ref_pose7, poses7[idx_k], nu=m_nu)
+            tr_kf['t_s'] = float(tk)
+            drive_prior_kfs.append(tr_kf)
+
     drive_has_wff = _hand_has_wrist_site_ff(ctx, drive_side, wrist_feedforward=do_wff)
     all_drive_gids = resolve_side_geoms(m, kin_api.chains, drive_side, include_root_geoms=True)
     valid_gset = set(all_drive_gids)
@@ -958,13 +1032,23 @@ def compile_mechanism_drive(
             filter_controllable=not drive_has_wff,
             fixed_test_dir=None,
             label=str(rec['body_name']),
+            prior_keyframes=drive_prior_kfs,
         )
 
     gap_targets = {gid: 0.0 for gid in sel_gids}
     fitted_knots: list[dict[str, Any]] = []
     prev_kf: dict[str, Any] | None = None
     for idx_k, tk in enumerate(knot_ts.tolist()):
-        prior_k = sample_hand_keyframe(base_cand, drive_side, tk)
+        if drive_prior_kfs is not None:
+            prior_k = drive_prior_kfs[idx_k]
+            init_k: dict[str, Any] | None = (
+                prior_k
+                if prev_kf is None
+                else transport_hand_keyframe(prev_kf, poses7[idx_k - 1], poses7[idx_k], nu=m_nu)
+            )
+        else:
+            prior_k = sample_hand_keyframe(base_cand, drive_side, tk)
+            init_k = prev_kf
         fk = fit_contact_keyframe(
             ctx,
             kin_api,
@@ -973,8 +1057,9 @@ def compile_mechanism_drive(
             poses7[idx_k],
             prior_k,
             gaps=gap_targets,
-            init_key=prev_kf,
+            init_key=init_k,
             max_iters=int(max_iters),
+            **fit_extra_kwargs,
         )
         fitted_knots.append(fk)
         prev_kf = fk
@@ -983,6 +1068,18 @@ def compile_mechanism_drive(
     h_sel: list[int] = []
     if hold_side is not None:
         assert r_poses7 is not None and tr_root is not None
+        hold_prior_kfs: list[dict[str, Any]] | None = None
+        if hold_init_keyframe is not None:
+            unpack_kf(hold_init_keyframe, m_nu)
+            hold_ref_pose7 = _resolve_init_kf_ref_pose7(
+                hold_init_keyframe, tr_root, r_poses7[0], label='hold_init_keyframe'
+            )
+            hold_prior_kfs = []
+            for idx_k, tk in enumerate(knot_ts.tolist()):
+                tr_hkf = transport_hand_keyframe(hold_init_keyframe, hold_ref_pose7, r_poses7[idx_k], nu=m_nu)
+                tr_hkf['t_s'] = float(tk)
+                hold_prior_kfs.append(tr_hkf)
+
         hold_has_wff = _hand_has_wrist_site_ff(ctx, hold_side, wrist_feedforward=do_wff)
         all_h_gids = resolve_side_geoms(m, kin_api.chains, hold_side, include_root_geoms=True)
         h_gset = set(all_h_gids)
@@ -1013,11 +1110,21 @@ def compile_mechanism_drive(
                 filter_controllable=not hold_has_wff,
                 fixed_test_dir=hold_test_dir,
                 label=str(rec['root_entity_id']),
+                prior_keyframes=hold_prior_kfs,
             )
         h_gaps = {gid: 0.0 for gid in h_sel}
         prev_hk: dict[str, Any] | None = None
         for idx_k, tk in enumerate(knot_ts.tolist()):
-            prior_hk = sample_hand_keyframe(base_cand, hold_side, tk)
+            if hold_prior_kfs is not None:
+                prior_hk = hold_prior_kfs[idx_k]
+                init_hk: dict[str, Any] | None = (
+                    prior_hk
+                    if prev_hk is None
+                    else transport_hand_keyframe(prev_hk, r_poses7[idx_k - 1], r_poses7[idx_k], nu=m_nu)
+                )
+            else:
+                prior_hk = sample_hand_keyframe(base_cand, hold_side, tk)
+                init_hk = prev_hk
             hfk = fit_contact_keyframe(
                 ctx,
                 kin_api,
@@ -1026,8 +1133,9 @@ def compile_mechanism_drive(
                 r_poses7[idx_k],
                 prior_hk,
                 gaps=h_gaps,
-                init_key=prev_hk,
+                init_key=init_hk,
                 max_iters=int(max_iters),
+                **fit_extra_kwargs,
             )
             hold_fitted.append(hfk)
             prev_hk = hfk

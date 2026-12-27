@@ -30,6 +30,89 @@ from .slice_review import (
 
 COMPACT_COMMIT_RECEIPT_MAX_BYTES = 15360  # 15 KB Phase 0A P0-1 bound
 
+_CKPT_STEP_RE = re.compile(r"^ckpt_(\d+)_[0-9a-f]+$")
+
+
+def _positive_int_or_none(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+        return int(val)
+    return None
+
+
+def _format_dense_controls_short_msg(ctrl_len: int, req_steps: int, state_samples: int) -> str:
+    return (
+        f"Candidate dense controls length ({ctrl_len}) < requested_prefix_steps ({req_steps}): "
+        f"len(actuator_target)={ctrl_len} control steps vs state_samples={state_samples} "
+        f"(omit requested_prefix_steps to commit the full qualified horizon)"
+    )
+
+
+def resolve_commit_control_steps(
+    admitted: Mapping[str, Any] | None,
+    dense: Mapping[str, Any] | None = None,
+    step_series: Mapping[str, Any] | None = None,
+    *,
+    requested_prefix_steps: Any = None,
+    checkpoint_id: str | None = None,
+) -> Any:
+    """Single Source of Truth for resolving commit control step count ``N`` (controls, NOT ``N+1`` state rows).
+
+    Precedence:
+    1. Explicit ``requested_prefix_steps`` is returned verbatim (never silently clamped so ``> N`` fails closed).
+    2. Explicit ``checkpoint_id`` matching ``ckpt_<step>_<hex>``.
+    3. Ground-truth full-horizon control count ``N`` when omitted:
+       - ``len(dense['actuator_target'])`` (or wrist pose arrays / ``len(actual_time_s) - 1``);
+       - ``admitted['control_steps']`` when positive int;
+       - ``len(step_series['reference_times_s']) - 1`` (or ``times_s`` / ``n_steps``) when ``>= 2`` state samples;
+       - ``admitted['requested_prefix_steps']`` / ``admitted['native_steps']`` only for pure synthetic mocks without
+         ``dense`` or ``step_series``.
+    """
+    if requested_prefix_steps is not None:
+        return requested_prefix_steps
+
+    if checkpoint_id:
+        m_ck = _CKPT_STEP_RE.match(str(checkpoint_id).strip())
+        if m_ck:
+            return int(m_ck.group(1))
+
+    if isinstance(dense, Mapping):
+        for key in ("actuator_target", "wrist_position_world_m", "wrist_quaternion_wxyz"):
+            arr = dense.get(key)
+            if arr is not None and hasattr(arr, "__len__"):
+                n_ctrl = int(len(arr))
+                if n_ctrl >= 1:
+                    return n_ctrl
+        for tkey in ("actual_time_s", "reference_time_s"):
+            tarr = dense.get(tkey)
+            if tarr is not None and hasattr(tarr, "__len__") and len(tarr) >= 2:
+                return int(len(tarr) - 1)
+
+    if isinstance(admitted, Mapping):
+        cs = _positive_int_or_none(admitted.get("control_steps"))
+        if cs is not None:
+            return cs
+
+    if isinstance(step_series, Mapping):
+        for tkey in ("reference_times_s", "times_s"):
+            tarr = step_series.get(tkey)
+            if tarr is not None and hasattr(tarr, "__len__"):
+                n_samples = int(len(tarr))
+                if n_samples >= 2:
+                    return n_samples - 1
+                if n_samples == 1:
+                    return 1
+        ns = _positive_int_or_none(step_series.get("n_steps"))
+        if ns is not None:
+            return (ns - 1) if ns >= 2 else 1
+
+    if isinstance(admitted, Mapping):
+        for key in ("requested_prefix_steps", "native_steps"):
+            val = _positive_int_or_none(admitted.get(key))
+            if val is not None:
+                return val
+
+    return None
+
 
 def resolve_candidate_for_commit(tools: Any, params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     from workbench.native_eval import admit_candidate
@@ -237,7 +320,7 @@ def _execute_native_commit_prefix(
             len(ctrl) >= req_steps and len(pos) >= req_steps and len(quat) >= req_steps
             and len(act_t) >= req_steps + 1 and len(ref_t) >= req_steps + 1,
             "schema_mismatch",
-            f"Candidate dense controls length ({len(ctrl)}) < requested_prefix_steps ({req_steps})",
+            _format_dense_controls_short_msg(len(ctrl), req_steps, len(act_t)),
         )
         pos_s = pos[:req_steps]
         quat_s = quat[:req_steps]
@@ -414,18 +497,43 @@ def execute_commit(tools: Any, params: dict[str, Any], call_id: str) -> dict[str
             "Candidate start_checkpoint differs from active execution head",
         )
 
-    req_steps = raw_req_steps
-    if req_steps is None and ckpt_id:
-        m_ck = re.match(r"^ckpt_(\d+)_[0-9a-f]+$", ckpt_id)
-        if m_ck:
-            req_steps = int(m_ck.group(1))
-    if req_steps is None:
-        req_steps = admitted.get("native_steps") or admitted.get("requested_prefix_steps")
+    dense_controls = _load_candidate_dense_controls(tools, bref, cid, admitted)
+    if (
+        isinstance(dense_controls, Mapping)
+        and dense_controls.get("actuator_target") is not None
+        and hasattr(dense_controls["actuator_target"], "__len__")
+        and len(dense_controls["actuator_target"]) >= 1
+    ):
+        admitted["control_steps"] = int(len(dense_controls["actuator_target"]))
+
+    req_steps = resolve_commit_control_steps(
+        admitted,
+        dense=dense_controls,
+        step_series=step_series,
+        requested_prefix_steps=raw_req_steps,
+        checkpoint_id=ckpt_id,
+    )
     require(
         isinstance(req_steps, int) and not isinstance(req_steps, bool) and req_steps >= 1,
         "schema_mismatch",
         "requested_prefix_steps must be a positive integer",
     )
+    if isinstance(dense_controls, Mapping) and dense_controls.get("actuator_target") is not None:
+        ctrl_arr = np.asarray(dense_controls["actuator_target"])
+        pos_arr = dense_controls.get("wrist_position_world_m")
+        quat_arr = dense_controls.get("wrist_quaternion_wxyz")
+        act_arr = dense_controls.get("actual_time_s")
+        ref_arr = dense_controls.get("reference_time_s")
+        state_samples = int(len(act_arr)) if act_arr is not None else (int(len(ctrl_arr)) + 1)
+        require(
+            len(ctrl_arr) >= req_steps
+            and (pos_arr is None or len(pos_arr) >= req_steps)
+            and (quat_arr is None or len(quat_arr) >= req_steps)
+            and (act_arr is None or len(act_arr) >= req_steps + 1)
+            and (ref_arr is None or len(ref_arr) >= req_steps + 1),
+            "schema_mismatch",
+            _format_dense_controls_short_msg(len(ctrl_arr), req_steps, state_samples),
+        )
 
     if commit_flag:
         if admitted.get("early_stopped") is True:
@@ -511,6 +619,7 @@ def execute_commit(tools: Any, params: dict[str, Any], call_id: str) -> dict[str
         admitted,
         prefix_steps=int(req_steps),
         step_series=step_series,
+        dense_controls=dense_controls,
         ref_tracks=ref_tracks,
         phase_contract=pc,
         prev_boundary_rows=prev_boundary_rows,
@@ -606,7 +715,6 @@ def execute_commit(tools: Any, params: dict[str, Any], call_id: str) -> dict[str
 
     new_rev = head_rev_before + 1
     sources = tools._resolve_scene_sources() if hasattr(tools, "_resolve_scene_sources") else None
-    dense_controls = _load_candidate_dense_controls(tools, bref, cid, admitted) if sources is not None else None
     native_exec: dict[str, Any] | None = None
     if sources is not None and dense_controls is not None:
         native_exec = _execute_native_commit_prefix(

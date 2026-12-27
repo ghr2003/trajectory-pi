@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { invokeDomain, parseEnvelope, digest, retryDomain, transientTransportFailure } from './domain.mjs';
+import { deriveBudgetCostRates, isCodexSubscriptionProvider, redactSecretText } from './provider_auth.mjs';
 
 async function atomicWriteJson(filePath, payload, mode = 0o600) {
   await mkdir(dirname(filePath), { recursive: true });
@@ -474,11 +475,14 @@ export function bindModelBudget(runtime, config, configPath, options = {}) {
         throw new Error('Externally frozen input context limit required');
       }
       const upper = { max_model_turns: 1, max_input_tokens: Math.min(model.contextWindow, contextLimit), max_output_tokens: maxTokens };
-      const price = config.model?.budgetCostRates;
-      if (Object.hasOwn(config.budget_limits ?? {}, 'max_provider_cost')) {
-        const priced = price && model.provider !== 'openai-codex' && [price.input_per_token, price.output_per_token].every(x => Number.isFinite(x) && x >= 0);
-        if (config.budget_limits.max_provider_cost !== null && !priced) {
-          throw new Error('Provider cost limit requires externally frozen API prices; subscription cost is unknown');
+      const price = config.model?.budgetCostRates ?? deriveBudgetCostRates(model, upper.max_input_tokens);
+      const hasLedgerCostMeter = Object.hasOwn(remaining?.limits ?? {}, 'max_provider_cost');
+      const hasConfigCostMeter = Object.hasOwn(config.budget_limits ?? {}, 'max_provider_cost');
+      if (hasLedgerCostMeter || hasConfigCostMeter) {
+        const effectiveCostCap = hasLedgerCostMeter ? remaining.limits.max_provider_cost : config.budget_limits.max_provider_cost;
+        const priced = price && !isCodexSubscriptionProvider(model.provider) && [price.input_per_token, price.output_per_token].every(x => Number.isFinite(x) && x >= 0);
+        if (effectiveCostCap !== null && effectiveCostCap !== undefined && !priced) {
+          throw new Error('Provider cost limit requires externally frozen or model-catalog API prices; subscription cost is unknown');
         }
         if (priced) upper.max_provider_cost = upper.max_input_tokens * price.input_per_token + upper.max_output_tokens * price.output_per_token;
       }
@@ -490,8 +494,12 @@ export function bindModelBudget(runtime, config, configPath, options = {}) {
       try {
         response = await original(model, context, { ...streamOptions, maxTokens });
       } catch (error) {
-        await budgetCall(config, configPath, { operation: 'reconcile', reservation, recovery_evidence: { confirmed_not_started: false, error: String(error) } }, options);
-        throw error;
+        const safeErrText = redactSecretText(error?.message ?? String(error));
+        await budgetCall(config, configPath, { operation: 'reconcile', reservation, recovery_evidence: { confirmed_not_started: false, error: safeErrText } }, options);
+        const sanitized = new Error(safeErrText);
+        if (error?.code !== undefined) sanitized.code = error.code;
+        if (error?.status !== undefined) sanitized.status = error.status;
+        throw sanitized;
       }
       let settled;
       const tokensUnbounded = remaining.mode === 'meter_only' && (remaining.limits?.max_input_tokens ?? null) === null && (remaining.limits?.max_output_tokens ?? null) === null;
@@ -530,9 +538,9 @@ export function bindModelBudget(runtime, config, configPath, options = {}) {
                 prompt_sha256: digest(context),
                 tool_policy_digest: config.tool_policy_digest,
                 usage: usage ?? null,
-                cost_status: Number.isFinite(usage?.cost?.total) && model.provider !== 'openai-codex' ? 'provider_reported' : 'unavailable',
-                provider_cost: model.provider !== 'openai-codex' && Number.isFinite(usage?.cost?.total) ? usage.cost : null,
-                output_limit_status: model.provider === 'openai-codex' ? 'subscription_hard_limit_not_guaranteed' : 'requested_provider_limit',
+                cost_status: Number.isFinite(usage?.cost?.total) && !isCodexSubscriptionProvider(model.provider) ? 'provider_reported' : 'unavailable',
+                provider_cost: !isCodexSubscriptionProvider(model.provider) && Number.isFinite(usage?.cost?.total) ? usage.cost : null,
+                output_limit_status: isCodexSubscriptionProvider(model.provider) ? 'subscription_hard_limit_not_guaranteed' : 'requested_provider_limit',
                 stop_reason: message.stopReason,
               },
             },
@@ -549,10 +557,14 @@ export function bindModelBudget(runtime, config, configPath, options = {}) {
             }
             await settle();
           } catch (error) {
+            const safeErrText = redactSecretText(error?.message ?? String(error));
             if (!settled) {
-              await budgetCall(config, configPath, { operation: 'reconcile', reservation, recovery_evidence: { confirmed_not_started: false, error: String(error) } }, options);
+              await budgetCall(config, configPath, { operation: 'reconcile', reservation, recovery_evidence: { confirmed_not_started: false, error: safeErrText } }, options);
             }
-            throw error;
+            const sanitized = new Error(safeErrText);
+            if (error?.code !== undefined) sanitized.code = error.code;
+            if (error?.status !== undefined) sanitized.status = error.status;
+            throw sanitized;
           }
         },
         result: settle,

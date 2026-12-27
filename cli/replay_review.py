@@ -451,8 +451,11 @@ def _extract_triptych_images_for_bundle(
     anonymous_id: str,
     report_doc: Mapping[str, Any],
     reference_window_s: tuple[float, float],
+    reference_to_actual_time_map: tuple[Sequence[float], Sequence[float]] | None = None,
+    actual_window_s: tuple[float, float] | None = None,
     num_samples: int = 4,
     frames_per_sheet: int = 2,
+    include_staged_panel: bool = True,
 ) -> list[str]:
     sheets_dir = out_dir / "blind_sheets"
     if sheets_dir.exists():
@@ -465,8 +468,11 @@ def _extract_triptych_images_for_bundle(
             anonymous_id=anonymous_id,
             triptych_video_path=video_mp4,
             reference_window_s=reference_window_s,
+            reference_to_actual_time_map=reference_to_actual_time_map,
+            actual_window_s=actual_window_s,
             num_samples=num_samples,
             frames_per_sheet=frames_per_sheet,
+            include_staged_panel=include_staged_panel,
         )
         if sheets:
             return sheets
@@ -502,6 +508,7 @@ def _extract_triptych_images_for_bundle(
         reference_window_s=reference_window_s,
         num_samples=max(len(frames), num_samples),
         frames_per_sheet=frames_per_sheet,
+        include_staged_panel=include_staged_panel,
     )
 
 
@@ -671,8 +678,10 @@ def _select_replay_closeup_keyframes(
     ref_win: tuple[float, float],
     *,
     max_events: int = 4,
+    rgb_valid_info: Mapping[str, Any] | None = None,
+    camera_track: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Independently select event keyframes purely from trusted replay arrays (zero solver hints)."""
+    """Independently select event keyframes via SSOT ``select_unified_evidence_keyframes`` (zero solver hints)."""
     import numpy as np
     from core.review.closeup_roi import (
         DEFAULT_COMMAND_SPIKE_FLOOR_RAD,
@@ -680,20 +689,23 @@ def _select_replay_closeup_keyframes(
         DEFAULT_EVENT_DEDUP_S,
         DEFAULT_WRIST_DRIFT_MIN_M,
     )
+    from core.review.evidence_keyframes import select_unified_evidence_keyframes
     from workbench.contact_diff import DEFAULT_LOAD_BEARING_FORCE_N
 
     t0, t1 = float(ref_win[0]), float(ref_win[1])
     if t1 < t0:
         t0, t1 = t1, t0
-    dur = max(0.0, t1 - t0)
-    min_sep = max(0.004, min(0.15, dur / 10.0))
-    candidates: list[tuple[int, float, str, str | None]] = []
+
+    contact_series: dict[str, Any] | None = None
+    object_motion_series: dict[str, Any] | None = None
+    drift_peaks: list[dict[str, Any]] = []
+    extra_events: list[dict[str, Any]] = []
 
     states_gz = replay_dir / "states.jsonl.gz"
     if states_gz.is_file():
         t_list: list[float] = []
         f_list: list[float] = []
-        side_f: dict[str, list[float]] = {}
+        side_list: list[str | None] = []
         try:
             with gzip.open(states_gz, "rt", encoding="utf-8") as fh:
                 for line in fh:
@@ -730,43 +742,47 @@ def _select_replay_closeup_keyframes(
                                 per_s[hs] += fv
                     t_list.append(tv)
                     f_list.append(ftot)
-                    for hs in ("left", "right"):
-                        side_f.setdefault(hs, []).append(per_s[hs])
+                    side_list.append(max(("left", "right"), key=lambda s: per_s[s]) if ftot > 0.0 else None)
         except Exception:
             t_list = []
 
         if t_list:
-            t_arr = np.asarray(t_list, dtype=np.float64)
-            f_arr = np.asarray(f_list, dtype=np.float64)
-            above = f_arr >= float(DEFAULT_LOAD_BEARING_FORCE_N)
-            if np.any(above):
-                if len(above) >= 2:
-                    trans = np.flatnonzero(above[1:] & (~above[:-1])) + 1
-                    if trans.size > 0:
-                        ti = int(trans[0])
-                        ds = max(("left", "right"), key=lambda s: side_f.get(s, [0.0])[ti]) if side_f else None
-                        candidates.append((0, round(float(t_arr[ti]), 6), "contact_onset", ds))
-                ab_i = np.flatnonzero(above)
-                pk = int(ab_i[int(np.argmax(f_arr[ab_i]))])
-                ds_pk = max(("left", "right"), key=lambda s: side_f.get(s, [0.0])[pk]) if side_f else None
-                candidates.append((1, round(float(t_arr[pk]), 6), "contact_load_peak", ds_pk))
+            contact_series = {
+                "times_s": np.asarray(t_list, dtype=np.float64),
+                "total_force_n": np.asarray(f_list, dtype=np.float64),
+                "dominant_side": side_list,
+            }
 
     rollout = _load_npz_dict(replay_dir / "rollout.npz")
     retarget = _load_npz_dict(replay_dir / "retarget.npz")
     trans_npz = _load_npz_dict(replay_dir / "TRANSITIONS.npz")
+    if rollout and "reference_time_s" in rollout and "object_pose" in rollout:
+        rt_obj = np.asarray(rollout["reference_time_s"], dtype=np.float64).reshape(-1)
+        op_arr = np.asarray(rollout["object_pose"], dtype=np.float64)
+        if op_arr.ndim == 4 and op_arr.shape[0] == rt_obj.size and op_arr.shape[2:] == (4, 4):
+            object_motion_series = {
+                "times_s": rt_obj,
+                "positions_m": {f"obj_{oi}": op_arr[:, oi, :3, 3] for oi in range(op_arr.shape[1])},
+            }
+        elif op_arr.ndim == 3 and op_arr.shape[0] == rt_obj.size and op_arr.shape[1:] == (4, 4):
+            object_motion_series = {
+                "times_s": rt_obj,
+                "positions_m": {"obj_0": op_arr[:, :3, 3]},
+            }
+
     if rollout and retarget and "hand_pose" in rollout and "reference_time_s" in rollout and "root_pose" in retarget:
         rt_r = np.asarray(rollout["reference_time_s"], dtype=np.float64).reshape(-1)
         hp = np.asarray(rollout["hand_pose"], dtype=np.float64)
         rp = np.asarray(retarget["root_pose"], dtype=np.float64)
         if hp.ndim == 4 and rp.ndim == 4 and hp.shape[0] == rt_r.size and hp.shape[1] == rp.shape[1]:
             hand_order = [str(s) for s in (trans_npz.get("hand_order") if trans_npz and "hand_order" in trans_npz else [f"hand_{i}" for i in range(hp.shape[1])])]
-            # Interpolate retarget root_pose positions onto rt_r
             ref_t_src = (
                 np.asarray(retarget["time_s"], dtype=np.float64).reshape(-1)
                 if "time_s" in retarget and len(retarget["time_s"]) == rp.shape[0]
                 else np.linspace(t0, t1, rp.shape[0])
             )
             in_w = np.isfinite(rt_r) & (rt_r >= t0 - 1e-6) & (rt_r <= t1 + 1e-6)
+            raw_drifts: list[tuple[float, float, str]] = []
             for hi in range(hp.shape[1]):
                 slbl = str(hand_order[hi]).strip().lower() if hi < len(hand_order) else f"hand_{hi}"
                 ref_pos = np.stack([np.interp(rt_r, ref_t_src, rp[:, hi, d, 3]) for d in range(3)], axis=-1)
@@ -776,7 +792,16 @@ def _select_replay_closeup_keyframes(
                     vi = np.flatnonzero(valid)
                     pi = int(vi[int(np.argmax(err[vi]))])
                     if float(err[pi]) > float(DEFAULT_WRIST_DRIFT_MIN_M):
-                        candidates.append((2, round(float(rt_r[pi]), 6), f"wrist_drift_peak_{slbl}", slbl if slbl in ("left", "right") else None))
+                        raw_drifts.append((float(err[pi]), float(rt_r[pi]), slbl))
+            raw_drifts.sort(key=lambda x: (-x[0], x[1]))
+            for rank_i, (_err_v, pt, slbl) in enumerate(raw_drifts):
+                drift_peaks.append({
+                    "time_s": pt,
+                    "reason": f"wrist_drift_peak_{slbl}",
+                    "side": slbl if slbl in ("left", "right") else None,
+                    "priority": 2 if rank_i == 0 else 3,
+                    "protected": rank_i == 0,
+                })
 
     if trans_npz and "joint_command_rad" in trans_npz and "reference_time_s" in trans_npz:
         jc = np.asarray(trans_npz["joint_command_rad"], dtype=np.float64)
@@ -792,25 +817,33 @@ def _select_replay_closeup_keyframes(
                 med = float(np.median(du[in_w_du]))
                 mi = int(np.argmax(np.where(in_w_du, du, -1.0)))
                 if float(du[mi]) > max(float(DEFAULT_COMMAND_SPIKE_FLOOR_RAD), float(DEFAULT_COMMAND_SPIKE_RATIO) * med):
-                    t_sp = float(rt_use[mi + 1])
-                    candidates.append((3, round(t_sp, 6), "command_spike_peak", None))
+                    extra_events.append({
+                        "time_s": float(rt_use[mi + 1]),
+                        "reason": "command_spike_peak",
+                        "side": None,
+                        "priority": 4,
+                        "protected": True,
+                    })
 
-    candidates.append((5, round(0.5 * (t0 + t1), 6), "window_mid", None))
-    candidates.append((6, round(t1, 6), "window_end", None))
+    extra_events.append({"time_s": float(t1), "reason": "window_end", "side": None, "priority": 6, "protected": False})
 
-    chosen: list[dict[str, Any]] = []
-    event_dedup_s = min(min_sep, float(DEFAULT_EVENT_DEDUP_S))
-    for _prio, ts, reason, side_lbl in sorted(candidates, key=lambda x: (x[0], x[1])):
-        if len(chosen) >= max(1, int(max_events)):
-            break
-        if any(abs(ts - float(c["time_s"])) < 1e-5 for c in chosen):
-            continue
-        sep_limit = min_sep if reason in ("window_mid", "window_end") else event_dedup_s
-        if any(abs(ts - float(c["time_s"])) < sep_limit for c in chosen):
-            continue
-        chosen.append({"time_s": float(ts), "reason": reason, "side": side_lbl})
-    chosen.sort(key=lambda c: float(c["time_s"]))
-    return chosen
+    return select_unified_evidence_keyframes(
+        (t0, t1),
+        contact_series=contact_series,
+        object_motion_series=object_motion_series,
+        drift_peaks=drift_peaks,
+        extra_events=extra_events,
+        max_frames=max(1, int(max_events)),
+        include_boundaries=False,
+        mid_reason="window_mid",
+        min_sep_divisor=10.0,
+        min_sep_cap_s=0.15,
+        load_bearing_force_n=float(DEFAULT_LOAD_BEARING_FORCE_N),
+        event_dedup_s=float(DEFAULT_EVENT_DEDUP_S),
+        always_include_side_key=True,
+        rgb_valid_info=rgb_valid_info,
+        camera_track=camera_track,
+    )
 
 
 def generate_replay_native_closeups(
@@ -823,6 +856,7 @@ def generate_replay_native_closeups(
     reference_window_s: tuple[float, float] | None = None,
     max_rows: int = 4,
     rows_per_sheet: int = 2,
+    include_staged_panel: bool = True,
 ) -> dict[str, Any]:
     """Pre-render bound, blinded native-res ROI close-up sheets from real video, calibration, and trusted replay."""
     import mujoco
@@ -873,9 +907,6 @@ def generate_replay_native_closeups(
     if rt_arr.size == 0 or qpos_arr.ndim != 2 or qpos_arr.shape[0] == 0:
         return {"status": "skipped", "reason": "transitions_empty", "images": [], "provenance": []}
 
-    ref_win = reference_window_s if reference_window_s is not None else (float(rt_arr[0]), float(rt_arr[-1]))
-    keyframes = _select_replay_closeup_keyframes(rep_p, ref_win, max_events=max(1, int(max_rows)))
-
     scene = Scene(clip_p, cfg_p, ref_p)
     meta, _source = load_clip(clip_p)
     video_path = resolve_clip_video_path(clip_p, cfg_p)
@@ -883,6 +914,18 @@ def generate_replay_native_closeups(
         video_path = _resolve_video_path(meta, clip_p, cfg_p)
     camera_track = _try_load_camera_track(clip_p, cfg_p)
     staged_resolver = build_staged_snapshot_resolver(scene, clip_p, ref_p)
+
+    from core.review.evidence_keyframes import load_rgb_valid_info_for_video
+    rgb_valid_info = load_rgb_valid_info_for_video(video_path)
+
+    ref_win = reference_window_s if reference_window_s is not None else (float(rt_arr[0]), float(rt_arr[-1]))
+    keyframes = _select_replay_closeup_keyframes(
+        rep_p,
+        ref_win,
+        max_events=max(1, int(max_rows)),
+        rgb_valid_info=rgb_valid_info,
+        camera_track=camera_track,
+    )
 
     rm = scene.m
     rd_sim = mujoco.MjData(rm)
@@ -940,9 +983,9 @@ def generate_replay_native_closeups(
         reason = str(kf.get("reason") or "event")
         pref_side = kf.get("side")
         k_i = max(0, min(qpos_arr.shape[0] - 1, int(np.argmin(np.abs(rt_arr[: qpos_arr.shape[0]] - ts)))))
-        staged_ok = _populate_staged(ts)
+        staged_ok = _populate_staged(ts) if include_staged_panel else False
         _populate_sim(k_i)
-        anchor_data = rd_staged if staged_ok else rd_sim
+        anchor_data = rd_staged if (include_staged_panel and staged_ok) else rd_sim
 
         rgb_doc = decode_native_rgb_frame(video_path, ts, camera_track=camera_track)
         cam_status = str(rgb_doc.get("camera_status") or "missing_camera")
@@ -985,20 +1028,23 @@ def generate_replay_native_closeups(
                 rgb_tile = draw_status_placeholder_tile(tile_w, tile_h, time_s=ts, status_tag="RGB_DECODE_FAILED", detail=f"status={rgb_doc.get('status')}")
                 rgb_hdr = f"t={ts:.2f}s | RGB_DECODE_FAILED"
 
+            staged_tile = None
+            staged_hdr = ""
             if T_wc is not None and K_mat is not None and nat_wh is not None and norm_box is not None:
-                if staged_ok:
-                    staged_tile = render_camera_matched_sim_crop(
-                        rm, rd_staged, T_world_camera=T_wc, K_native=K_mat,
-                        native_wh=(int(nat_wh[0]), int(nat_wh[1])), norm_box=norm_box,
-                        out_wh=(tile_w, tile_h), max_render_dim=MAX_RENDER_DIM, scene_option=opt,
-                        headlight_gain=DEFAULT_CLOSEUP_HEADLIGHT_GAIN, brightness_gain=DEFAULT_CLOSEUP_BRIGHTNESS_GAIN,
-                    )["image"]
-                    staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [{flbl}] (cam-matched)"
-                else:
-                    staged_tile = draw_status_placeholder_tile(
-                        tile_w, tile_h, time_s=ts, status_tag="STAGED_REF_UNAVAILABLE", detail="stage3 snapshot unavailable"
-                    )
-                    staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [UNAVAILABLE]"
+                if include_staged_panel:
+                    if staged_ok:
+                        staged_tile = render_camera_matched_sim_crop(
+                            rm, rd_staged, T_world_camera=T_wc, K_native=K_mat,
+                            native_wh=(int(nat_wh[0]), int(nat_wh[1])), norm_box=norm_box,
+                            out_wh=(tile_w, tile_h), max_render_dim=MAX_RENDER_DIM, scene_option=opt,
+                            headlight_gain=DEFAULT_CLOSEUP_HEADLIGHT_GAIN, brightness_gain=DEFAULT_CLOSEUP_BRIGHTNESS_GAIN,
+                        )["image"]
+                        staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [{flbl}] (cam-matched)"
+                    else:
+                        staged_tile = draw_status_placeholder_tile(
+                            tile_w, tile_h, time_s=ts, status_tag="STAGED_REF_UNAVAILABLE", detail="stage3 snapshot unavailable"
+                        )
+                        staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [UNAVAILABLE]"
                 sim_tile = render_camera_matched_sim_crop(
                     rm, rd_sim, T_world_camera=T_wc, K_native=K_mat,
                     native_wh=(int(nat_wh[0]), int(nat_wh[1])), norm_box=norm_box,
@@ -1009,18 +1055,19 @@ def generate_replay_native_closeups(
             else:
                 az0 = camera_azimuth_deg_from_pose(T_wc, ctr_w)
                 d0 = max(0.28, 2.3 * rad_m)
-                if staged_ok:
-                    staged_tile = render_free_camera_tile(
-                        rm, rd_staged, lookat=ctr_w, distance=d0, azimuth=az0, elevation=-24.0,
-                        out_wh=(tile_w, tile_h), scene_option=opt,
-                        headlight_gain=DEFAULT_CLOSEUP_HEADLIGHT_GAIN, brightness_gain=DEFAULT_CLOSEUP_BRIGHTNESS_GAIN,
-                    )
-                    staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [{fallback_status_lbl}, sim-only]"
-                else:
-                    staged_tile = draw_status_placeholder_tile(
-                        tile_w, tile_h, time_s=ts, status_tag="STAGED_REF_UNAVAILABLE", detail="stage3 snapshot unavailable"
-                    )
-                    staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [UNAVAILABLE]"
+                if include_staged_panel:
+                    if staged_ok:
+                        staged_tile = render_free_camera_tile(
+                            rm, rd_staged, lookat=ctr_w, distance=d0, azimuth=az0, elevation=-24.0,
+                            out_wh=(tile_w, tile_h), scene_option=opt,
+                            headlight_gain=DEFAULT_CLOSEUP_HEADLIGHT_GAIN, brightness_gain=DEFAULT_CLOSEUP_BRIGHTNESS_GAIN,
+                        )
+                        staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [{fallback_status_lbl}, sim-only]"
+                    else:
+                        staged_tile = draw_status_placeholder_tile(
+                            tile_w, tile_h, time_s=ts, status_tag="STAGED_REF_UNAVAILABLE", detail="stage3 snapshot unavailable"
+                        )
+                        staged_hdr = f"t={ts:.2f}s | Stage 3 Ref [UNAVAILABLE]"
                 sim_tile = render_free_camera_tile(
                     rm, rd_sim, lookat=ctr_w, distance=d0, azimuth=az0, elevation=-24.0,
                     out_wh=(tile_w, tile_h), scene_option=opt,
@@ -1053,9 +1100,14 @@ def generate_replay_native_closeups(
                 )
             oblique_hdr = f"t={ts:.2f}s | Candidate Oblique [{flbl}] (sim-only)"
 
-            strip = Image.new("RGB", (4 * tile_w, hdr_h + tile_h), (18, 20, 26))
+            tiles_seq = (
+                ((rgb_hdr, rgb_tile), (staged_hdr, staged_tile), (sim_hdr, sim_tile), (oblique_hdr, oblique_tile))
+                if include_staged_panel and staged_tile is not None
+                else ((rgb_hdr, rgb_tile), (sim_hdr, sim_tile), (oblique_hdr, oblique_tile))
+            )
+            strip = Image.new("RGB", (len(tiles_seq) * tile_w, hdr_h + tile_h), (18, 20, 26))
             draw = ImageDraw.Draw(strip)
-            for ci, (h_txt, pnl) in enumerate(((rgb_hdr, rgb_tile), (staged_hdr, staged_tile), (sim_hdr, sim_tile), (oblique_hdr, oblique_tile))):
+            for ci, (h_txt, pnl) in enumerate(tiles_seq):
                 ox = ci * tile_w
                 draw.text((ox + 6, 5), str(_scrub_blind_value(h_txt)), fill=(228, 234, 245), font=font)
                 strip.paste(pnl, (ox, hdr_h))
@@ -1119,6 +1171,7 @@ def generate_replay_native_closeups(
     manifest_doc = {
         "schema": "trajectory.blind_closeup_manifest.v1",
         "version": CLOSEUP_RENDER_VERSION,
+        "include_staged_panel": bool(include_staged_panel),
         "reference_window_s": [round(float(ref_win[0]), 6), round(float(ref_win[1]), 6)],
         "images": images_out,
         "provenance": prov_out,
@@ -1164,6 +1217,7 @@ def _build_blinded_bundle_from_outputs(
     config_path: str | Path | None = None,
     request_path: str | Path | None = None,
     anonymous_id: str | None = None,
+    hand_reference_provenance: str | None = None,
 ) -> VerificationBundle:
     report_doc, _result_doc, ref_win = _extract_reference_window_from_outputs(out_dir)
     aid = anonymous_id or _deterministic_blind_anonymous_id(out_dir, ref_win)
@@ -1189,10 +1243,35 @@ def _build_blinded_bundle_from_outputs(
     retarget_p = replay_dir / "retarget.npz"
     states_gz = replay_dir / "states.jsonl.gz"
 
+    ref_to_act_map: tuple[Any, Any] | None = None
+    act_win_s: tuple[float, float] | None = None
+    if isinstance(pqr, Mapping):
+        a0_raw, a1_raw = pqr.get("actual_start_s"), pqr.get("actual_end_s")
+        if (
+            isinstance(a0_raw, (int, float)) and not isinstance(a0_raw, bool) and math.isfinite(float(a0_raw))
+            and isinstance(a1_raw, (int, float)) and not isinstance(a1_raw, bool) and math.isfinite(float(a1_raw))
+            and float(a1_raw) > float(a0_raw)
+        ):
+            act_win_s = (float(a0_raw), float(a1_raw))
+
+    from harness.pass1_loader import resolve_hand_reference_provenance
+
+    hand_ref_prov = resolve_hand_reference_provenance(
+        retarget=_load_npz_dict(retarget_p) if retarget_p.is_file() else None,
+        manifest=hand_reference_provenance,
+        config_path=config_path,
+        request_path=request_path,
+        out_dir=out_dir,
+    )
+    include_staged_panel = bool(hand_ref_prov["hand_3d_gt_available"])
     if transitions_p.is_file() or rollout_p.is_file():
         transitions = _load_npz_dict(transitions_p)
         rollout = _load_npz_dict(rollout_p)
         retarget = _load_npz_dict(retarget_p)
+        if rollout is not None and "reference_time_s" in rollout and "time_s" in rollout:
+            ref_to_act_map = (rollout["reference_time_s"], rollout["time_s"])
+        elif transitions is not None and "reference_time_s" in transitions and "time_s" in transitions:
+            ref_to_act_map = (transitions["reference_time_s"], transitions["time_s"])
         trace_rows: list[dict[str, Any]] = []
         if states_gz.is_file():
             with gzip.open(states_gz, "rt", encoding="utf-8") as fh:
@@ -1262,6 +1341,7 @@ def _build_blinded_bundle_from_outputs(
             frozen_task_end_s=frozen_task_end_s,
             uncovered_reference_s=uncovered_ref_s,
             seam_steps=seam_steps,
+            hand_reference_provenance=hand_ref_prov["provenance"],
         )
     else:
         emap = build_entity_anonymizer(entity_ids)
@@ -1287,14 +1367,26 @@ def _build_blinded_bundle_from_outputs(
             "smoothness_stats": report_doc.get("smoothness_stats") or {"status": "unmeasured"},
             "wrist_wrench_peaks": report_doc.get("wrist_wrench_peaks") or {"status": "unknown"},
         }
+        if not include_staged_panel:
+            facts["windowed_wrist_kinematics"] = {
+                "status": "unmeasured_no_3d_hand_mocap_gt",
+                "anchor_source": "panel0_real_rgb_2d_only",
+                "hand_reference_provenance": str(hand_ref_prov["provenance"]),
+            }
 
     sheet_paths = _extract_triptych_images_for_bundle(
         out_dir,
         anonymous_id=aid,
         report_doc=report_doc,
         reference_window_s=ref_win,
+        reference_to_actual_time_map=ref_to_act_map,
+        actual_window_s=act_win_s,
+        include_staged_panel=include_staged_panel,
     )
-    closeup_paths, closeup_prov = load_verified_closeup_manifest(out_dir)
+    closeup_paths, closeup_prov = load_verified_closeup_manifest(
+        out_dir,
+        expected_include_staged_panel=include_staged_panel,
+    )
     if closeup_paths:
         sheet_paths = [*sheet_paths, *closeup_paths]
     if closeup_prov:
@@ -1344,10 +1436,15 @@ def run_blind_verifier_on_outputs(
     provider: str = "openai-codex",
     model: str = "gpt-6.3-astra",
     thinking: str = "high",
+    auth_path: str | Path | None = None,
+    models_path: str | Path | None = None,
+    base_url: str | None = None,
+    api: str | None = None,
     node_bin: str | Path | None = None,
     fallback_unknown_on_error: bool = False,
     use_cache: bool = True,
     replay_cache_key: str | None = None,
+    hand_reference_provenance: str | None = None,
 ) -> dict[str, Any]:
     from harness.replay_cache import (
         compute_verifier_cache_key,
@@ -1376,7 +1473,12 @@ def run_blind_verifier_on_outputs(
             "bundle_anonymous_id": aid,
         }
 
-    bundle = _build_blinded_bundle_from_outputs(out_p, config_path=config_path, request_path=request_path)
+    bundle = _build_blinded_bundle_from_outputs(
+        out_p,
+        config_path=config_path,
+        request_path=request_path,
+        hand_reference_provenance=hand_reference_provenance,
+    )
     validate_blind_bundle(bundle)
 
     eff_replay_key = replay_cache_key
@@ -1452,6 +1554,10 @@ def run_blind_verifier_on_outputs(
             provider=provider,
             model=model,
             thinking=thinking,
+            auth_path=auth_path,
+            models_path=models_path,
+            base_url=base_url,
+            api=api,
             node_bin=node_bin,
             fallback_unknown_on_error=fallback_unknown_on_error,
         )
@@ -1506,6 +1612,10 @@ def run_local_replay_review(
     provider: str = "openai-codex",
     model: str = "gpt-6.3-astra",
     thinking: str = "high",
+    auth_path: str | Path | None = None,
+    models_path: str | Path | None = None,
+    base_url: str | None = None,
+    api: str | None = None,
     node_bin: str | Path | None = None,
     fallback_unknown_on_error: bool = False,
 ) -> dict[str, Any]:
@@ -1538,6 +1648,17 @@ def run_local_replay_review(
         write_replay_cache_manifest,
     )
 
+    from harness.pass1_loader import resolve_hand_reference_provenance
+
+    pre_hand_prov = resolve_hand_reference_provenance(
+        retarget=_load_npz_dict(Path(reference)) if Path(reference).is_file() else None,
+        config_path=config,
+        request_path=resolved_req,
+        out_dir=out_dir,
+    )
+    include_staged_panel = bool(pre_hand_prov["hand_3d_gt_available"])
+    eff_closeup_version = f"{CLOSEUP_RENDER_VERSION}:staged={int(include_staged_panel)}"
+
     cache_key_info = compute_replay_cache_key(
         clip=clip,
         config=config,
@@ -1545,7 +1666,7 @@ def run_local_replay_review(
         prefix_dirs=prefix_dirs,
         end_step=end_step,
         fps=fps,
-        closeup_version=CLOSEUP_RENDER_VERSION,
+        closeup_version=eff_closeup_version,
         final_review=final_review,
         request_path=resolved_req,
     )
@@ -1675,6 +1796,7 @@ def run_local_replay_review(
                     replay_dir=replay_dir,
                     out_dir=out_dir,
                     reference_window_s=ref_win_cu,
+                    include_staged_panel=include_staged_panel,
                 )
             except Exception as exc:
                 native_closeups_res = {"status": "error", "error": f"{type(exc).__name__}: {exc}", "images": [], "provenance": []}
@@ -1707,6 +1829,7 @@ def run_local_replay_review(
                 replay_dir=replay_dir,
                 out_dir=out_dir,
                 reference_window_s=ref_win_cu,
+                include_staged_panel=include_staged_panel,
             )
         except Exception as exc:
             native_closeups_res = {"status": "error", "error": f"{type(exc).__name__}: {exc}", "images": [], "provenance": []}
@@ -1746,6 +1869,24 @@ def run_local_replay_review(
             extra=extra_meta,
         )
 
+    from harness.pass1_loader import resolve_hand_reference_provenance
+
+    local_hand_prov = resolve_hand_reference_provenance(
+        retarget=_load_npz_dict(replay_dir / "retarget.npz"),
+        config_path=config,
+        request_path=resolved_req,
+        out_dir=out_dir,
+    )
+    _write_json_atomic(
+        out_dir / "HAND_REFERENCE_PROVENANCE.json",
+        {
+            "schema": "trajectory.hand_reference_provenance.v1",
+            "hand_reference_provenance": local_hand_prov["provenance"],
+            "hand_3d_gt_available": bool(local_hand_prov["hand_3d_gt_available"]),
+            "source": str(local_hand_prov["source"]),
+        },
+    )
+
     verifier_res = run_blind_verifier_on_outputs(
         out_dir,
         config_path=config,
@@ -1755,10 +1896,15 @@ def run_local_replay_review(
         provider=provider,
         model=model,
         thinking=thinking,
+        auth_path=auth_path,
+        models_path=models_path,
+        base_url=base_url,
+        api=api,
         node_bin=node_bin,
         fallback_unknown_on_error=fallback_unknown_on_error,
         use_cache=use_cache,
         replay_cache_key=replay_cache_key,
+        hand_reference_provenance=local_hand_prov["provenance"],
     )
 
     whc_path = _resolve_whole_hand_contract_path(
@@ -1770,6 +1916,7 @@ def run_local_replay_review(
         "run_dir": str(root),
         "output_dir": str(out_dir),
         "replay_dir": str(replay_dir),
+        "hand_reference_provenance": local_hand_prov["provenance"],
         "replay_cache_key": replay_cache_key,
         "closeup_cache_key": closeup_cache_key,
         "final_review_cache_key": final_review_cache_key,
@@ -1918,6 +2065,10 @@ def run_remote_replay_review(
     provider: str = "openai-codex",
     model: str = "gpt-6.3-astra",
     thinking: str = "high",
+    auth_path: str | Path | None = None,
+    models_path: str | Path | None = None,
+    base_url: str | None = None,
+    api: str | None = None,
     node_bin: str | Path | None = None,
     fallback_unknown_on_error: bool = False,
     ssh_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -2037,6 +2188,9 @@ def run_remote_replay_review(
                 lpath.unlink()
         if local_whc.is_file():
             local_whc.unlink()
+        local_hp_stale = local_out / "HAND_REFERENCE_PROVENANCE.json"
+        if local_hp_stale.is_file() or local_hp_stale.is_symlink():
+            local_hp_stale.unlink()
 
         for rpath, lpath in required_files:
             dl = run_scp(ssh_host, rpath, lpath)
@@ -2089,6 +2243,35 @@ def run_remote_replay_review(
                     )
                 downloaded.append(str(l_img))
 
+        # Download optional hand reference provenance receipt so local/offline re-runs retain exact Track 1/2/3 provenance
+        remote_hp = f"{remote_out_base}/HAND_REFERENCE_PROVENANCE.json"
+        local_hp = local_out / "HAND_REFERENCE_PROVENANCE.json"
+        dl_hp = run_scp(ssh_host, remote_hp, local_hp)
+        if dl_hp.returncode == 0 and local_hp.is_file():
+            downloaded.append(str(local_hp))
+    elif (not remote_cu_expected) and (local_cu_dir.exists() or local_cu_dir.is_symlink()):
+        # Purge stale local closeups whenever remote reported closeups unavailable/empty
+        if local_cu_dir.is_symlink() or local_cu_dir.is_file():
+            local_cu_dir.unlink()
+        else:
+            shutil.rmtree(local_cu_dir)
+
+    remote_hand_prov = str(remote_summary.get("hand_reference_provenance") or "").strip() or None
+    downloaded_hp = str(local_out / "HAND_REFERENCE_PROVENANCE.json") in downloaded
+    if remote_hand_prov and not downloaded_hp:
+        from harness.pass1_loader import resolve_hand_reference_provenance
+
+        resolved_rhp = resolve_hand_reference_provenance(manifest=remote_hand_prov)
+        _write_json_atomic(
+            local_out / "HAND_REFERENCE_PROVENANCE.json",
+            {
+                "schema": "trajectory.hand_reference_provenance.v1",
+                "hand_reference_provenance": resolved_rhp["provenance"],
+                "hand_3d_gt_available": bool(resolved_rhp["hand_3d_gt_available"]),
+                "source": "remote_summary",
+            },
+        )
+
     verifier_res = run_blind_verifier_on_outputs(
         local_out,
         config_path=None,
@@ -2097,10 +2280,15 @@ def run_remote_replay_review(
         provider=provider,
         model=model,
         thinking=thinking,
+        auth_path=auth_path,
+        models_path=models_path,
+        base_url=base_url,
+        api=api,
         node_bin=node_bin,
         fallback_unknown_on_error=fallback_unknown_on_error,
         use_cache=not overwrite,
         replay_cache_key=str(remote_summary.get("replay_cache_key") or "") or None,
+        hand_reference_provenance=remote_hand_prov,
     )
 
     return {
@@ -2142,6 +2330,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--provider", default="openai-codex", help="Verifier provider")
     parser.add_argument("--model", default="gpt-6.3-astra", help="Verifier model")
     parser.add_argument("--thinking", default="high", help="Verifier thinking effort")
+    parser.add_argument("--auth-path", default=None, help="Optional isolated Pi auth.json path")
+    parser.add_argument("--models-path", default=None, help="Optional isolated Pi models.json path")
+    parser.add_argument("--base-url", default=None, help="Optional OpenAI-compatible relay base URL")
+    parser.add_argument("--api", default=None, help="Optional Pi API protocol override (e.g. openai-responses)")
     parser.add_argument("--node", default=None, help="Explicit Node.js binary for llm_bridge.mjs")
     parser.add_argument("--fallback-unknown-on-error", action="store_true", help="Return UNKNOWN instead of raising on verifier error")
     args = parser.parse_args(argv)
@@ -2170,6 +2362,10 @@ def main(argv: list[str] | None = None) -> None:
             provider=args.provider,
             model=args.model,
             thinking=args.thinking,
+            auth_path=args.auth_path,
+            models_path=args.models_path,
+            base_url=args.base_url,
+            api=args.api,
             node_bin=args.node,
             fallback_unknown_on_error=args.fallback_unknown_on_error,
             ssh_timeout_s=args.ssh_timeout_s,
@@ -2192,6 +2388,10 @@ def main(argv: list[str] | None = None) -> None:
             provider=args.provider,
             model=args.model,
             thinking=args.thinking,
+            auth_path=args.auth_path,
+            models_path=args.models_path,
+            base_url=args.base_url,
+            api=args.api,
             node_bin=args.node,
             fallback_unknown_on_error=args.fallback_unknown_on_error,
         )

@@ -9,7 +9,7 @@
  * - Fault-safe per-arm execution: LLM/exec errors record `stop_reason` + spent cost and pass `--session-stop-reason`
  *   to `cli.research judge` so infra/timeout failures become `undecided`, never fake `only_B_passed` wins.
  */
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   aggregateVisualAttempts,
@@ -26,6 +26,26 @@ import {
   resolveResearchLlmRetryPolicy,
 } from './research_retry_policy.mjs';
 import { normalizeSolveVisualCheckPolicy } from './research_solve_visual_check.mjs';
+import {
+  isCodexSubscriptionProvider,
+  parseOptionalNonNegNumber,
+  redactSecretText,
+  resolveCallProviderCost,
+} from './provider_auth.mjs';
+
+function chmodTreeWritableLocal(dirPath) {
+  if (!existsSync(dirPath)) return;
+  const st = lstatSync(dirPath);
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    try { chmodSync(dirPath, 0o700); } catch { /* ignore */ }
+    for (const ent of readdirSync(dirPath)) {
+      chmodTreeWritableLocal(join(dirPath, ent));
+    }
+  } else {
+    try { chmodSync(dirPath, 0o600); } catch { /* ignore */ }
+  }
+}
 
 export const EVAL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 export const VALID_PAIR_REPORT_SCOPES = Object.freeze([
@@ -110,6 +130,7 @@ export async function executePairedSnapshotEvaluation(
     researchCost = null,
     pairKey = null,
     solveVisualCheck = null,
+    earlyStopOnRegression = false,
     llmFn,
     visualLlmFn = null,
     llmConfig,
@@ -126,6 +147,11 @@ export async function executePairedSnapshotEvaluation(
     solverSystemPrompt,
   } = deps;
   const normScope = validatePairReportScope(scope, { allowedRoles });
+  const effEarlyStop = Boolean(earlyStopOnRegression);
+  if (effEarlyStop && (normScope === 'sealed_formal' || normScope === 'unseen_video_transfer')) {
+    throw new Error(`early_stop_on_regression is strictly forbidden in formal scope '${normScope}'`);
+  }
+  const allowEarlyStop = effEarlyStop && normScope === 'blind_val_loop';
   const visualRetryPolicy = resolveResearchLlmRetryPolicy(llmConfig, DEFAULT_VISUAL_JUDGE_RETRY_POLICY);
   const normSolveVisualCheck = normalizeSolveVisualCheckPolicy(
     (skipVisual || offline || mechanismOnly) ? false : solveVisualCheck,
@@ -188,6 +214,7 @@ export async function executePairedSnapshotEvaluation(
     preflight_mode: String(preflightMode || 'mechanism_only'),
     solve_budget: solveBudget,
     ...(normSolveVisualCheck.enabled ? { solve_visual_check: normSolveVisualCheck } : {}),
+    ...(allowEarlyStop ? { early_stop_on_regression: true } : {}),
     delivered_a1_tree_sha256: snapshotInfo.a1_tree_sha256 || null,
     expected_workbench_digests: {
       A: snapshotInfo.w0_tree_sha256 || null,
@@ -272,12 +299,73 @@ export async function executePairedSnapshotEvaluation(
     }
   }
 
+  let earlyStoppedOnRegression = false;
+  let nEvaluatedPairs = 0;
+  const openingCardCacheByCase = new Map();
+  const includeOpeningOverview = (
+    Number(solveBudget?.max_total_images || 0) > 0
+    && !offline
+    && !mechanismOnly
+  );
+
   for (let idx = 0; idx < expandedCases.length; idx += 1) {
     const planCase = expandedCases[idx];
     const cid = String(planCase.case_id);
     const seed = Number(planCase.seed);
     const attempt = 1;
     const order = idx % 2 === 0 ? ['A', 'B'] : ['B', 'A'];
+    const pairJudgeOutDirs = { A: null, B: null };
+
+    // V3.2 Symmetric Turn-0 Opening Checkup + optional 2x2 Real RGB overview computed ONCE per case_id
+    // strictly OUTSIDE `for (const grp of order)` so Arm A and Arm B receive byte-identical Turn-0 evidence!
+    let caseOpening = openingCardCacheByCase.get(cid);
+    if (!caseOpening) {
+      let checkupLines = [];
+      let openingImages = [];
+      if (labRoot && cid) {
+        try {
+          const openCardArgs = [
+            'case-opening-card',
+            '--lab-root', String(labRoot),
+            '--case-id', cid,
+          ];
+          if (includeOpeningOverview) {
+            openCardArgs.push(
+              '--include-overview-image',
+              '--out-image-dir', `${evalRootPath}/opening_overview/${cid}`,
+            );
+          }
+          const openCardRes = runComputeCli(computeCfg, openCardArgs);
+          if (openCardRes && Array.isArray(openCardRes.opening_checkup_lines)) {
+            checkupLines = openCardRes.opening_checkup_lines
+              .map(x => String(x || '').trim())
+              .filter(Boolean);
+          }
+          const ov = openCardRes?.overview_image;
+          if (includeOpeningOverview && ov && typeof ov.base64_data === 'string' && ov.base64_data) {
+            openingImages = [{
+              artifact_id: `opening_overview_${cid}`,
+              role: String(ov.role || 'overview_only'),
+              mimeType: String(ov.mime_type || 'image/jpeg'),
+              data: ov.base64_data,
+              caption: String(
+                ov.banner
+                || "OVERVIEW_ONLY — macro context; verify contacts with ctx.show(..., scale='contact_closeup')",
+              ),
+              path: ov.path || null,
+              times_s: Array.isArray(ov.times_s) ? ov.times_s : [],
+            }];
+          }
+        } catch {
+          // Graceful degradation when a synthetic unit-test stub does not implement case-opening-card.
+          checkupLines = [];
+          openingImages = [];
+        }
+      }
+      caseOpening = { checkupLines, openingImages };
+      openingCardCacheByCase.set(cid, caseOpening);
+    }
+
     for (const grp of order) {
       const cellId = canonicalCellId({ group: grp, caseId: cid, seed, attempt });
       const cellSlug = canonicalCellSlug({ group: grp, caseId: cid, seed, attempt });
@@ -291,7 +379,7 @@ export async function executePairedSnapshotEvaluation(
 
       if (computeCfg.ssh_host) {
         const setupCmd = grp === 'B'
-          ? `rm -rf -- ${shQuote(sRoot)} && mkdir -p -- ${shQuote(scratchDir)} && cp -a -- ${shQuote(String(snapshotInfo.frozen_a1_dir))} ${shQuote(deskDir)} && chmod -R u+w -- ${shQuote(deskDir)}`
+          ? `rm -rf -- ${shQuote(sRoot)} && mkdir -p -- ${shQuote(scratchDir)} && cp -a -- ${shQuote(String(snapshotInfo.frozen_a1_dir))} ${shQuote(deskDir)} && chmod -R u+w -- ${shQuote(deskDir)} && rm -rf -- ${shQuote(`${deskDir}/skills`)}`
           : `rm -rf -- ${shQuote(sRoot)} && mkdir -p -- ${shQuote(deskDir)} ${shQuote(scratchDir)}`;
         runSsh(computeCfg.ssh_host, setupCmd);
       } else {
@@ -299,6 +387,9 @@ export async function executePairedSnapshotEvaluation(
         mkdirSync(scratchDir, { recursive: true });
         if (grp === 'B' && snapshotInfo.frozen_a1_dir && existsSync(String(snapshotInfo.frozen_a1_dir))) {
           copyDirCleanLocal(String(snapshotInfo.frozen_a1_dir), deskDir);
+          chmodTreeWritableLocal(deskDir);
+          // Exclude skills/ from Solver's writable desk/ so Solver NEVER bypasses ctx.skills.read('<id>') via files.read!
+          rmSync(join(deskDir, 'skills'), { recursive: true, force: true });
         } else {
           mkdirSync(deskDir, { recursive: true });
         }
@@ -310,6 +401,9 @@ export async function executePairedSnapshotEvaluation(
         `Acceptance requires BOTH: (1) full-window frozen physics qualification (\`ctx.eval_native\`), AND (2) Real RGB whole-hand visual fidelity (natural wrist elevation/angle, accurate functional contact placement & timing, and faithful non-contact idle chains).`,
         `Inspect \`lab.open(${JSON.stringify(cid)})\` and \`files.list('desk')\`, fork \`ctx = lab.fork(${JSON.stringify(cid)})\`, repair the draft controls over the full window, verify physics via \`ctx.eval_native\`, inspect whole-hand posture against Real RGB via \`ctx.kin.review_rollout(...)\` and \`ctx.show(best_row, times_s=[...], compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` across onset, active peak, and release/exit, polish any wrist or idle-chain discrepancy, and call \`lab.submit(best_row)\` as soon as physics and visual posture are clean (do NOT wait for the final turn—early completion in fewer turns is strongly preferred once verified).`,
       ];
+      if (caseOpening.checkupLines.length > 0) {
+        solveOpenLines.push('', '[Turn-0 Opening Checkup]', ...caseOpening.checkupLines);
+      }
       if (grp === 'B' && armBExtCardText) {
         solveOpenLines.push('', armBExtCardText);
       }
@@ -330,6 +424,7 @@ export async function executePairedSnapshotEvaluation(
           mode: 'solve',
           systemPrompt: solverSystemPrompt,
           openingPrompt: solveOpen,
+          openingImages: caseOpening.openingImages,
           turnBudget: solveBudget,
           computeCfg,
           execTurnTemplate: {
@@ -366,6 +461,9 @@ export async function executePairedSnapshotEvaluation(
               input_tokens: null,
               output_tokens: null,
               usage_complete: false,
+              provider_cost_usd: null,
+              observed_provider_cost_usd: 0,
+              provider_cost_complete: isCodexSubscriptionProvider(llmConfig?.provider),
               wall_s: 0,
               cpu_s: null,
               cpu_complete: false,
@@ -373,6 +471,7 @@ export async function executePairedSnapshotEvaluation(
               controlled_steps: 0,
               materialize_steps: 0,
               images_delivered: 0,
+              opening_images_delivered: 0,
               source_calls: 0,
               turns_completed: 0,
               solve_visual_checks_run: 0,
@@ -382,7 +481,7 @@ export async function executePairedSnapshotEvaluation(
           session_id: sid,
           submission: null,
           stop_reason: armStopReason,
-          error: String(armErr?.message || armErr).slice(0, 500),
+          error: redactSecretText(String(armErr?.message || armErr)).slice(0, 500),
           cost: fallbackCost,
         };
         isTransientArmOutage = isTransientLlmOutageError(
@@ -513,18 +612,25 @@ export async function executePairedSnapshotEvaluation(
               model: llmConfig.model,
               thinking: llmConfig.thinking,
               transport: llmConfig.transport ?? (llmConfig.provider === 'openai-codex' ? 'sse' : undefined),
+              ...(llmConfig.auth_path ? { auth_path: llmConfig.auth_path } : {}),
+              ...(llmConfig.models_path ? { models_path: llmConfig.models_path } : {}),
+              ...(llmConfig.base_url ? { base_url: llmConfig.base_url } : {}),
+              ...(llmConfig.api ? { api: llmConfig.api } : {}),
               system_prompt: BLIND_VISUAL_SYSTEM_PROMPT,
               user_text: `Review anonymized multi-chunk candidate evidence (${wireChunks.length} chunk(s): ${chunkDesc}) for window=${JSON.stringify(jRes.window_duration_s)}s.`,
               images: wireChunks.map(ch => ({ mimeType: ch.mimeType || 'image/jpeg', data: ch.data })),
               max_tokens: 1024,
               timeout_ms: Math.min(180000, remVisMs),
             });
+            const visCost = resolveCallProviderCost(visRes, llmConfig.provider);
             visAttemptLogs.push({
               attempt: vAttempt,
               ok: true,
               total_tokens: visRes.usage_complete ? visRes.usage?.totalTokens ?? null : null,
               input_tokens: visRes.usage?.input ?? null,
               output_tokens: visRes.usage?.output ?? null,
+              provider_cost_usd: visCost.usd,
+              provider_cost_complete: visCost.complete,
               usage_complete: Boolean(visRes.usage_complete),
               latency_ms: visRes.latency_ms ?? Math.max(0, Date.now() - vStartMs),
             });
@@ -532,24 +638,22 @@ export async function executePairedSnapshotEvaluation(
           } catch (vErr) {
             const errLatMs = Math.max(0, Date.now() - vStartMs);
             const errUsage = vErr && typeof vErr === 'object' && vErr.usage && typeof vErr.usage === 'object' ? vErr.usage : null;
-            const errTotal = errUsage && errUsage.totalTokens !== undefined && errUsage.totalTokens !== null && Number.isFinite(Number(errUsage.totalTokens))
-              ? Number(errUsage.totalTokens)
-              : null;
-            const errIn = errUsage && errUsage.input !== undefined && errUsage.input !== null && Number.isFinite(Number(errUsage.input))
-              ? Number(errUsage.input)
-              : null;
-            const errOut = errUsage && errUsage.output !== undefined && errUsage.output !== null && Number.isFinite(Number(errUsage.output))
-              ? Number(errUsage.output)
-              : null;
+            const errTotal = parseOptionalNonNegNumber(errUsage?.totalTokens);
+            const errIn = parseOptionalNonNegNumber(errUsage?.input);
+            const errOut = parseOptionalNonNegNumber(errUsage?.output);
+            const errUsd = parseOptionalNonNegNumber(errUsage?.cost?.total);
+            const safeVErr = redactSecretText(String(vErr?.message || vErr)).slice(0, 200);
             visAttemptLogs.push({
               attempt: vAttempt,
               ok: false,
               total_tokens: errTotal,
               input_tokens: errIn,
               output_tokens: errOut,
+              provider_cost_usd: errUsd,
+              provider_cost_complete: isCodexSubscriptionProvider(llmConfig.provider),
               usage_complete: false,
               latency_ms: errLatMs,
-              error: String(vErr?.message || vErr).slice(0, 200),
+              error: safeVErr,
             });
             const remAfterErrMs = visWallBudgetMs - (Date.now() - visLoopStartMs);
             const rawVDelayMs = computeRetryDelayMs(visualRetryPolicy, vAttempt, Infinity);
@@ -560,7 +664,7 @@ export async function executePairedSnapshotEvaluation(
               || rawVDelayMs >= remAfterErrMs
             ) {
               visRes = {
-                text: JSON.stringify({ verdict: 'UNKNOWN', reason: `Visual judge call failed: ${String(vErr?.message || vErr).slice(0, 200)}` }),
+                text: JSON.stringify({ verdict: 'UNKNOWN', reason: `Visual judge call failed: ${safeVErr}` }),
                 usage_complete: false,
               };
               break;
@@ -591,6 +695,9 @@ export async function executePairedSnapshotEvaluation(
           output_tokens: aggVis.output_tokens,
           observed_input_tokens: aggVis.observed_input_tokens,
           observed_output_tokens: aggVis.observed_output_tokens,
+          provider_cost_usd: aggVis.provider_cost_usd,
+          observed_provider_cost_usd: aggVis.observed_provider_cost_usd,
+          provider_cost_complete: aggVis.provider_cost_complete,
           usage_complete: aggVis.usage_complete,
           latency_ms: Number((aggVis.latency_ms + visRetryBackoffMs).toFixed(3)),
           retry_backoff_ms: visRetryBackoffMs,
@@ -611,6 +718,25 @@ export async function executePairedSnapshotEvaluation(
       }
       const { blind_sheet_b64: _dropB64, wire_chunks: _dropChunks, ...jResClean } = jRes;
       judgeResults.push(jResClean);
+      pairJudgeOutDirs[grp] = judgeOutDir;
+    }
+    nEvaluatedPairs += 1;
+    if (
+      allowEarlyStop
+      && idx < expandedCases.length - 1
+      && pairJudgeOutDirs.A
+      && pairJudgeOutDirs.B
+    ) {
+      const regRes = runComputeCli(computeCfg, [
+        'check-pair-regression',
+        '--judge-a', `${pairJudgeOutDirs.A}/JUDGE_RESULT.json`,
+        '--judge-b', `${pairJudgeOutDirs.B}/JUDGE_RESULT.json`,
+        '--plan-case-json', JSON.stringify(planCase),
+      ]);
+      if (regRes && regRes.is_regression === true) {
+        earlyStoppedOnRegression = true;
+        break;
+      }
     }
   }
 
@@ -648,6 +774,9 @@ export async function executePairedSnapshotEvaluation(
       },
       solve_budget: solveBudget,
       solve_visual_check: normSolveVisualCheck,
+      early_stop_on_regression: allowEarlyStop,
+      early_stopped_on_regression: earlyStoppedOnRegression,
+      n_evaluated_pairs: nEvaluatedPairs,
       arm_b_ext_card: armBExtCardMeta,
       research_cost: researchCost || null,
       session_costs: sessionCosts,

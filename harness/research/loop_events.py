@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from typing import Any, Mapping, Sequence
 
@@ -1129,6 +1130,9 @@ def _aggregate_session_usage_trace(
     kin_called: set[str] = set()
     ext_called: set[str] = set()
     ext_listed = False
+    skills_listed = False
+    skills_read: set[str] = set()
+    skills_read_counts: dict[str, int] = {}
     cands_eval = 0
     submitted = False
     saw_trace = False
@@ -1140,18 +1144,34 @@ def _aggregate_session_usage_trace(
 
     a1_norm_set = {_norm_desk_rel(f) for f in delivered_a1_files if str(f).strip()}
     a1_stems = {Path(f).stem for f in a1_norm_set if f.endswith(".py")}
+    a1_skill_ids = {
+        Path(f).stem
+        for f in a1_norm_set
+        if f.startswith("skills/") and f.count("/") == 1 and f.endswith(".md")
+    }
     a1_names = {Path(f).name for f in a1_norm_set}
     wb_syms_set = set(str(s) for s in delivered_wb_symbols if str(s).strip())
-    clue_tokens = (*a1_names, *a1_stems, *wb_syms_set)
+    clue_tokens = (*a1_names, *a1_stems, *a1_skill_ids, *wb_syms_set)
 
     def _consume_usage_trace(ut: Mapping[str, Any], code_txt: str | None = None) -> None:
-        nonlocal desk_listed, ext_listed, cands_eval, submitted, saw_trace, turn_idx, first_eval_turn, help_query_count
+        nonlocal desk_listed, ext_listed, skills_listed, cands_eval, submitted, saw_trace, turn_idx, first_eval_turn, help_query_count
         saw_trace = True
         turn_idx += 1
         if ut.get("desk_files_listed"):
             desk_listed = True
         if ut.get("ext_listed"):
             ext_listed = True
+        if ut.get("skills_listed"):
+            skills_listed = True
+        for x in (ut.get("skills_read") or ()):
+            skills_read.add(str(x))
+        raw_sk_c = ut.get("skills_read_counts")
+        if isinstance(raw_sk_c, Mapping):
+            for sk_k, sk_v in raw_sk_c.items():
+                sk_s = str(sk_k)
+                skills_read_counts[sk_s] = skills_read_counts.get(sk_s, 0) + int(sk_v or 0)
+                if int(sk_v or 0) > 0:
+                    skills_read.add(sk_s)
         for x in (ut.get("desk_files_read") or ()):
             desk_read.add(str(x))
         for x in (ut.get("desk_modules_imported") or ()):
@@ -1253,10 +1273,13 @@ def _aggregate_session_usage_trace(
         (any(_norm_desk_rel(r) in a1_norm_set for r in desk_read) if a1_norm_set else False)
         or (ext_listed and bool(a1_stems))
         or bool(a1_stems & ext_called_mods)
+        or (skills_listed and bool(a1_skill_ids))
+        or bool(a1_skill_ids & skills_read)
     )
     called_delivered = bool(
         (a1_stems & desk_imported)
         or (a1_stems & ext_called_mods)
+        or (a1_skill_ids & skills_read)
         or (wb_syms_set & kin_called)
         or any(m.startswith("workbench._research_") for m in wb_imported)
     )
@@ -1266,6 +1289,9 @@ def _aggregate_session_usage_trace(
         "desk_files_listed": bool(desk_listed),
         "ext_listed": bool(ext_listed),
         "ext_methods_called": sorted(ext_called),
+        "skills_listed": bool(skills_listed),
+        "skills_read": sorted(skills_read),
+        "skills_read_counts": dict(sorted(skills_read_counts.items())),
         "read": bool(read_delivered),
         "imported_or_called": bool(called_delivered),
         "candidate_generated": bool(cands_eval > 0),
@@ -1453,6 +1479,40 @@ def build_handoff_feedback(
     for c in cases:
         cid = str(c.get("case_id") or "")
         seed_val = int(c["seed"]) if c.get("seed") is not None else None
+        outcome = str(c.get("outcome") or "unknown")
+        if outcome == "skipped_early_stop":
+            # Keep skipped case_ids inside `case_ids` leak blacklist, while omitting skipped cells
+            # from evaluated usage/cost/error denominators (strict blind_val_loop early-stop invariant).
+            per_case_usage.append({
+                "case_id": cid,
+                "seed": seed_val,
+                "A_cell_id": None,
+                "B_cell_id": None,
+                "A_session_id": None,
+                "B_session_id": None,
+                "outcome": "skipped_early_stop",
+                "reference_window_s": None,
+                "A_physics": None,
+                "B_physics": None,
+                "A_visual": "SKIPPED",
+                "B_visual": "SKIPPED",
+                "A_visual_reason": None,
+                "B_visual_reason": None,
+                "A_first_failure": None,
+                "B_first_failure": None,
+                "A_max_valid_time_s": None,
+                "B_max_valid_time_s": None,
+                "max_valid_delta_s": None,
+                "A_errors": {"error_count": 0, "samples": []},
+                "B_errors": {"error_count": 0, "samples": []},
+                "A_cost": {},
+                "B_cost": {},
+                "B_unused_or_call_reason": "skipped_early_stop",
+                "B_usage": {"observable": False, "read": None, "imported_or_called": None, "benefited": False},
+                "B_ext_adoption": {"observable": False},
+                "A_usage": {"observable": False},
+            })
+            continue
         a_attempt = int(c.get("A_attempt") or 1)
         b_attempt = int(c.get("B_attempt") or 1)
         a_cell_id = str(c.get("A_cell_id") or canonical_cell_id("A", cid, seed=seed_val, attempt=a_attempt))
@@ -1615,6 +1675,98 @@ def build_handoff_feedback(
     any_b_read: bool | str = any(obs_b_reads) if obs_b_reads else "unknown"
     any_b_called: bool | str = any(obs_b_calls) if obs_b_calls else "unknown"
     obs_ext_cases = [cu["B_ext_adoption"] for cu in per_case_usage if isinstance(cu.get("B_ext_adoption"), Mapping) and cu["B_ext_adoption"].get("observable")]
+    delivered_skills = sorted({
+        Path(str(f)).stem
+        for f in a1_files
+        if str(f).startswith("skills/") and str(f).count("/") == 1 and str(f).endswith(".md")
+    })
+    skills_read_counts_agg: dict[str, int] = {}
+    skills_read_set_agg: set[str] = set()
+    skills_read_err_total = 0
+    for x in obs_ext_cases:
+        for sk in x.get("skills_read") or ():
+            skills_read_set_agg.add(str(sk))
+        for sk_k, sk_v in (x.get("skills_read_counts") or {}).items():
+            sk_s = str(sk_k)
+            cnt_i = int(sk_v or 0)
+            skills_read_counts_agg[sk_s] = skills_read_counts_agg.get(sk_s, 0) + cnt_i
+            if cnt_i > 0:
+                skills_read_set_agg.add(sk_s)
+        skills_read_err_total += int(x.get("skills_read_error_count") or 0)
+    unused_delivered_skills = [s for s in delivered_skills if skills_read_counts_agg.get(s, 0) == 0 and s not in skills_read_set_agg]
+
+    # Compute skill_retirement_candidates: (a) 0 reads across >= 2 consecutive waves, OR (b) read with zero pass/turn gain.
+    prior_skill_waves: list[dict[str, Any]] = []
+    for ev in read_loop_events(root):
+        if str(ev.get("kind") or "") != "feedback":
+            continue
+        pl = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+        if str(pl.get("eval_id") or "") == str(eval_id):
+            continue
+        ev_us = pl.get("usage_summary") if isinstance(pl.get("usage_summary"), Mapping) else {}
+        ev_ea = ev_us.get("ext_adoption") if isinstance(ev_us.get("ext_adoption"), Mapping) else {}
+        ev_deliv = ev_ea.get("delivered_skills")
+        if isinstance(ev_deliv, list) and ev_deliv:
+            prior_skill_waves.append({
+                "delivered_skills": set(str(s) for s in ev_deliv),
+                "skills_read_counts": dict(ev_ea.get("skills_read_counts") or {}),
+            })
+
+    def _cost_turns(c_doc: Any) -> float | None:
+        if not isinstance(c_doc, Mapping):
+            return None
+        v = c_doc.get("turns_completed")
+        if v is None:
+            v = c_doc.get("model_calls")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            return float(v)
+        return None
+
+    skill_retirement_candidates: list[dict[str, Any]] = []
+    for sid in delivered_skills:
+        cur_reads = int(skills_read_counts_agg.get(sid, 0))
+        if cur_reads == 0 and sid not in skills_read_set_agg:
+            consec_zero = 1
+            for pw in reversed(prior_skill_waves):
+                if sid not in pw["delivered_skills"]:
+                    break
+                if int(pw["skills_read_counts"].get(sid, 0) or 0) == 0:
+                    consec_zero += 1
+                else:
+                    break
+            if consec_zero >= 2:
+                skill_retirement_candidates.append({
+                    "skill_id": sid,
+                    "reason": "zero_reads_consecutive_waves",
+                    "consecutive_zero_read_waves": consec_zero,
+                })
+        else:
+            read_entries = [
+                cu for cu in per_case_usage
+                if str(cu.get("outcome") or "") != "skipped_early_stop"
+                and sid in (
+                    set((cu.get("B_ext_adoption") or {}).get("skills_read") or ())
+                    | set((cu.get("B_usage") or {}).get("skills_read") or ())
+                )
+            ]
+            if read_entries:
+                any_gain = False
+                for cu in read_entries:
+                    if str(cu.get("outcome") or "") == "only_B_passed":
+                        any_gain = True
+                        break
+                    ta = _cost_turns(cu.get("A_cost"))
+                    tb = _cost_turns(cu.get("B_cost"))
+                    if ta is not None and tb is not None and tb < ta:
+                        any_gain = True
+                        break
+                if not any_gain:
+                    skill_retirement_candidates.append({
+                        "skill_id": sid,
+                        "reason": "read_with_zero_pass_or_turn_gain",
+                        "cases_read": len(read_entries),
+                    })
+
     ext_adoption_summary = {
         "observable_cases": len(obs_ext_cases),
         "adoption_weight_in_promotion": 0.0,
@@ -1625,6 +1777,13 @@ def build_handoff_feedback(
         "total_ext_candidates_evaluated": sum(int(x.get("ext_candidates_evaluated") or 0) for x in obs_ext_cases),
         "total_ext_candidates_submitted": sum(int(x.get("ext_candidates_submitted") or 0) for x in obs_ext_cases),
         "methods_called": sorted({m for x in obs_ext_cases for m in (x.get("ext_methods_called") or ())}),
+        "delivered_skills": delivered_skills,
+        "skills_read": sorted(skills_read_set_agg),
+        "skills_read_counts": dict(sorted(skills_read_counts_agg.items())),
+        "skills_total_reads": sum(skills_read_counts_agg.values()),
+        "skills_read_error_count": skills_read_err_total,
+        "unused_delivered_skills": unused_delivered_skills,
+        "skill_retirement_candidates": skill_retirement_candidates,
     }
 
     fb_doc: dict[str, Any] = {
@@ -1672,6 +1831,13 @@ def build_handoff_feedback(
         f"- **Verdict**: `{fb_doc['verdict']}` | **Counts**: `{json.dumps(fb_doc['counts'])}`",
         f"- **Observable B Usage**: `read={any_b_read}`, `imported_or_called={any_b_called}`, `benefited={any_benefited}`",
         f"- **Runtime `ctx.ext` Adoption (diagnostic only, promotion_weight=0.0)**: `discovered={ext_adoption_summary['any_ext_discovered']}`, `calls={ext_adoption_summary['total_ext_calls']}`, `errors={ext_adoption_summary['total_ext_errors']}`, `cands_produced/eval/sub={ext_adoption_summary['total_ext_candidates_produced']}/{ext_adoption_summary['total_ext_candidates_evaluated']}/{ext_adoption_summary['total_ext_candidates_submitted']}`, `methods={ext_adoption_summary['methods_called']}`",
+        *(
+            [
+                f"- **Physical-Fingerprint Skills Adoption (diagnostic only, promotion_weight=0.0)**: `delivered={ext_adoption_summary['delivered_skills']}`, `read_counts={ext_adoption_summary['skills_read_counts']}`, `unused={ext_adoption_summary['unused_delivered_skills']}`, `retirement_candidates={ext_adoption_summary['skill_retirement_candidates']}`"
+            ]
+            if ext_adoption_summary.get("delivered_skills")
+            else []
+        ),
         "",
         "## Per-Case Observable Outcomes",
         "",
@@ -2001,14 +2167,444 @@ def emit_gate_rejection_feedback(
     }
 
 
+def emit_gatekeeper_feedback(
+    lab_root: str | Path,
+    *,
+    snapshot_id: str,
+    verdict_path: str | Path,
+    emit: bool = True,
+) -> dict[str, Any]:
+    """Stage factual Gate-1 Red-Team Gatekeeper rejection feedback and emit under existing ``kind="feedback"`` contract.
+
+    Reads ``GATEKEEPER_VERDICT.json`` directly from ``verdict_path`` (confined within ``lab_root``, rejecting symlinks),
+    verifies ``verdict == "REJECT"``, stages ``FEEDBACK.{md,json}`` under ``public/research_feedback/loop_feedback/``,
+    and emits ``scope="dev_handoff", verdict="GATEKEEPER_REJECTED"`` with zero schema divergence.
+    """
+    raw_root = Path(lab_root)
+    root = raw_root.resolve()
+    raw_vp = Path(verdict_path)
+    if raw_vp.is_symlink():
+        raise ValueError(f"Refusing symlinked verdict_path for gatekeeper feedback: {verdict_path}")
+    vp = _assert_dir_confined(raw_root, raw_vp, "verdict_path")
+    if vp.is_symlink() or not vp.is_file():
+        raise FileNotFoundError(f"Missing or unsafe GATEKEEPER_VERDICT.json at {vp}")
+    try:
+        vdoc = json.loads(vp.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Corrupt GATEKEEPER_VERDICT.json at {vp}: {exc}") from exc
+    if not isinstance(vdoc, Mapping):
+        raise ValueError(f"Invalid GATEKEEPER_VERDICT.json payload at {vp}")
+    if str(vdoc.get("schema") or "") != "trajectory.gatekeeper_verdict.v1":
+        raise ValueError(f"Invalid GATEKEEPER_VERDICT.json schema at {vp}: {vdoc.get('schema')!r}")
+    verdict = str(vdoc.get("verdict") or "").strip().upper()
+    if verdict != "REJECT":
+        raise ValueError(f"Refusing gatekeeper rejection feedback for verdict={verdict!r} (expected 'REJECT')")
+
+    vdoc_sid = str(vdoc.get("snapshot_id") or "").strip()
+    req_sid = str(snapshot_id or "").strip()
+    if req_sid and vdoc_sid and req_sid != vdoc_sid:
+        raise ValueError(
+            f"GATEKEEPER_VERDICT.json snapshot_id mismatch: arg={req_sid!r} != file={vdoc_sid!r}"
+        )
+    sid = req_sid or vdoc_sid
+    if not sid or not _SAFE_TOKEN_RE.match(sid) or ".." in sid:
+        raise ValueError(f"Invalid snapshot_id {snapshot_id!r}")
+
+    blocking_reasons = [
+        str(r).strip()
+        for r in (vdoc.get("blocking_reasons") or ())
+        if isinstance(r, str) and r.strip()
+    ]
+    checklist = vdoc.get("checklist") if isinstance(vdoc.get("checklist"), Mapping) else {}
+    failed_gates: list[str] = []
+    for gname, gval in sorted(checklist.items()):
+        if isinstance(gval, Mapping) and str(gval.get("status") or "").upper() != "PASS":
+            ev = str(gval.get("evidence") or "").strip()
+            failed_gates.append(f"{gname}: {ev or 'FAIL'}")
+    if not blocking_reasons and failed_gates:
+        blocking_reasons = list(failed_gates)
+    if not blocking_reasons:
+        blocking_reasons = ["gatekeeper_rejected_without_explicit_reason"]
+
+    probe_mode = str(vdoc.get("probe_mode") or "UNKNOWN")
+    summary_line = str(vdoc.get("summary") or "").strip()
+    deterministic_hard_blocks = [
+        str(b).strip()
+        for b in (vdoc.get("deterministic_hard_blocks") or ())
+        if isinstance(b, str) and b.strip()
+    ]
+    probe_result = vdoc.get("probe_result") if isinstance(vdoc.get("probe_result"), Mapping) else {}
+    failed_probe_details: list[dict[str, Any]] = []
+    for row in (probe_result.get("builtin_results") or ()):
+        if not isinstance(row, Mapping):
+            continue
+        sym = str(row.get("symbol") or "unknown_symbol")
+        se2 = row.get("se2") if isinstance(row.get("se2"), Mapping) else {}
+        het = row.get("hetero_hand") if isinstance(row.get("hetero_hand"), Mapping) else {}
+        op = row.get("opening_hinge") if isinstance(row.get("opening_hinge"), Mapping) else {}
+        issues: list[str] = []
+        if se2.get("equivariant") is False:
+            errs = [str(x) for x in (se2.get("mismatches") or ()) if x]
+            if se2.get("error"):
+                errs.append(str(se2.get("error")))
+            issues.append(f"se2_failed({'; '.join(errs)[:240] or 'equivariance_mismatch'})")
+        if het.get("passed") is False:
+            errs = [str(x) for x in (het.get("errors") or ()) if x]
+            issues.append(f"hetero_hand_failed({'; '.join(errs)[:240] or 'ctrl_bounds_or_error'})")
+        if op.get("passed") is False:
+            errs = [str(x) for x in (op.get("errors") or ()) if x]
+            issues.append(f"opening_hinge_failed({'; '.join(errs)[:240] or 'asymmetry_or_error'})")
+        if issues:
+            failed_probe_details.append({"symbol": sym, "issues": issues})
+
+    custom_probe_raw = vdoc.get("custom_probe_result")
+    custom_probe_summary: dict[str, Any] | None = None
+    if isinstance(custom_probe_raw, Mapping):
+        inner_cp = custom_probe_raw.get("custom_probe") if isinstance(custom_probe_raw.get("custom_probe"), Mapping) else custom_probe_raw
+        custom_probe_summary = {
+            "ok": bool(inner_cp.get("ok")),
+            "error": str(inner_cp.get("error") or "").strip()[:400] or None,
+            "stdout": str(inner_cp.get("stdout") or "").strip()[:800] or None,
+        }
+
+    slug_prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", sid).strip("._-")[:44] or "snap"
+    idem_key = _canonical_sha256({
+        "kind": "gatekeeper_rejection_feedback",
+        "snapshot_id": sid,
+        "verdict_sha256": hashlib.sha256(vp.read_bytes()).hexdigest(),
+    })
+    fb_slug = f"gatekeeper_reject_{slug_prefix}_{idem_key[:8]}"
+    pub_fb_dir = assert_path_within(raw_root, Path("public") / "research_feedback" / "loop_feedback" / fb_slug)
+    pub_fb_dir.mkdir(parents=True, exist_ok=True)
+    sandbox_fb_md = f"feedback/loop_feedback/{fb_slug}/FEEDBACK.md"
+    sandbox_fb_json = f"feedback/loop_feedback/{fb_slug}/FEEDBACK.json"
+
+    md_lines = [
+        f"# Gate 1 Red-Team Gatekeeper Rejection Feedback (`{sid}`)",
+        "",
+        f"- **Verdict**: `GATEKEEPER_REJECTED` (`probe_mode={probe_mode}`)",
+        *(["- **Summary**: " + summary_line] if summary_line else []),
+        "",
+        "## Blocking Reasons",
+        *[f"- {r}" for r in blocking_reasons],
+        "",
+        "## Checklist Audit",
+    ]
+    for gname, gval in sorted(checklist.items()):
+        if isinstance(gval, Mapping):
+            md_lines.append(f"- `{gname}`: `{gval.get('status')}` — {str(gval.get('evidence') or '').strip()}")
+    if deterministic_hard_blocks:
+        md_lines.extend(["", "## Deterministic Hard Blocks", *[f"- `{b}`" for b in deterministic_hard_blocks]])
+    if failed_probe_details or custom_probe_summary is not None:
+        md_lines.extend(["", "## Sandbox Probe Diagnostics"])
+        for pd in failed_probe_details:
+            md_lines.append(f"- `{pd['symbol']}`: {'; '.join(pd['issues'])}")
+        if custom_probe_summary is not None:
+            md_lines.append(f"- `custom_probe`: ok=`{custom_probe_summary['ok']}`" + (f", error=`{custom_probe_summary['error']}`" if custom_probe_summary["error"] else ""))
+            if custom_probe_summary["stdout"]:
+                md_lines.append(f"  - stdout: `{custom_probe_summary['stdout'][:400]}`")
+    md_lines.extend([
+        "",
+        "## Next Step",
+        "Eliminate the specialization, ungrounded constants, or invariance failures above rather than patching around them, or withdraw this hypothesis cleanly.",
+    ])
+    md_text = "\n".join(md_lines) + "\n"
+
+    fb_doc: dict[str, Any] = {
+        "schema": "trajectory.research_handoff_feedback.v2",
+        "kind": "gatekeeper_rejection_feedback",
+        "eval_id": fb_slug,
+        "snapshot_id": sid,
+        "scope": "dev_handoff",
+        "verdict": "GATEKEEPER_REJECTED",
+        "probe_mode": probe_mode,
+        "capability_gain_proven": False,
+        "blocking_reasons": blocking_reasons,
+        "deterministic_hard_blocks": deterministic_hard_blocks,
+        "failed_probe_details": failed_probe_details,
+        "custom_probe_summary": custom_probe_summary,
+        "failed_gates": failed_gates,
+        "summary": summary_line,
+        "usage_summary": {
+            "observable_cases": 0,
+            "any_B_read": False,
+            "any_B_imported_or_called": False,
+            "any_B_benefited": False,
+        },
+        "per_case_briefs": [],
+        "sandbox_feedback_md": sandbox_fb_md,
+        "sandbox_feedback_json": sandbox_fb_json,
+    }
+    fb_json_p = pub_fb_dir / "FEEDBACK.json"
+    fb_md_p = pub_fb_dir / "FEEDBACK.md"
+    _write_json_atomic(fb_json_p, fb_doc)
+    _write_text_atomic(fb_md_p, md_text)
+    _write_json_atomic(
+        pub_fb_dir / "HISTORY_INDEX.json",
+        {
+            "schema": "trajectory.research_history_index.v1",
+            "kind": "dev_handoff_feedback",
+            "eval_id": fb_slug,
+            "snapshot_id": sid,
+            "source_family_id": f"gatekeeper_feedback:{fb_slug}",
+            "feedback_md": "FEEDBACK.md",
+            "feedback_json": "FEEDBACK.json",
+        },
+    )
+
+    emitted = None
+    if emit:
+        emitted = emit_loop_event(
+            root,
+            kind="feedback",
+            source_ref=f"gatekeeper:{sid}",
+            payload={
+                "eval_id": fb_slug,
+                "snapshot_id": sid,
+                "scope": "dev_handoff",
+                "pair_key": "",
+                "case_ids": [],
+                "verdict": "GATEKEEPER_REJECTED",
+                "capability_gain_proven": False,
+                "offline": False,
+                "usage_summary": fb_doc["usage_summary"],
+                "blocking_reasons": blocking_reasons,
+                "per_case_briefs": [],
+                "feedback_json_path": str(fb_json_p),
+                "feedback_md_path": str(fb_md_p),
+                "sandbox_feedback_md": sandbox_fb_md,
+                "sandbox_feedback_json": sandbox_fb_json,
+            },
+            idempotency_key=idem_key,
+        )
+
+    return {
+        "feedback": fb_doc,
+        "feedback_json_path": str(fb_json_p),
+        "feedback_md_path": str(fb_md_p),
+        "sandbox_feedback_md": sandbox_fb_md,
+        "sandbox_feedback_json": sandbox_fb_json,
+        "emitted": emitted,
+    }
+
+
+def reset_research_workspace(
+    lab_root: str | Path,
+    *,
+    session_epoch: int,
+    reason: str,
+    summary: str = "",
+    snapshot_id: str | None = None,
+    verdict_path: str | Path | None = None,
+    findings: Sequence[str] = (),
+    emit: bool = True,
+) -> dict[str, Any]:
+    """Archive a 1-page negative-evidence summary, wipe ``research_session/{worktree,desk,scratch}``, and emit feedback.
+
+    Re-seeds a clean ``research_session/worktree`` from ``w0_base`` and emits via the existing
+    ``kind="feedback", scope="dev_handoff", verdict="HYPOTHESIS_RESET_ARCHIVED"`` contract so the next
+    zero-history epoch session receives only concise negative evidence and never deadlocks on empty ``pendingInputs``.
+    """
+    epoch_i = int(session_epoch)
+    if isinstance(session_epoch, bool) or epoch_i < 1:
+        raise ValueError(f"session_epoch must be a positive integer, got {session_epoch!r}")
+    raw_root = Path(lab_root)
+    root = raw_root.resolve()
+    w0_base = assert_path_within(raw_root, "w0_base")
+    if w0_base.is_symlink() or not w0_base.is_dir():
+        raise FileNotFoundError(f"Missing trusted w0_base directory under {root}")
+
+    rs_root = assert_path_within(raw_root, "research_session")
+    wt_dir = assert_path_within(raw_root, Path("research_session") / "worktree")
+    desk_dir = assert_path_within(raw_root, Path("research_session") / "desk")
+    scratch_dir = assert_path_within(raw_root, Path("research_session") / "scratch")
+    for label, p_chk in (("research_session", rs_root), ("worktree", wt_dir), ("desk", desk_dir), ("scratch", scratch_dir)):
+        if p_chk.is_symlink():
+            raise PermissionError(f"Refusing symlinked {label} during workspace reset: {p_chk}")
+
+    reason_s = str(reason or "hypothesis_reset").strip()
+    summary_s = str(summary or "").strip()
+    sid_s = str(snapshot_id or f"epoch_{epoch_i}").strip()
+    extra_findings = [str(x).strip() for x in findings if str(x).strip()]
+    if verdict_path is not None:
+        vp = _assert_dir_confined(raw_root, verdict_path, "verdict_path")
+        if vp.is_file() and not vp.is_symlink():
+            try:
+                vdoc = json.loads(vp.read_text(encoding="utf-8"))
+                if isinstance(vdoc, Mapping):
+                    for r in (vdoc.get("blocking_reasons") or ()):
+                        rs = str(r or "").strip()
+                        if rs and rs not in extra_findings:
+                            extra_findings.append(rs)
+            except Exception:
+                pass
+
+    idem_key = _canonical_sha256({
+        "kind": "hypothesis_reset_archived",
+        "session_epoch": epoch_i,
+        "snapshot_id": sid_s,
+        "reason": reason_s,
+    })
+    fb_slug = f"negative_archive_epoch_{epoch_i}_{idem_key[:8]}"
+    archive_dir = assert_path_within(raw_root, Path("archive") / fb_slug)
+    archived_desk_files: list[str] = []
+    skipped_symlinks: list[str] = []
+    if desk_dir.is_dir():
+        archive_desk_dst = archive_dir / "desk"
+        for cur_root, dirnames, filenames in os.walk(desk_dir, followlinks=False):
+            cur_p = Path(cur_root)
+            kept_dirs: list[str] = []
+            for dn in sorted(dirnames):
+                if dn == "__pycache__":
+                    continue
+                dp = cur_p / dn
+                if dp.is_symlink():
+                    skipped_symlinks.append(dp.relative_to(desk_dir).as_posix())
+                    continue
+                kept_dirs.append(dn)
+            dirnames[:] = kept_dirs
+            for fn in sorted(filenames):
+                fp = cur_p / fn
+                if fp.suffix in (".pyc", ".pyo"):
+                    continue
+                rel = fp.relative_to(desk_dir).as_posix()
+                if fp.is_symlink():
+                    skipped_symlinks.append(rel)
+                    continue
+                if not fp.is_file():
+                    continue
+                archived_desk_files.append(rel)
+                dst_f = assert_path_within(archive_desk_dst, rel)
+                if not dst_f.exists():
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fp, dst_f)
+
+    # Completely wipe worktree, desk, and scratch (zero cross-hypothesis contamination!)
+    for target in (wt_dir, desk_dir, scratch_dir):
+        if target.exists():
+            shutil.rmtree(target)
+    rs_root.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        w0_base,
+        wt_dir,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        symlinks=False,
+    )
+    desk_dir.mkdir(parents=True, exist_ok=True)
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    pub_fb_dir = assert_path_within(raw_root, Path("public") / "research_feedback" / "loop_feedback" / fb_slug)
+    pub_fb_dir.mkdir(parents=True, exist_ok=True)
+    sandbox_fb_md = f"feedback/loop_feedback/{fb_slug}/FEEDBACK.md"
+    sandbox_fb_json = f"feedback/loop_feedback/{fb_slug}/FEEDBACK.json"
+
+    md_lines = [
+        f"# Hypothesis Reset Negative-Evidence Archive (Epoch {epoch_i})",
+        "",
+        f"- **Reset Trigger**: `{reason_s}` (`snapshot_id={sid_s}`)",
+        *(["- **Summary**: " + summary_s[:400]] if summary_s else []),
+        f"- **Workspace Wiped**: `research_session/worktree` re-seeded from `w0_base`; `desk/` ({len(archived_desk_files)} file(s) archived outside workspace) and `scratch/` cleared.",
+        "",
+        "## Why Prior Hypothesis Was Retired (Do Not Repeat)",
+        *([f"- {f[:260]}" for f in extra_findings[:12]] or ["- Retired after failing Gate 1 / Gate 2 verification."]),
+        "",
+        "## Fresh-Start Directive",
+        "Start from a clean `W0` slate. Pursue a genuinely general, embodiment-agnostic, zero-magic-constant mechanism (or concise guidance/pruning improvement) grounded in observed dev failures.",
+    ]
+    md_text = "\n".join(md_lines) + "\n"
+
+    fb_doc: dict[str, Any] = {
+        "schema": "trajectory.research_handoff_feedback.v2",
+        "kind": "hypothesis_reset_archive",
+        "eval_id": fb_slug,
+        "snapshot_id": sid_s,
+        "session_epoch": epoch_i,
+        "scope": "dev_handoff",
+        "verdict": "HYPOTHESIS_RESET_ARCHIVED",
+        "reason": reason_s,
+        "summary": summary_s[:400],
+        "findings": extra_findings[:12],
+        "archived_desk_files": archived_desk_files,
+        "capability_gain_proven": False,
+        "usage_summary": {
+            "observable_cases": 0,
+            "any_B_read": False,
+            "any_B_imported_or_called": False,
+            "any_B_benefited": False,
+        },
+        "per_case_briefs": [],
+        "sandbox_feedback_md": sandbox_fb_md,
+        "sandbox_feedback_json": sandbox_fb_json,
+    }
+    fb_json_p = pub_fb_dir / "FEEDBACK.json"
+    fb_md_p = pub_fb_dir / "FEEDBACK.md"
+    _write_json_atomic(fb_json_p, fb_doc)
+    _write_text_atomic(fb_md_p, md_text)
+    _write_json_atomic(
+        pub_fb_dir / "HISTORY_INDEX.json",
+        {
+            "schema": "trajectory.research_history_index.v1",
+            "kind": "dev_handoff_feedback",
+            "eval_id": fb_slug,
+            "snapshot_id": sid_s,
+            "source_family_id": f"reset_archive:{fb_slug}",
+            "feedback_md": "FEEDBACK.md",
+            "feedback_json": "FEEDBACK.json",
+        },
+    )
+
+    emitted = None
+    if emit:
+        emitted = emit_loop_event(
+            root,
+            kind="feedback",
+            source_ref=f"reset:epoch_{epoch_i}",
+            payload={
+                "eval_id": fb_slug,
+                "snapshot_id": sid_s,
+                "scope": "dev_handoff",
+                "pair_key": "",
+                "case_ids": [],
+                "verdict": "HYPOTHESIS_RESET_ARCHIVED",
+                "capability_gain_proven": False,
+                "offline": False,
+                "usage_summary": fb_doc["usage_summary"],
+                "reason": reason_s,
+                "findings": extra_findings[:12],
+                "per_case_briefs": [],
+                "feedback_json_path": str(fb_json_p),
+                "feedback_md_path": str(fb_md_p),
+                "sandbox_feedback_md": sandbox_fb_md,
+                "sandbox_feedback_json": sandbox_fb_json,
+            },
+            idempotency_key=idem_key,
+        )
+
+    return {
+        "reset_ok": True,
+        "session_epoch": epoch_i,
+        "archived_desk_files": archived_desk_files,
+        "skipped_symlinks": skipped_symlinks,
+        "archive_dir": str(archive_dir) if archived_desk_files else None,
+        "feedback": fb_doc,
+        "feedback_json_path": str(fb_json_p),
+        "feedback_md_path": str(fb_md_p),
+        "sandbox_feedback_md": sandbox_fb_md,
+        "sandbox_feedback_json": sandbox_fb_json,
+        "emitted": emitted,
+    }
+
+
 __all__ = [
     "build_handoff_feedback",
     "collect_pass2_observations",
     "emit_gate_rejection_feedback",
+    "emit_gatekeeper_feedback",
     "emit_loop_event",
     "read_loop_events",
     "rebuild_loop_cursor",
     "register_frozen_snapshot",
+    "reset_research_workspace",
     "resolve_frozen_snapshot",
     "withdraw_frozen_snapshot",
 ]

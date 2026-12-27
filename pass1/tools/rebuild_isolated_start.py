@@ -43,6 +43,7 @@ from library.common import digest as native_digest, read_json, write_json
 from repair.scheduler import source_inputs
 from trajectory_harness.repair import admission
 from trajectory_harness.repair.files import artifact as publish_artifact, publish, read as read_strict
+from verifier.provider_auth import default_transport_for_provider, is_codex_subscription_provider  # noqa: E402
 from trajectory_harness.repair.protocol import authority
 from trajectory_harness.repair.service import RepairService
 from trajectory_harness.pi_tools.service import DomainTools
@@ -560,13 +561,15 @@ def bootstrap_isolated_output_run(
         or ((mach_doc.get('repair') or {}).get('budget') or {}).get('mode')
         or 'meter_only'
     )
-    raw_codex_auth = mach_doc.get('codex_auth_path') or '~/.codex/auth.json'
+    model_cfg_init = init['controller_policy']['model_config']
+    eff_provider = (model_cfg_init.get('provider') if isinstance(model_cfg_init, dict) else None) or 'openai-codex'
+    eff_transport = default_transport_for_provider(eff_provider, mach_doc.get('transport'))
     session_doc: dict[str, Any] = {
         'run_root': '.',
         'controller_lock_path': str(out / '.controller.lock'),
         'run_id': init['run_id'],
         'task_id': init['task_id'],
-        'model': init['controller_policy']['model_config'],
+        'model': model_cfg_init,
         'context': init['controller_policy']['context_config'],
         'frozen_controller_policy': init['controller_policy'],
         'budget_limits': init['budget_limits'],
@@ -574,10 +577,9 @@ def bootstrap_isolated_output_run(
         'controller_mode': init['controller_mode'],
         'rule_strategy': init.get('rule_strategy'),
         'tool_policy_digest': init['tool_policy_digest'],
-        'transport': str(mach_doc.get('transport') or 'sse'),
+        **({'transport': eff_transport} if eff_transport else {}),
         'network': copy.deepcopy(mach_doc.get('network') or {}),
         'domain': copy.deepcopy(mach_doc.get('domain') or {}),
-        'codex_auth_path': str(Path(str(raw_codex_auth)).expanduser()),
         'release': run_machine['release'],
         'ssh': {
             'host': compute_cfg.get('host', 'localhost'),
@@ -587,6 +589,15 @@ def bootstrap_isolated_output_run(
         },
         'goal': eff_goal,
     }
+    if is_codex_subscription_provider(eff_provider):
+        raw_codex_auth = mach_doc.get('codex_auth_path') or '~/.codex/auth.json'
+        session_doc['codex_auth_path'] = str(Path(str(raw_codex_auth)).expanduser())
+    if mach_doc.get('auth_path'):
+        session_doc['auth_path'] = str(Path(str(mach_doc['auth_path'])).expanduser())
+    if mach_doc.get('models_path'):
+        session_doc['models_path'] = str(Path(str(mach_doc['models_path'])).expanduser())
+    if mach_doc.get('base_url'):
+        session_doc['base_url'] = str(mach_doc['base_url'])
     if init.get('budget_account_id'):
         session_doc['budget_account_id'] = init['budget_account_id']
     if mach_doc.get('overview_frame_count') is not None:

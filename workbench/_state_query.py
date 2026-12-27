@@ -894,15 +894,26 @@ def query_intent(
     upstream_drift: dict[str, dict[str, float]] = {}
     raw_video_found = False
 
+    from harness.pass1_loader import resolve_hand_reference_provenance
+
+    hand_prov = resolve_hand_reference_provenance(scene=getattr(ctx, '_scene', None))
+    hand_3d_gt_available = bool(hand_prov['hand_3d_gt_available'])
+    video_source_label = (
+        'raw_video_reference'
+        if hand_3d_gt_available
+        else f"{hand_prov['provenance']}_hand"
+    )
+
     for hname in hand_names:
-        # Prefer explicit raw video hand tracks (aligned with verifier/native_eval roots_video anchor).
+        # Prefer explicit raw video hand tracks (aligned with verifier/native_eval roots_video anchor),
+        # while labeling monocular/RGB-D estimated hand tracks honestly rather than as optical mocap GT.
         v_raw = video_ref_map.get(hname)
         v_trk = (
-            sample_hand_reference_track(v_raw, hname, times, source_priority='raw_video_reference')
+            sample_hand_reference_track(v_raw, hname, times, source_priority=video_source_label)
             if v_raw is not None
             else (
                 sample_hand_reference_track(
-                    ctx._scene, hname, times, source_priority='raw_video_reference', prefer_video=True
+                    ctx._scene, hname, times, source_priority=video_source_label, prefer_video=True
                 )
                 if ctx._scene is not None
                 else None
@@ -991,8 +1002,10 @@ def query_intent(
         include_staged_reference=bool(include_staged_reference),
         anchor_source=top_anchor_source,
         anchor_sources=anchor_sources,
-        has_raw_video_track=bool(raw_video_found),
-        upstream_stage3_vs_raw_video=upstream_drift if upstream_drift else {'status': 'unmeasured'},
+        hand_reference_provenance=str(hand_prov['provenance']),
+        hand_3d_gt_available=hand_3d_gt_available,
+        has_raw_video_track=bool(raw_video_found and hand_3d_gt_available),
+        upstream_stage3_vs_raw_video=(upstream_drift if (upstream_drift and hand_3d_gt_available) else {'status': 'unmeasured'}),
         hand_tracks=hand_tracks,
         ref_track=ref_track,
     )

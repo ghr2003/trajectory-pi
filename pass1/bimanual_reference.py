@@ -559,6 +559,10 @@ def export_reference(*, model, data, document, products, model_path, mapping, ro
     binding = Binding(config['model'], output, meta, compiled_model=model)
     require(np.all(joints >= binding.limits('lower')) and np.all(joints <= binding.limits('upper')),
             'Reference commands exceed declared physical joint limits')
+    from harness.pass1_loader import resolve_hand_reference_provenance
+
+    hand_ref_prov = resolve_hand_reference_provenance(manifest=document)
+    config['hand_reference_provenance'] = hand_ref_prov['provenance']
     retarget_arrays = dict(
         timestamps=times,
         root_pose=roots,
@@ -569,6 +573,7 @@ def export_reference(*, model, data, document, products, model_path, mapping, ro
         contact_joint_gate=joint_gate,
         joint_names=np.array([name for side in sides for name in names[side]]),
         binding_identity=binding.identity,
+        hand_reference_provenance=np.array(hand_ref_prov['provenance']),
     )
     synced_export_meta = None
     raw_synced = products.get('synced_human_inputs')

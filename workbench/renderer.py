@@ -612,6 +612,11 @@ class PersistentRenderer:
 
         col_lowers = [c.strip().lower() for c in compare_columns]
         has_3_distinct_cols = ('rgb' in col_lowers) and ('staged' in col_lowers) and any(c in ('sim', 'candidate', 'actual') for c in col_lowers)
+        has_rgb_sim_cols = (
+            ('rgb' in col_lowers)
+            and any(c in ('sim', 'candidate', 'actual') for c in col_lowers)
+            and len(col_lowers) == len(set(col_lowers))
+        )
         tile_h = int(height) + TITLE_BAR_H
         sheet = Image.new('RGB', (len(compare_columns) * int(width), len(rows) * tile_h), (18, 20, 25))
         draw = ImageDraw.Draw(sheet)
@@ -1034,6 +1039,9 @@ class PersistentRenderer:
 
                 if has_3_distinct_cols:
                     if row_rgb_ok and row_staged_ok and row_sim_ok:
+                        sampled_times_s.append(round(t_s, 6))
+                elif has_rgb_sim_cols:
+                    if row_rgb_ok and row_sim_ok:
                         sampled_times_s.append(round(t_s, 6))
                 elif row_rgb_ok or row_staged_ok or row_sim_ok:
                     sampled_times_s.append(round(t_s, 6))

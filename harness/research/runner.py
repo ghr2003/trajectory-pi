@@ -1013,10 +1013,28 @@ def run_session_turn(
                     _kill_process_group(proc)
 
     # Persist full code + image bytes + RESULT_FULL.json BEFORE committing TRIALS.jsonl and clearing IN_FLIGHT!
+    def _collect_py_file_sha256s(wb_root_p: Path, desk_root_p: Path | None) -> dict[str, str]:
+        out_hashes: dict[str, str] = {}
+        wb_sub = wb_root_p / "workbench"
+        if wb_sub.is_dir() and not wb_sub.is_symlink():
+            for fp in sorted(wb_sub.rglob("*.py")):
+                if "__pycache__" in fp.parts or fp.is_symlink() or not fp.is_file():
+                    continue
+                rel = fp.relative_to(wb_root_p).as_posix()
+                out_hashes[f"W1/{rel}"] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        if desk_root_p is not None and desk_root_p.is_dir() and not desk_root_p.is_symlink():
+            for fp in sorted(desk_root_p.rglob("*.py")):
+                if "__pycache__" in fp.parts or fp.is_symlink() or not fp.is_file():
+                    continue
+                rel = fp.relative_to(desk_root_p).as_posix()
+                out_hashes[f"A1/{rel}"] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        return out_hashes
+
     with runner_timer.stage("persist_and_ledger_s"):
         img_refs = _persist_turn_artifacts(art_dir, code=code, result=res)
         post_wb_digest = _tree_content_digest(wb_p)
         post_desk_digest = _tree_content_digest(desk_p)
+        post_code_file_sha256s = _collect_py_file_sha256s(wb_p, desk_p)
         res_for_log = {k: (img_refs if k == "images" else v) for k, v in res.items()}
     if isinstance(res.get("stage_timing"), Mapping):
         runner_timer.set_child("worker", dict(res["stage_timing"]))
@@ -1047,6 +1065,7 @@ def run_session_turn(
         "post_workbench_tree_digest": post_wb_digest,
         "pre_desk_tree_digest": pre_desk_digest,
         "post_desk_tree_digest": post_desk_digest,
+        "post_code_file_sha256s": post_code_file_sha256s,
         "code_sha256": hashlib.sha256(str(code).encode("utf-8")).hexdigest(),
         "artifacts_dir": str(art_dir),
         "workbench_root": str(wb_p),

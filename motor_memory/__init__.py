@@ -87,6 +87,14 @@ class MotorMemoryConfig:
     max_queue_size: int = 32
     node_bin: str | None = None
     kinematic_mirror_map: Mapping[str, Any] | None = None
+    provider: str | None = None
+    model: str | None = None
+    thinking: str | None = None
+    auth_path: str | Path | None = None
+    models_path: str | Path | None = None
+    credential_path: str | Path | None = None
+    base_url: str | None = None
+    api: str | None = None
 
     def __post_init__(self) -> None:
         m = str(self.mode or 'off').strip().lower()
@@ -232,6 +240,14 @@ def install_motor_memory(
         node_bin=cfg.node_bin,
         review_fn=review_fn,
         kinematic_mirror_map=cfg.kinematic_mirror_map,
+        provider=cfg.provider,
+        model=cfg.model,
+        thinking=cfg.thinking,
+        auth_path=cfg.auth_path,
+        models_path=cfg.models_path,
+        credential_path=cfg.credential_path,
+        base_url=cfg.base_url,
+        api=cfg.api,
     )
 
     prefetch_worker: MotorMemoryPrefetchWorker | None = None

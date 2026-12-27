@@ -350,7 +350,7 @@ def _render_root(catalog: _HelpCatalog, caps: Mapping[str, Any]) -> str:
     lines = [
         f'WorkbenchContext ({mode_label})',
         '  Usage: print(ctx.help("<dir>/")) | print(ctx.help("<path>")) | print(ctx.help("<symbol>")) | print(ctx.help(search="<term>"))',
-        '  Attributes: model, data, meta, workspace, goal, math, kin',
+        '  Attributes: model, data, meta, workspace, goal, math, kin, diag',
         '  Core ops: base, from_dense, eval_native, load_batch, diagnose, snapshot_state, set_state, contact_frame, history, intent, show, watch',
         '  Directories:',
     ]

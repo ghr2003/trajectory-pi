@@ -41,7 +41,7 @@ from .native_eval import (
     resolve_candidate_dir_strict,
 )
 from .renderer import PersistentRenderer, ShowReceipt
-from .sandbox import MAX_CODE_CHARS, _FrozenProxyMeta, clone_readonly_model, execute_sandboxed, model_physics_fingerprint
+from .sandbox import MAX_CODE_CHARS, _FrozenProxyMeta, _SafeModuleProxy, clone_readonly_model, execute_sandboxed, model_physics_fingerprint
 from ._state_query import (
     _load_step_series_cached,
     build_default_dense,
@@ -260,7 +260,7 @@ class _CandidateRuntimeHook:
 class WorkbenchContext(metaclass=_FrozenProxyMeta):
     """Slim Pass-2 Workbench: 6 attrs (incl. ``ctx.kin``), ``ctx.math``, 12 core primitives, and ``ctx.help()``."""
 
-    math = kinematics_math
+    math = _SafeModuleProxy(kinematics_math)
 
     def __init__(
         self,
@@ -499,6 +499,8 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
             dt_s=self._static_meta.get('dt_s'),
         )
         self._kin = KinematicsWorkbenchAPI(self)
+        from ._preflight_diag import build_diag_namespace
+        self._diag = build_diag_namespace(self, clock_fn=time.perf_counter)
         from ._meta_cards import build_embodiment_card
         self._embodiment_card: dict[str, Any] = build_embodiment_card(self.model, self._kin.chains)
 
@@ -614,6 +616,11 @@ class WorkbenchContext(metaclass=_FrozenProxyMeta):
     def kin(self) -> KinematicsWorkbenchAPI:
         """White-box kinematics, contact-Jacobian, surface-alignment, and chain-fidelity API."""
         return self._kin
+
+    @property
+    def diag(self) -> Any:
+        """Read-only preflight clearance & clock-drift diagnostics (``screen_clearance``, ``diagnose_clock_drift``)."""
+        return self._diag
 
     @property
     def meta(self) -> MappingProxyType:

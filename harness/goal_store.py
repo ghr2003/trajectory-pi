@@ -220,7 +220,7 @@ def _normalize_show_columns(raw_cols: Any) -> list[str]:
         if not tok:
             continue
         low = tok.lower()
-        out.append("sim" if low in ("sim", "actual", "row") else low)
+        out.append("sim" if low in ("sim", "actual", "row", "candidate") else low)
     return out
 
 
@@ -241,26 +241,35 @@ def _show_times_aligned(times_s: Sequence[Any] | None, sampled_times_s: Sequence
 
 
 def _is_valid_3way_show_entry(ev: Mapping[str, Any]) -> bool:
+    """Validate candidate-bound visual compare evidence (3-way under 3D mocap GT; RGB-vs-Sim under weak visual prior)."""
     if not isinstance(ev, Mapping) or ev.get("superseded"):
         return False
     if ev.get("evidence_kind") not in ("show_compare_3way", "show_visual") and ev.get("source_trust") != "visual_hypothesis":
         return False
-    if ev.get("is_three_way_compare") is not True:
-        return False
-    if ev.get("is_three_way_complete") is not True:
-        return False
     if ev.get("missing_times_s"):
-        return False
-    cols = ev.get("columns") if ev.get("columns") is not None else ev.get("compare")
-    norm_cols = _normalize_show_columns(cols)
-    if len(norm_cols) < 3 or len(norm_cols) != len(set(norm_cols)):
-        return False
-    if not {"rgb", "staged", "sim"}.issubset(set(norm_cols)):
         return False
     step_rng = ev.get("native_step_range")
     if not isinstance(step_rng, (list, tuple)) or len(step_rng) != 2:
         return False
     if not _show_times_aligned(ev.get("times_s"), ev.get("sampled_times_s")):
+        return False
+    cols = ev.get("columns") if ev.get("columns") is not None else ev.get("compare")
+    norm_cols = _normalize_show_columns(cols)
+    if len(norm_cols) != len(set(norm_cols)):
+        return False
+    # Weak visual prior (monocular RGB / RGB-D without 3D hand GT): Stage-3 hand panel is noisy & omitted;
+    # strictly require complete Real RGB vs Candidate Sim comparison (optional 'top' / 'staged' allowed).
+    if ev.get("hand_3d_gt_available") is False:
+        if ev.get("is_rgb_sim_compare") is not True:
+            return False
+        if len(norm_cols) < 2 or not {"rgb", "sim"}.issubset(set(norm_cols)):
+            return False
+        return True
+    if ev.get("is_three_way_compare") is not True:
+        return False
+    if ev.get("is_three_way_complete") is not True:
+        return False
+    if len(norm_cols) < 3 or not {"rgb", "staged", "sim"}.issubset(set(norm_cols)):
         return False
     return True
 

@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from frontend.components import artifact, checked, read
-from frontend.run import participating_hands
+from pass1.frontend.contracts import participating_hands
 
 
 def run_inputs(run_dir):

@@ -435,6 +435,7 @@ def _probe_one_direction(
 
     q_extreme = float(d.qpos[qadr])
     reached = False
+    steps_executed = 0
     for _ in range(int(steps)):
         for qs, qe in pinned_q_slices:
             d.qpos[qs:qe] = q_work[qs:qe]
@@ -452,6 +453,7 @@ def _probe_one_direction(
         tau_cmd = tau_bias - tau_pass + float(direction) * float(drive_effort) - float(damping_gain) * qd_cur
         d.qfrc_applied[dof] = float(np.clip(tau_cmd, -float(effort_clip), float(effort_clip)))
         mujoco.mj_step(model, d)
+        steps_executed += 1
         for qs, qe in pinned_q_slices:
             d.qpos[qs:qe] = q_work[qs:qe]
         for vs, ve in pinned_v_slices:
@@ -481,6 +483,7 @@ def _probe_one_direction(
         "target_q": float(target_q),
         "achieved_q": float(q_extreme),
         "reached": bool(reached),
+        "steps": int(steps_executed),
         "blocking_contacts": top_blocks,
     }
 
@@ -528,6 +531,9 @@ def audit_passive_joint_mobility(
     dur_s = float(probe_duration_s)
     if not (math.isfinite(dur_s) and dur_s > 0.0):
         raise ValueError(f"probe_duration_s must be positive finite, got {probe_duration_s!r}")
+    min_cov = float(min_coverage_fraction)
+    if not (math.isfinite(min_cov) and 0.0 < min_cov <= 1.0):
+        raise ValueError(f"min_coverage_fraction must be in (0, 1], got {min_coverage_fraction!r}")
     steps = int(max_probe_steps) if max_probe_steps is not None else max(1, int(round(dur_s / dt)))
     eff_dur_s = steps * dt
 
@@ -640,10 +646,13 @@ def audit_passive_joint_mobility(
         "declared_range": [lo, hi],
         "achieved_range": [float(ach_lo), float(ach_hi)],
         "coverage_fraction": round(coverage, 4),
+        "raw_coverage_fraction": float(coverage),
+        "min_coverage_fraction": float(min_cov),
+        "steps": int(res_hi["steps"]) + int(res_lo["steps"]),
         "probe_effort": round(float(effort), 4),
         "low_sweep": res_lo,
         "high_sweep": res_hi,
-        "ok": bool(coverage >= float(min_coverage_fraction)),
+        "ok": bool(coverage >= min_cov),
     }
 
 

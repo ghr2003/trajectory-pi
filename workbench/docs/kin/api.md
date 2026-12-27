@@ -70,6 +70,11 @@ polished = ctx.kin.polish_trajectory(row, side, (t_pre, t_end))          # list[
 - `ctx.kin.transport_keyframe(keyframe, from_obj_pose, to_obj_pose) -> dict`
 - Preserves finger `ctrl` while applying the rigid object transform from `from_obj_pose` to `to_obj_pose` (each accepts 7D `xyz+wxyz`, `Pose`, or `{'pos_m', 'quat_wxyz'}`).
 
+## seed_surface_keyframe
+<!-- id: seed_surface_keyframe | symbols: ctx.kin.seed_surface_keyframe, seed_surface_keyframe | summary: Construct a c0-free surface-aligned hand keyframe from compiled chain FK, anchor point, and target direction. -->
+- `ctx.kin.seed_surface_keyframe(side, obj_id, obj_pose, anchor_world_m, approach_dir_world, *, tangent_dir_world=None, standoff_m=0.015, t_s=0.0, ctrl=None) -> dict`
+- Zero `c0` dependency: derives neutral `ctrl` from `ctx.model` (`qpos0`/`ctrlrange`), discovers the hand-local endpoint centroid and principal lateral axis via `hand_fk`, aligns them to `approach_dir_world` (and optional `tangent_dir_world`, else world-up-orthogonal), and places the endpoint centroid at `anchor_world_m - standoff_m * unit(approach_dir_world)`. Returned keyframe dict chains directly into `fit_contact_keyframe`, `apply_contact_preload`, `synthesize_contact_span(..., guide_source='geometry')`, `interpolate_hand_path`, and `compile_mechanism_drive(..., init_keyframe=...)`.
+
 ## fit_contact_keyframe
 <!-- id: fit_contact_keyframe | symbols: ctx.kin.fit_contact_keyframe, fit_contact_keyframe | summary: Bounded damped least-squares contact-keyframe IK with landmarks, signed gaps, material pins, and floor/chain barriers. -->
 - `ctx.kin.fit_contact_keyframe(side, obj_id, obj_pose, prior_key, *, goals=None, gaps=None, pins=None, init_key=None, clear_m=0.0015, digit_clear_m=None, floor_z_m=0.0, prior_scale=(0.015, 0.14, 0.24), local_sigma_m=None, goal_sigma_m=0.003, gap_sigma_m=0.0008, pin_sigma_m=0.00025, max_iters=12, snap_limits=True, limit_snap_tol_rad=1e-4, digit_scan_margin_m=0.006, step_limit_scale=0.65, max_step_fraction=0.8, conv_tol=3e-3) -> dict`
@@ -85,11 +90,6 @@ polished = ctx.kin.polish_trajectory(row, side, (t_pre, t_end))          # list[
 - `ctx.kin.roll_contact_keyframes(side, obj_id, obj_pose, start_key, target_prior, *, pin_geom_ids, steps=4, gap_m=0.0, **fit_kwargs) -> list[dict]`
 - `obj_pose` accepts `None` (reuses same-object `start_key['obj_pose']` or samples `start_key['t_s']`), 7D `xyz+wxyz`, `Pose`, or pose dict; `pin_geom_ids` accepts a 1D array or sequence of `chain_id`, unique `region_tag`, geom name, or integer `geom_id`. Updates witness pins per step so contacting links roll smoothly without sliding or jumping across the surface.
 
-## continue_moving_contact
-<!-- id: continue_moving_contact | symbols: ctx.kin.continue_moving_contact, continue_moving_contact | summary: Warm-started contact-keyframe continuation along a moving-object (t_s, obj_pose, goals) sequence. -->
-- `ctx.kin.continue_moving_contact(cand, side, obj_id, targets, *, history_weight=0.35, gap_m=0.0004, preload_n=1.0, **fit_kwargs) -> list[dict]`
-- Each target `(t_s, obj_pose, goals)` accepts `obj_pose=None` (samples `t_s`), 7D `xyz+wxyz`, `Pose`, or pose dict, and `goals` keys as `chain_id`, unique `region_tag`, geom name, or integer `geom_id`. Returns per-step `{'t_s', 'keyframe', 'unit_preload_delta_ctrl', 'actuator_ids'}` with SE(3)-transported warm starts.
-
 ## interpolate_hand_path
 <!-- id: interpolate_hand_path | symbols: ctx.kin.interpolate_hand_path, interpolate_hand_path | summary: PCHIP-interpolate ordered keyframes in object or world frame with Gaussian smoothing, C^2 ramps, and bound clamping. -->
 - `ctx.kin.interpolate_hand_path(cand, side, keyframes, *, obj_track=None, smooth_s=0.03, ramp_in_s=0.15, end_s=None, ramp_out_s=0.0) -> Candidate`
@@ -101,9 +101,14 @@ polished = ctx.kin.polish_trajectory(row, side, (t_pre, t_end))          # list[
 - Requires a materialized native `RolloutResult` covering `t_range`; returns `region` and `geom` `{mean_n, fraction, peak_n}`.
 
 ## review_rollout
-<!-- id: review_rollout | symbols: ctx.kin.review_rollout, review_rollout | summary: Raw-video rollout review reporting wrist error, wrist-frame posture_mm, loads, object pose/tilt, and earliest drift onset_backtrace. -->
+<!-- id: review_rollout | symbols: ctx.kin.review_rollout, review_rollout | summary: Raw-video rollout review reporting wrist error, posture_mm, reset_cost_mm, phase_review hotspots, loads, timing_diagnostics, and onset_backtrace. -->
 - `ctx.kin.review_rollout(row, side, t_range, *, obj_id=None, n_samples=61, include_trace=False, force_threshold_n=0.05, onset_fraction=1/3, pre_onset_window_s=0.05) -> dict`
-- Returns mean/peak/`peak_t_s` for `wrist_pos_mm`, `wrist_dz_mean_mm`, `wrist_rot_deg`, `joint_rms_deg`, wrist-frame-subtracted `posture_mm`, `tips_world_mm`, plus optional `obj_pos_mm`, `obj_rot_deg`, `obj_tilt_deg`, `chain_mean_load_n`, `load_span_s`, and `onset_backtrace` (`onset_t_s`, `peak_t_s`, `lead_s`, `onset_fraction`, `pre_onset_mean_load_n`, `post_onset_mean_load_n`).
+- Returns mean/peak/`peak_t_s` for `wrist_pos_mm`, `wrist_dz_mean_mm`, `wrist_rot_deg`, `joint_rms_deg`, wrist-frame-subtracted `posture_mm`, `tips_world_mm`, per-chain `chain_tip_review`, per-chain counterfactual `reset_cost_mm` (signed world endpoint error change in mm if raw local posture replaced execution at the executed base; positive = worse, rounded at review precision before peak/tie selection), phase-stratified `phase_review` (`pre_contact` / `contact` / `post_release` / `no_contact` with `worst_chain` and `reach_delta_mm`), `timing_diagnostics` (`contact_onset_s`, `contact_end_s`, `ref_obj_motion_onset_s`, `premature_contact_before_ref_motion`, and `passive_joints` milestone timing offsets), plus optional `obj_pos_mm`, `obj_rot_deg`, `obj_tilt_deg`, `chain_mean_load_n`, `load_span_s`, and `onset_backtrace`.
+
+## free_blend
+<!-- id: free_blend | symbols: ctx.kin.free_blend, free_blend | summary: Minimum-jerk blend toward raw video strictly on measured unloaded chains and non-shared actuator slots. -->
+- `ctx.kin.free_blend(row, side, *, alpha=1.0, chain_ids=None) -> Candidate`
+- Requires a complete materialized native `RolloutResult` (not early-stopped) and raw video tracks. Validates the sparse `contact_table` fail-closed and excludes any chain with recorded positive normal load (by geometry or side-local region) as well as any shared actuator slots across sides. Applies a symmetric minimum-jerk quintic pulse peaking at `alpha` in `[0, 1]` at midspan in actual seconds while keeping base pose, loaded chains, shared slots, and window-edge commands unchanged. Optional `chain_ids` narrows eligible chains on `side`.
 
 ## polish_trajectory
 <!-- id: polish_trajectory | symbols: ctx.kin.polish_trajectory, polish_trajectory | summary: Contact-pinned banded-Cholesky trajectory polish pulling toward raw video tracks from one shared solve. -->
@@ -116,9 +121,9 @@ polished = ctx.kin.polish_trajectory(row, side, (t_pre, t_end))          # list[
 - `gains` accepts a single float or 1D sequence of floats. Pass `relative_to=other_id` to trim `obj_id` relative to a second body. Refuses to apply ILC when object orientation error exceeds `max_error_deg` (default `90.0`).
 
 ## retime_hand_window
-<!-- id: retime_hand_window | symbols: ctx.kin.retime_hand_window, retime_hand_window | summary: Smooth 4-knot single-hand retiming (delay > 0 or advance < 0) with monotonic-clock guard. -->
-- `ctx.kin.retime_hand_window(cand, side, times_s, delay_s) -> Candidate`
-- `times_s=(on, full, fade, off)` with `on < full <= fade < off`; fails closed if the warped clock reverses.
+<!-- id: retime_hand_window | symbols: ctx.kin.retime_hand_window, retime_hand_window | summary: Smooth 4-knot single-hand retiming (delay > 0 or advance < 0) with analytical C1 monotone-dwell mode. -->
+- `ctx.kin.retime_hand_window(cand, side, times_s, delay_s, *, mode='auto', auto_expand_ramp=False) -> Candidate`
+- `times_s=(on, full, fade, off)` with `on < full <= fade < off`; `mode='auto'` uses C2 quintic when strictly monotone (`|delay_s| <= ramp / 1.875`) and switches to analytical C1 monotone dwell up to full ramp width (`|delay_s| <= ramp`). Pass `auto_expand_ramp=True` to safely expand into adjacent headroom when `|delay_s| > ramp`.
 
 ## swing_about_object
 <!-- id: swing_about_object | symbols: ctx.kin.swing_about_object, swing_about_object | summary: Smooth 4-knot world rotation about an object's reference center plus optional translation. -->
@@ -138,7 +143,7 @@ polished = ctx.kin.polish_trajectory(row, side, (t_pre, t_end))          # list[
 ## synthesize_contact_span
 <!-- id: synthesize_contact_span | symbols: ctx.kin.synthesize_contact_span, synthesize_contact_span | summary: Build collision-free entry, object-relative loaded carry, and exit Candidate(s) in one call. -->
 - `ctx.kin.synthesize_contact_span(cand, side, obj_id, t_span, keyframe, *, normal_forces=None, entry_s=0.30, exit_s=0.30, entry_lift_m=0.010, clear_m=0.005, digit_clear_m=0.0008, lead_s=0.12, smooth_s=0.030, guide_source='video', guide_alpha=1.0, transition_knots=5, ...) -> Candidate | list[Candidate]`
-- Shares clearance-projected entry/exit IK across a list of `normal_forces` preload dicts so one call produces a ready-to-evaluate parallel `ctx.eval_native(cands)` batch.
+- Shares clearance-projected entry/exit IK across a list of `normal_forces` preload dicts so one call produces a ready-to-evaluate parallel `ctx.eval_native(cands)` batch. Pass `guide_source='geometry'` when `c0`/video tracks have large drift to synthesize monotone geometric entry/exit transitions directly from `keyframe` without pulling toward `video` or `cand`.
 
 ## discover_contact_spans
 <!-- id: discover_contact_spans | symbols: ctx.kin.discover_contact_spans, discover_contact_spans | summary: Discover contiguous contract spans, matching contact pads, bimanual partners, and physics-derived force estimates. -->
@@ -206,7 +211,8 @@ polished = ctx.kin.polish_trajectory(row, side, (t_pre, t_end))          # list[
 
 ## compile_mechanism_drive
 <!-- id: compile_mechanism_drive | symbols: ctx.kin.compile_mechanism_drive, compile_mechanism_drive | summary: Optional multi-knot 1-DoF drive helper sharing contact IK across force_scales (prefer mechanism_demand_profile + body_local_surface_frame + incremental edits when fine-tuning contact faces or dead-center transitions). -->
-- `ctx.kin.compile_mechanism_drive(cand=None, *, joint_or_part, drive_side, t_span, hold_side=None, force_scales=(1.0,), assist_mode='brake', n_knots=5, return_report=False, ...) -> Candidate | list[Candidate] | dict`
+- `ctx.kin.compile_mechanism_drive(cand=None, *, joint_or_part, drive_side, t_span, hold_side=None, force_scales=(1.0,), assist_mode='brake', n_knots=5, init_keyframe=None, hold_init_keyframe=None, prior_scale=None, return_report=False, ...) -> Candidate | list[Candidate] | dict`
+- Pass `init_keyframe` (and optional `hold_init_keyframe` / `prior_scale`) to auto-select contacts and rigidly transport geometric priors across knots instead of sampling drifted `c0`.
 
 ## support_balance
 <!-- id: support_balance | symbols: ctx.kin.support_balance, support_balance | summary: Quasistatic planar support normal load, sliding friction margin, and overturning moment audit. -->

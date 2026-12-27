@@ -26,18 +26,25 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import linprog
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from core.frozen.phase_interactions import AIRBORNE_ROLES, REHEARSAL_SUPPORT_UPWARD_Z_MIN
+from core.frozen.phase_interactions import (
+    AIRBORNE_ROLES,
+    REGIONS as SEMANTIC_REGIONS,
+    REHEARSAL_SUPPORT_UPWARD_Z_MIN,
+)
 
 
 GRAVITY_M_S2 = 9.81
 STANDARD_GRAVITY_M_S2 = GRAVITY_M_S2
+# SSOT vertical support-contact clearances shared across Stage-F gravity audit & Stage-3 support_graph/mocap_frontend
+DEFAULT_SUPPORT_CLEARANCE_M = 0.015
+DEFAULT_INITIAL_SUPPORT_CLEARANCE_M = 0.025
 # Same step-speed stillness thresholds already established in mocap_frontend._split_airborne_stationary_spans
 _REL_STILL_LIN_SPEED_M_S = 0.02
 _REL_STILL_ROT_SPEED_RAD_S = 0.25
@@ -1171,16 +1178,46 @@ def _compute_relative_support_gates(
                             hand_allowed[t_fwd, oi, oj] = True
                             t_fwd += 1
                 else:
-                    if r1 > r0:
-                        if not bool(np.all(step_still[r0:r1])):
-                            continue
-                        p_seg = p_rel[r0 : r1 + 1]
-                        R_seg = R_rel[r0 : r1 + 1]
-                        pos_disp = float(np.linalg.norm(p_seg - p_seg[0], axis=-1).max())
-                        rot_disp = float(Rotation.from_matrix(R_seg @ R_seg[0].T).magnitude().max())
-                        if pos_disp > stationary_pos_m or rot_disp > stationary_rot_rad:
-                            continue
-                    hand_allowed[r0 : r1 + 1, oi, oj] = True
+                    # Clip-boundary contact run where hand is active throughout: mirror the exact
+                    # frame-by-frame stillness walk of the hand-free branch from any clip boundary
+                    # where the object is genuinely stationary relative to its supporter, so a single
+                    # lift-off step (f=11->12) or touchdown step never wipes out a stationary resting
+                    # prefix/suffix, while wiping/sliding from t=0 (step_still[0]==False) or through
+                    # clip end (step_still[r1-1]==False) remains strictly rejected.
+                    if r0 == 0:
+                        if r1 == 0:
+                            hand_allowed[0, oi, oj] = True
+                        elif bool(step_still[0]):
+                            anchor_p = p_rel[0]
+                            anchor_R_T = R_rel[0].T
+                            hand_allowed[0, oi, oj] = True
+                            t_fwd = 1
+                            while t_fwd <= r1:
+                                if not bool(step_still[t_fwd - 1]):
+                                    break
+                                dp = float(np.linalg.norm(p_rel[t_fwd] - anchor_p))
+                                dr = float(Rotation.from_matrix(R_rel[t_fwd] @ anchor_R_T).magnitude())
+                                if dp > stationary_pos_m or dr > stationary_rot_rad:
+                                    break
+                                hand_allowed[t_fwd, oi, oj] = True
+                                t_fwd += 1
+                    if r1 == n_frames - 1:
+                        if r0 == r1:
+                            hand_allowed[r1, oi, oj] = True
+                        elif bool(step_still[r1 - 1]):
+                            anchor_p = p_rel[r1]
+                            anchor_R_T = R_rel[r1].T
+                            hand_allowed[r1, oi, oj] = True
+                            t_back = r1 - 1
+                            while t_back >= r0:
+                                if not bool(step_still[t_back]):
+                                    break
+                                dp = float(np.linalg.norm(p_rel[t_back] - anchor_p))
+                                dr = float(Rotation.from_matrix(R_rel[t_back] @ anchor_R_T).magnitude())
+                                if dp > stationary_pos_m or dr > stationary_rot_rad:
+                                    break
+                                hand_allowed[t_back, oi, oj] = True
+                                t_back -= 1
 
     return hand_allowed, carrier_allowed
 
@@ -1191,8 +1228,8 @@ def precompute_support_geometry(
     object_poses: np.ndarray,
     verts_sub: Mapping[str, np.ndarray],
     surface_indices: Mapping[str, Mapping[str, Any]],
-    support_clearance_m: float = 0.015,
-    initial_support_clearance_m: float = 0.025,
+    support_clearance_m: float = DEFAULT_SUPPORT_CLEARANCE_M,
+    initial_support_clearance_m: float = DEFAULT_INITIAL_SUPPORT_CLEARANCE_M,
     upward_z_min: float = float(REHEARSAL_SUPPORT_UPWARD_Z_MIN),
     max_queries_per_pair: int = 128,
 ) -> dict[str, Any]:
@@ -1589,8 +1626,8 @@ def infer_support_graph(
     worktop_id: str,
     timestamps: np.ndarray | None = None,
     reviewed_support_by_frame: Mapping[str, Sequence[str | None]] | None = None,
-    support_clearance_m: float = 0.015,
-    initial_support_clearance_m: float = 0.025,
+    support_clearance_m: float = DEFAULT_SUPPORT_CLEARANCE_M,
+    initial_support_clearance_m: float = DEFAULT_INITIAL_SUPPORT_CLEARANCE_M,
     stationary_pos_m: float = 0.009,
     stationary_rot_rad: float = 0.14,
     upward_z_min: float = float(REHEARSAL_SUPPORT_UPWARD_Z_MIN),
@@ -2181,6 +2218,348 @@ def _chebyshev_line_fit_residual(tau: np.ndarray, y: np.ndarray) -> float:
     return float(np.max(np.abs(y - (coef[1] + coef[0] * u))))
 
 
+def evaluate_ballistic_phase_residual(
+    *,
+    seg_poses: np.ndarray,
+    seg_timestamps: np.ndarray,
+    com_local: np.ndarray,
+    gravity_m_s2: float = GRAVITY_M_S2,
+) -> tuple[float, float, float, float]:
+    """Compute exact Newtonian free-fall minimax residual for a candidate ballistic segment.
+
+    Under pure zero-contact free-fall (``z_CoM''(t) = -g``), the gravity-compensated vertical CoM curve
+    ``y_i = z_CoM(t_i) + 0.5 * g * (t_i - t_s)^2`` is strictly affine in ``t_i``.
+    Returns ``(minimax_resid_m, duration_s, obs_dz_m, freefall_min_dz_m)``.
+    """
+    ts = np.asarray(seg_timestamps, dtype=np.float64).reshape(-1)
+    if len(ts) < 3:
+        return 0.0, 0.0, 0.0, 0.0
+    dt_s = float(ts[-1] - ts[0])
+    if dt_s <= 1e-6:
+        return 0.0, dt_s, 0.0, 0.0
+    com = np.asarray(com_local, dtype=np.float64).reshape(3)
+    z_com = np.einsum("tij,j->ti", seg_poses[:, :3, :3], com)[:, 2] + seg_poses[:, 2, 3]
+    tau = ts - ts[0]
+    y_comp = z_com + 0.5 * float(gravity_m_s2) * (tau * tau)
+    minimax_resid = _chebyshev_line_fit_residual(tau, y_comp)
+    obs_dz = float(np.max(z_com) - np.min(z_com))
+    freefall_min_dz = 0.125 * float(gravity_m_s2) * dt_s * dt_s
+    return float(minimax_resid), dt_s, obs_dz, freefall_min_dz
+
+
+def _is_segment_stationary(
+    seg_poses: np.ndarray,
+    *,
+    stationary_pos_m: float,
+    stationary_rot_rad: float,
+    child_entries: Sequence[tuple[Mapping[str, Any], Any]] = (),
+    s: int = 0,
+    e: int = 0,
+) -> bool:
+    pos_disp = float(np.linalg.norm(seg_poses[:, :3, 3] - seg_poses[0, :3, 3], axis=-1).max())
+    rel_rot = seg_poses[:, :3, :3] @ seg_poses[0, :3, :3].T
+    rot_disp = float(Rotation.from_matrix(rel_rot).magnitude().max())
+    is_stat = bool(pos_disp <= stationary_pos_m and rot_disp <= stationary_rot_rad)
+    if is_stat and child_entries:
+        try:
+            from pass1.frontend.articulated_mocap import child_motion_breaks_stationarity
+        except ImportError:
+            from frontend.articulated_mocap import child_motion_breaks_stationarity
+
+        if child_motion_breaks_stationarity(
+            [ch for ch, _ in child_entries],
+            s,
+            e,
+            stationary_pos_m=float(stationary_pos_m),
+            stationary_rot_rad=float(stationary_rot_rad),
+        ):
+            is_stat = False
+    return is_stat
+
+
+def _grounded_entities_at_frame(
+    entity_phases: Mapping[str, Mapping[str, Any]],
+    *,
+    static_ids: set[str],
+    frame_idx: int,
+) -> set[str]:
+    """Return all entities transitively grounded to ``static_ids`` at ``frame_idx`` in post-merge phases."""
+    sup_at_frame: dict[str, list[str]] = {}
+    for eid, row in entity_phases.items():
+        if eid in static_ids:
+            continue
+        phases = row.get("phases", ())
+        chosen = None
+        for idx, ph in enumerate(phases):
+            s_i, e_i = int(ph["source_frames"][0]), int(ph["source_frames"][1])
+            if s_i <= frame_idx < e_i or (idx == len(phases) - 1 and frame_idx == e_i):
+                chosen = ph
+                break
+        if chosen is not None and not chosen.get("ballistic"):
+            sup_at_frame[eid] = [str(t) for t in (chosen.get("support_entities") or ())]
+        else:
+            sup_at_frame[eid] = []
+    grounded = set(static_ids)
+    changed = True
+    while changed:
+        changed = False
+        for eid, sups in sup_at_frame.items():
+            if eid in grounded:
+                continue
+            if sups and all(t in grounded for t in sups):
+                grounded.add(eid)
+                changed = True
+    return grounded
+
+
+def repair_unphysical_ballistic_phases(
+    *,
+    entity_phases: dict[str, dict[str, Any]],
+    object_ids: Sequence[str],
+    object_poses: np.ndarray,
+    timestamps: np.ndarray,
+    hand_sides: Sequence[str],
+    hand_keypoints_21: np.ndarray,
+    surface_indices: Mapping[str, Mapping[str, Any]],
+    query_closest_to_surface: Callable[[np.ndarray, Mapping[str, Any]], tuple[float, np.ndarray | None]],
+    com_local_by_object: Mapping[str, np.ndarray],
+    geom_min_dist: Mapping[str, Mapping[str, np.ndarray]],
+    unmeasured_mask: np.ndarray,
+    static_ids: set[str],
+    initial_support_clearance_m: float,
+    stationary_pos_m: float,
+    stationary_rot_rad: float,
+    support_geom: Mapping[str, Any] | None = None,
+    child_surface_indices: Mapping[str, Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]] | None = None,
+    gravity_m_s2: float = GRAVITY_M_S2,
+) -> int:
+    """Repair Newton-violating ``ballistic=True`` phases on unmeasured (e.g. monocular RGB/RGB-D) tracks.
+
+    Strictly preserves genuine Newtonian free-fall (``minimax_resid <= stationary_pos_m``) and never alters
+    objects with any tactile-measured hand contact. Uses ONLY declared tolerances (``stationary_pos_m``,
+    ``stationary_rot_rad``, ``initial_support_clearance_m``) and ``GRAVITY_M_S2`` (zero arbitrary constants):
+      1. Grounded-support repair (fixed-point, acyclic by construction): if a transitively grounded support
+         entity maintains upward-support clearance ``<= initial_support_clearance_m`` across the phase
+         (median ``<= clearance``, plus ``d_s <= clearance`` when ``s == 0`` and ``d_e <= clearance`` when
+         non-stationary, ranked by median distance), assign ``support_entities=[best_sup]``, ``ballistic=False``,
+         ``hand_interactions=[]``.
+      2. Airborne unmeasured hand-hold repair: otherwise assign the closest finite hand over ``[s, e]`` with
+         union role ``regrasp`` over canonical regions so frozen ``phase_interactions`` enforces genuine
+         hand support without fabricating brittle single-finger opposition from drifted monocular depth.
+    """
+    idx_by_oid = {str(oid): i for i, oid in enumerate(object_ids)}
+    ts = np.asarray(timestamps, dtype=np.float64).reshape(-1)
+    unm = np.asarray(unmeasured_mask, dtype=bool)
+    n_hands = len(hand_sides)
+    repaired = 0
+    extended_pair_dist_cache: dict[tuple[int, int, int], float] = {}
+
+    def _pair_dist_at_clearance(oi: int, oj: int, ti: int, base_d: float) -> float:
+        if math.isfinite(base_d) or support_geom is None:
+            return base_d
+        key = (oi, oj, ti)
+        if key in extended_pair_dist_cache:
+            return extended_pair_dist_cache[key]
+        tol = float(initial_support_clearance_m)
+        aabb_min = support_geom["aabb_min"]
+        aabb_max = support_geom["aabb_max"]
+        ov_x = min(float(aabb_max[ti, oi, 0]), float(aabb_max[ti, oj, 0])) - max(
+            float(aabb_min[ti, oi, 0]), float(aabb_min[ti, oj, 0])
+        )
+        ov_y = min(float(aabb_max[ti, oi, 1]), float(aabb_max[ti, oj, 1])) - max(
+            float(aabb_min[ti, oi, 1]), float(aabb_min[ti, oj, 1])
+        )
+        if (
+            ov_x <= _MIN_HORIZONTAL_OVERLAP_M
+            or ov_y <= _MIN_HORIZONTAL_OVERLAP_M
+            or float(aabb_min[ti, oi, 2]) > float(aabb_max[ti, oj, 2]) + tol
+            or float(aabb_max[ti, oi, 2]) < float(aabb_min[ti, oj, 2]) - tol
+        ):
+            extended_pair_dist_cache[key] = float("inf")
+            return float("inf")
+        meshes = support_geom["meshes"]
+        world_verts = support_geom["world_verts"]
+        world_coms = support_geom["world_coms"]
+        ok_c, d_m = _has_upward_support_contact(
+            verts_a_world=world_verts[ti][oi],
+            com_a_world=world_coms[ti, oi],
+            pose_a=object_poses[ti, oi],
+            mesh_a=meshes[oi],
+            aabb_a_min=aabb_min[ti, oi],
+            aabb_a_max=aabb_max[ti, oi],
+            verts_b_world=world_verts[ti][oj],
+            com_b_world=world_coms[ti, oj],
+            pose_b=object_poses[ti, oj],
+            mesh_b=meshes[oj],
+            aabb_b_min=aabb_min[ti, oj],
+            aabb_b_max=aabb_max[ti, oj],
+            tol_m=tol,
+            upward_z_min=float(REHEARSAL_SUPPORT_UPWARD_Z_MIN),
+        )
+        val = float(d_m) if ok_c else float("inf")
+        extended_pair_dist_cache[key] = val
+        return val
+
+    def _collect_violations(*, include_sandwiched_zero_hand: bool = False) -> list[tuple[str, int, int, int, bool, set[str] | None]]:
+        out: list[tuple[str, int, int, int, bool, set[str] | None]] = []
+        for oid in object_ids:
+            oi = idx_by_oid[str(oid)]
+            if n_hands > 0 and not bool(np.all(unm[:, oi])):
+                continue
+            phases = entity_phases.get(str(oid), {}).get("phases", ())
+            com_local = com_local_by_object[str(oid)]
+            children = (child_surface_indices or {}).get(str(oid), ())
+            for p_idx, ph in enumerate(phases):
+                if not ph.get("ballistic"):
+                    continue
+                s, e = int(ph["source_frames"][0]), int(ph["source_frames"][1])
+                seg_poses = object_poses[s : e + 1, oi]
+                minimax_resid, _, _, _ = evaluate_ballistic_phase_residual(
+                    seg_poses=seg_poses,
+                    seg_timestamps=ts[s : e + 1],
+                    com_local=com_local,
+                    gravity_m_s2=gravity_m_s2,
+                )
+                allowed_sups: set[str] | None = None
+                if minimax_resid <= float(stationary_pos_m):
+                    # Newton's 1st Law: an unheld object resting on a support S cannot spontaneously
+                    # launch into zero-contact free-fall and land back on S without any preceding hand
+                    # contact. Catch short clearance-threshold flickers strictly in Pass 1 (restricted to
+                    # shared support S within initial_support_clearance_m), never in Pass 2 hand assignment.
+                    if not include_sandwiched_zero_hand or not (0 < p_idx < len(phases) - 1):
+                        continue
+                    prev_ph = phases[p_idx - 1]
+                    next_ph = phases[p_idx + 1]
+                    if prev_ph.get("hand_interactions"):
+                        continue
+                    shared_sups = {str(x) for x in (prev_ph.get("support_entities") or ())} & {
+                        str(x) for x in (next_ph.get("support_entities") or ())
+                    }
+                    if not shared_sups:
+                        continue
+                    allowed_sups = shared_sups
+                is_stat = _is_segment_stationary(
+                    seg_poses,
+                    stationary_pos_m=float(stationary_pos_m),
+                    stationary_rot_rad=float(stationary_rot_rad),
+                    child_entries=children,
+                    s=s,
+                    e=e,
+                )
+                out.append((str(oid), p_idx, s, e, is_stat, allowed_sups))
+        return out
+
+    # Pass 1 (fixed-point): repair phases resting on/starting on an acyclic grounded support surface.
+    progressed = True
+    while progressed:
+        progressed = False
+        for oid, p_idx, s, e, is_stat, allowed_sups in _collect_violations(include_sandwiched_zero_hand=True):
+            grounded = _grounded_entities_at_frame(entity_phases, static_ids=static_ids, frame_idx=s)
+            dmap = geom_min_dist.get(oid, {})
+            best_sup: str | None = None
+            best_key: tuple[float, str] | None = None
+            oi = idx_by_oid[oid]
+            for cand_sup, d_arr in dmap.items():
+                if str(cand_sup) == oid or str(cand_sup) not in grounded:
+                    continue
+                if allowed_sups is not None and str(cand_sup) not in allowed_sups:
+                    continue
+                if str(cand_sup) in idx_by_oid and support_geom is not None:
+                    oj = idx_by_oid[str(cand_sup)]
+                    seg_d = np.array(
+                        [_pair_dist_at_clearance(oi, oj, ti, float(d_arr[ti])) for ti in range(s, e + 1)],
+                        dtype=np.float64,
+                    )
+                else:
+                    seg_d = np.asarray(d_arr[s : e + 1], dtype=np.float64)
+                d_s = float(seg_d[0])
+                d_e = float(seg_d[-1])
+                med_d = float(np.median(seg_d))
+                if not (math.isfinite(med_d) and med_d <= float(initial_support_clearance_m)):
+                    continue
+                if s == 0 and not (math.isfinite(d_s) and d_s <= float(initial_support_clearance_m)):
+                    continue
+                if not is_stat and not (math.isfinite(d_e) and d_e <= float(initial_support_clearance_m)):
+                    continue
+                key = (round(med_d, 9), str(cand_sup))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_sup = str(cand_sup)
+            if best_sup is not None:
+                ph = entity_phases[oid]["phases"][p_idx]
+                ph["support_entities"] = [best_sup]
+                ph["ballistic"] = False
+                ph["stationary"] = bool(is_stat)
+                ph["hand_interactions"] = []
+                repaired += 1
+                progressed = True
+
+    # Pass 2: remaining Newton-violating ballistic phases are genuinely airborne -> assign closest hand union hold.
+    if n_hands > 0:
+        for oid, p_idx, s, e, is_stat, _allowed_sups in _collect_violations(include_sandwiched_zero_hand=False):
+            oi = idx_by_oid[oid]
+            sidx = surface_indices[oid]
+            children = (child_surface_indices or {}).get(oid, ())
+            best_hi: int | None = None
+            best_key: tuple[float, str] | None = None
+            for hi in range(n_hands):
+                frame_dists: list[float] = []
+                for ti in range(s, e + 1):
+                    kp_ti = hand_keypoints_21[ti, hi]
+                    if not bool(np.all(np.isfinite(kp_ti))):
+                        continue
+                    R = object_poses[ti, oi, :3, :3]
+                    t_vec = object_poses[ti, oi, :3, 3]
+                    d_ti, _ = query_closest_to_surface((kp_ti - t_vec[None, :]) @ R, sidx)
+                    for ch, c_sidx in children:
+                        c_pose = ch["poses"][ti]
+                        d_c, _ = query_closest_to_surface((kp_ti - c_pose[:3, 3][None, :]) @ c_pose[:3, :3], c_sidx)
+                        if d_c < d_ti:
+                            d_ti = d_c
+                    if math.isfinite(float(d_ti)):
+                        frame_dists.append(float(d_ti))
+                if not frame_dists:
+                    continue
+                med_d = float(np.median(frame_dists))
+                key = (round(med_d, 9), str(hand_sides[hi]))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_hi = hi
+            if best_hi is not None:
+                ph = entity_phases[oid]["phases"][p_idx]
+                ph["support_entities"] = []
+                ph["ballistic"] = False
+                ph["stationary"] = bool(is_stat)
+                ph["hand_interactions"] = [
+                    {
+                        "hand": str(hand_sides[best_hi]),
+                        "role": "regrasp",
+                        "load_groups": [[str(r)] for r in SEMANTIC_REGIONS],
+                    }
+                ]
+                repaired += 1
+
+    # Re-compact adjacent phases that became semantically identical after repair.
+    if repaired > 0:
+        for oid in object_ids:
+            phases = entity_phases.get(str(oid), {}).get("phases", ())
+            compacted: list[dict[str, Any]] = []
+            for ph in phases:
+                if compacted:
+                    prev = compacted[-1]
+                    if (
+                        prev["support_entities"] == ph["support_entities"]
+                        and prev["stationary"] == ph["stationary"]
+                        and prev["ballistic"] == ph["ballistic"]
+                        and prev["hand_interactions"] == ph["hand_interactions"]
+                    ):
+                        prev["source_frames"][1] = ph["source_frames"][1]
+                        continue
+                compacted.append(ph)
+            entity_phases[str(oid)]["phases"] = compacted
+    return repaired
+
+
 def audit_ballistic_phases_first_principles(
     *,
     entity_phases: Mapping[str, Mapping[str, Any]],
@@ -2225,21 +2604,16 @@ def audit_ballistic_phases_first_principles(
             if not ph.get("ballistic"):
                 continue
             s, e = int(ph["source_frames"][0]), int(ph["source_frames"][1])
-            if e - s + 1 < 3:
-                continue
-            dt_s = float(ts[e] - ts[s])
-            if dt_s <= 1e-6:
-                continue
             seg_poses = object_poses[s : e + 1, oi]
-            z_com = np.einsum("tij,j->ti", seg_poses[:, :3, :3], com_local)[:, 2] + seg_poses[:, 2, 3]
-            tau = ts[s : e + 1] - ts[s]
-            y_comp = z_com + 0.5 * float(gravity_m_s2) * (tau * tau)
-            minimax_resid = _chebyshev_line_fit_residual(tau, y_comp)
+            minimax_resid, dt_s, obs_dz, freefall_min_dz = evaluate_ballistic_phase_residual(
+                seg_poses=seg_poses,
+                seg_timestamps=ts[s : e + 1],
+                com_local=com_local,
+                gravity_m_s2=gravity_m_s2,
+            )
             if minimax_resid <= float(stationary_pos_m):
                 continue
 
-            obs_dz = float(np.max(z_com) - np.min(z_com))
-            freefall_min_dz = 0.125 * float(gravity_m_s2) * dt_s * dt_s
             nearest_ent: str | None = None
             nearest_med: float | None = None
             if geom_min_dist and oid in geom_min_dist:
@@ -2268,8 +2642,10 @@ __all__ = [
     "_closest_point_on_triangles",
     "audit_ballistic_phases_first_principles",
     "compute_passive_env_support_mask",
+    "evaluate_ballistic_phase_residual",
     "infer_support_graph",
     "precompute_support_geometry",
+    "repair_unphysical_ballistic_phases",
     "resolve_opening_initial_supports",
     "topological_calibration_order",
     "validate_initial_support_targets_dag",

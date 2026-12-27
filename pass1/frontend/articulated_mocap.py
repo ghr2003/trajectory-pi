@@ -27,8 +27,10 @@ import numpy as np
 from pass1.scene_adapter.mechanism_fit import (
     build_part_spec_from_fit,
     classify_and_fit_mechanism,
+    project_fit_q_ref_to_full_timeline,
 )
 from pass1.scene_adapter.parts import validate_parts
+from pass1.scene_adapter.track_observability import inclusive_ranges_to_mask
 
 
 def _sha256_file(path: Path) -> str:
@@ -265,6 +267,8 @@ def fold_articulated_mocap_objects(
             continue
 
         # Fit 1-DoF mechanism from world-shifted poses (relative SE(3) is invariant to rigid world shift).
+        # Honor SSOT fit_observable_frame_ranges when certified by Layer-A observability audit so
+        # discovery and folding ALWAYS fit on the exact same observable frame domain.
         fit_kwargs: dict[str, Any] = {}
         if decl.get("min_hinge_rad") is not None:
             fit_kwargs["min_hinge_rad"] = _finite_pos(decl["min_hinge_rad"], f"{child_id}.min_hinge_rad")
@@ -274,7 +278,18 @@ def fold_articulated_mocap_objects(
             fit_kwargs["consensus_angle_rad"] = _finite_pos(
                 decl["consensus_angle_rad"], f"{child_id}.consensus_angle_rad"
             )
-        fit_res = classify_and_fit_mechanism(p_poses, c_poses, **fit_kwargs)
+        obs_ranges = decl.get("fit_observable_frame_ranges")
+        if obs_ranges is not None:
+            obs_mask = inclusive_ranges_to_mask(obs_ranges, n_frames)
+            obs_idx = np.flatnonzero(obs_mask)
+            if len(obs_idx) < 3:
+                raise ValueError(
+                    f"Insufficient fit_observable_frame_ranges ({len(obs_idx)} frames) for {parent_id} -> {child_id}"
+                )
+            fit_res = classify_and_fit_mechanism(p_poses[obs_idx], c_poses[obs_idx], **fit_kwargs)
+        else:
+            obs_idx = None
+            fit_res = classify_and_fit_mechanism(p_poses, c_poses, **fit_kwargs)
         if fit_res.get("status") != "fitted":
             raise ValueError(
                 f"Failed to fit 1-DoF articulated mechanism for {parent_id} -> {child_id}: {fit_res.get('errors')}"
@@ -285,7 +300,10 @@ def fold_articulated_mocap_objects(
                 f"Declared joint_type={expected_jtype!r} for {parent_id}->{child_id} "
                 f"disagrees with geometric fit {fit['joint_type']!r}"
             )
-        q_ref = np.asarray(fit["q_ref"], dtype=np.float64)
+        if obs_idx is not None:
+            q_ref = project_fit_q_ref_to_full_timeline(n_frames, obs_idx, np.asarray(fit["q_ref"], dtype=np.float64))
+        else:
+            q_ref = np.asarray(fit["q_ref"], dtype=np.float64)
         if q_ref.shape != (n_frames,) or not np.isfinite(q_ref).all():
             raise ValueError(f"Invalid fitted q_ref shape/finiteness for {parent_id}->{child_id}")
 
@@ -353,6 +371,7 @@ def fold_articulated_mocap_objects(
                 "exclude_parent_collision": bool(part_spec["mechanism"]["exclude_parent_collision"]),
                 "passive_dynamics_calibration": part_spec["mechanism"].get("passive_dynamics_calibration", "unmeasured"),
                 "fit_report": dict(fit["fit_report"]),
+                **({"fit_observable_frame_ranges": list(obs_ranges)} if obs_ranges is not None else {}),
                 "child_mesh": {"path": str(child_mesh_path), "sha256": child_mesh_sha},
             }
         )

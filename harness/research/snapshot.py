@@ -44,6 +44,8 @@ ALLOWED_WORKBENCH_FILES: frozenset[str] = frozenset({
     "workbench/_kin_articulated_inspect.py",
     "workbench/_kin_axial_gait.py",
     "workbench/_kin_polish.py",
+    "workbench/_kin_posture_free.py",
+    "workbench/_kin_surface_seed.py",
     "workbench/_kin_ilc.py",
     "workbench/kin_api.py",
     "workbench/kinematics_math.py",
@@ -1581,7 +1583,7 @@ def freeze_research_output(
                     "--result-fd",
                     str(w_fd),
                 ]
-                if has_py_smoke_targets:
+                if has_py_smoke_targets or frozen_w1_dir.is_dir():
                     smoke_cmd.extend(["--workbench-root", str(frozen_w1_dir)])
                 if lab_root is not None:
                     smoke_cmd.extend(["--lab-root", str(lab_root)])
@@ -1724,6 +1726,20 @@ def freeze_research_output(
         if not prior_audit_res.get("ok"):
             for v in prior_audit_res.get("violations") or ("prior_audit_failed",):
                 violations.append(f"prior_audit:{v}")
+
+    # V3.2: Unconditional fail-closed semantic-free physical-fingerprint skills & smuggling audit
+    skills_audit_res: dict[str, Any] | None = None
+    if frozen_a1_dir.is_dir():
+        from .skill_audit import audit_skills_bundle
+
+        skills_audit_res = audit_skills_bundle(
+            frozen_a1_dir,
+            w1_dir=frozen_w1_dir if frozen_w1_dir.is_dir() else None,
+            forbidden_case_tokens=forbidden_case_tokens,
+        )
+        if not skills_audit_res.get("ok"):
+            for v in skills_audit_res.get("violations") or ("skills_audit_failed",):
+                violations.append(f"skills_audit:{v}")
 
     # Track 1: Isolate dev_candidate controls completely from frozen_A1 / WORKBENCH.patch and verify independently on W0!
     # Security (R12 P0-1): NEVER trust paths or case_ids from untrusted scratch/RESEARCH_SUBMISSION.json!
@@ -1925,6 +1941,7 @@ def freeze_research_output(
         "a1_files": delivered_a1_manifest,
         "ext_l0_smoke": ext_l0_smoke_res,
         "prior_audit": prior_audit_res,
+        "skills_audit": skills_audit_res,
         "private_desk_files": sorted(desk_manifest.keys()),
         "research_archive_dir": str(out_p / "research_archive"),
         "submission_note": submission_note,

@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 
 from frontend.components import artifact, checked, read
-from joint_rgb.appearance import load_obj
-from joint_rgb.orientation import thin_principal_axis
+from pass1.geometry.appearance import load_obj
+from pass1.geometry.mesh_io import thin_principal_axis
 from semantic_grounding import axes_of, camera_points, owned_pixels, project
 from .mesh_edits import components
 from .native_scene import NativeScene, authored_kinematics
@@ -1132,7 +1132,7 @@ def render_reconstruction(assembly, output, frames, views, focus_entity=None, *,
     import mujoco
     from PIL import Image, ImageDraw
     from final_video import source_projection
-    from reconstruct import inspect
+    from pass1.geometry.video_frames import inspect
     from .review_views import camera_overlay, geom_points, orthographic_panel
     from .trajectory_edits import frame_index
 

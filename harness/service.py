@@ -91,6 +91,7 @@ class DomainTools:
         self.task_id = str(self.config.get("task_id") or "task_default")
         self.run_id = str(self.config.get("run_id") or self.root.name)
         self.inputs = dict(self.config.get("inputs") or {})
+        self._verify_mujoco_version_parity()
         self.pipeline = self._resolve_pipeline_dir(base_dir)
         self.resource_config = self._build_resource_config()
         self.release_info = resolve_release_metadata(self.config, catalog(self.config))
@@ -218,6 +219,87 @@ class DomainTools:
         }
         self.store.put_artifact(self.task_id, aid, item)
         return aid
+
+    @staticmethod
+    def _extract_compiler_mujoco_version(doc: Mapping[str, Any]) -> tuple[str | None, str | None]:
+        if not isinstance(doc, Mapping):
+            return None, None
+        repair_cfg = doc.get("repair") if isinstance(doc.get("repair"), Mapping) else {}
+        compute_cfg = doc.get("compute") if isinstance(doc.get("compute"), Mapping) else {}
+        env_cfg = doc.get("environment") if isinstance(doc.get("environment"), Mapping) else {}
+        expected_ver: str | None = None
+        for container in (doc, repair_cfg, compute_cfg, env_cfg):
+            raw_v = container.get("compiler_mujoco_version")
+            if isinstance(raw_v, str) and raw_v.strip():
+                expected_ver = raw_v.strip()
+                break
+        py_hint: str | None = None
+        for raw_py in (
+            repair_cfg.get("worker_python"),
+            doc.get("python"),
+            compute_cfg.get("worker_python"),
+            compute_cfg.get("python"),
+        ):
+            if isinstance(raw_py, str) and raw_py.strip():
+                py_hint = raw_py.strip()
+                break
+        return expected_ver, py_hint
+
+    def _verify_mujoco_version_parity(self) -> None:
+        """Fail fast when declared ``compiler_mujoco_version`` disagrees with live ``mujoco.__version__``."""
+        expected_ver, py_hint = self._extract_compiler_mujoco_version(self.config)
+        src_label = str(self.config_path) if self.config_path is not None else "config"
+        if expected_ver is None:
+            cand_paths: list[Path] = [
+                self.root / "RUN_MACHINE.json",
+                self.root.parent / "RUN_MACHINE.json",
+            ]
+            if self.config_path is not None:
+                cand_paths.append(self.config_path.parent / "RUN_MACHINE.json")
+                cand_paths.append(self.config_path.parent.parent / "RUN_MACHINE.json")
+            parent_run = self.config.get("parent_run_dir")
+            if isinstance(parent_run, str) and parent_run.strip():
+                cand_paths.append(Path(parent_run.strip()) / "RUN_MACHINE.json")
+            seen: set[str] = set()
+            for cand in cand_paths:
+                try:
+                    if cand.is_symlink() or not cand.is_file():
+                        continue
+                    key = str(cand.resolve())
+                except OSError:
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    doc = json.loads(cand.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(doc, Mapping):
+                    continue
+                found_ver, found_py = self._extract_compiler_mujoco_version(doc)
+                if found_ver is not None:
+                    expected_ver = found_ver
+                    if not py_hint and found_py:
+                        py_hint = found_py
+                    src_label = str(cand)
+                    break
+        if expected_ver is None:
+            return
+        import mujoco
+
+        live_ver = str(getattr(mujoco, "__version__", "") or "").strip()
+        if live_ver != expected_ver:
+            env_hint = (
+                f" Switch to configured Python environment {py_hint!r} (or an environment with mujoco=={expected_ver})."
+                if py_hint
+                else f" Switch python / repair.worker_python to an environment with mujoco=={expected_ver}."
+            )
+            raise RuntimeError(
+                f"Cross-host MuJoCo version parity mismatch ({src_label}): "
+                f"compiler_mujoco_version={expected_ver!r} != live mujoco.__version__={live_ver!r} "
+                f"(current python={sys.executable!r}).{env_hint}"
+            )
 
     def _resolve_pipeline_dir(self, base_dir: Path) -> Path:
         default_pipe = (Path(__file__).resolve().parents[1] / "pass1").resolve()
@@ -720,7 +802,46 @@ class DomainTools:
                     start_state_digest=start_dig_o,
                     window_s=eff_win_o,
                 )
-            return {"content": [{"type": "text", "text": canonical(os_doc).decode("utf-8")}], "details": {}, "isError": False}
+            details_out: dict[str, Any] = {}
+            if req.get("include_overview_image") is True:
+                overview_img: dict[str, Any] | None = None
+                try:
+                    from .opening_overview import render_opening_rgb_2x2
+
+                    rgb_res = self._rgb_resolver_cache
+                    if rgb_res is None and self._runtime_cache is not None:
+                        cand_res = getattr(self._runtime_cache, "_rgb_resolver", None)
+                        if callable(cand_res):
+                            rgb_res = cand_res
+                    if rgb_res is None:
+                        sources = self._scene_sources or self._resolve_scene_sources()
+                        if sources is not None:
+                            rgb_res = self._build_rgb_resolver(Path(sources[0]), Path(sources[1]))
+                            if rgb_res is not None:
+                                self._rgb_resolver_cache = rgb_res
+                    if rgb_res is not None:
+                        tc_o = os_doc.get("task_clock") if isinstance(os_doc.get("task_clock"), Mapping) else {}
+                        t0_o = _finite_float(tc_o.get("start_reference_s"))
+                        t1_o = _finite_float(tc_o.get("task_end_reference_s"))
+                        win_ov: Sequence[float] | None = None
+                        if t0_o is not None and t1_o is not None and t1_o > t0_o:
+                            win_ov = (t0_o, t1_o)
+                        else:
+                            sw_o = tc_o.get("short_window_s")
+                            if isinstance(sw_o, (list, tuple)) and len(sw_o) == 2:
+                                sw0, sw1 = _finite_float(sw_o[0]), _finite_float(sw_o[1])
+                                if sw0 is not None and sw1 is not None:
+                                    win_ov = (sw0, sw1)
+                        if win_ov is not None:
+                            overview_img = render_opening_rgb_2x2(
+                                rgb_res,
+                                win_ov,
+                                cache_dir=Path(self.root) / "repair",
+                            )
+                except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError):
+                    overview_img = None
+                details_out["opening_overview_image"] = overview_img
+            return {"content": [{"type": "text", "text": canonical(os_doc).decode("utf-8")}], "details": details_out, "isError": False}
 
         if view == "goal_state":
             if req.get("goal_action") or (req.get("action") and req.get("action") not in ("read", "get", "status")):
@@ -927,6 +1048,7 @@ class DomainTools:
 
     def _build_rgb_resolver(self, clip_dir: Path, config_path: Path) -> Callable[[float], Any] | None:
         try:
+            from core.review._video_stream import resolve_video_seek_time_s
             from core.review.closeup_roi import decode_native_rgb_frame
             from core.sim.common import load_clip
             from library.review_triptych import _resolve_video_path, _try_decode_video_frame, _try_load_camera_track
@@ -956,12 +1078,19 @@ class DomainTools:
                 return doc
             # Overview-only thumbnail fallback: explicitly marked is_native=False so close-ups
             # NEVER upscale 384x216 and misrepresent it as native resolution.
+            eff_pts = resolve_video_seek_time_s(
+                video_path,
+                time_s=float(t_s),
+                source_pts_s=doc.get("source_pts_s"),
+                frame_index=doc.get("frame_index"),
+                relative_to_start=True,
+            )
             thumb_im, thumb_status = _try_decode_video_frame(
                 video_path,
                 float(t_s),
                 384,
                 216,
-                source_pts_s=doc.get("source_pts_s"),
+                source_pts_s=eff_pts if eff_pts is not None else doc.get("source_pts_s"),
                 frame_index=doc.get("frame_index"),
             )
             if thumb_im is not None and thumb_status == "delivered":
@@ -1096,6 +1225,7 @@ class DomainTools:
         return scene_factory, worker_eval_fn
 
     def _load_model_and_scene(self) -> tuple[Any, Any]:
+        self._verify_mujoco_version_parity()
         if self._model_cache is not None:
             return self._model_cache, self._scene_cache
         import mujoco
@@ -1235,8 +1365,9 @@ class DomainTools:
         return (t0, float(t1_cfg))
 
     def _bind_context_ext(self, ctx: Any) -> None:
-        """Bind per-context immutable ctx.ext inside Pass 2 extension safe_builtins (empty by default, digest-verified if configured)."""
+        """Bind per-context immutable ctx.ext and ctx.skills inside Pass 2 extension safe_builtins (empty by default, digest-verified if configured)."""
         from workbench.research_ext import bind_empty_extension_registry, bind_research_extension_bundle
+        from workbench.research_skills import bind_empty_skills_registry, bind_research_skills_bundle
         from workbench.sandbox import make_extension_safe_builtins
 
         ext_bundle_dir = getattr(self, "_research_ext_bundle_dir", None)
@@ -1249,8 +1380,17 @@ class DomainTools:
                 enforce_ast_audit=True,
                 restricted_builtins=make_extension_safe_builtins(lambda _s: None),
             )
+            # Fail-closed parity with _worker.py: unconditionally audit bundle_dir (including malformed
+            # non-dir `skills` files, symlinks, A1_CARD.json, and non-code smuggling files); returns an
+            # empty read-only SkillsRegistryProxy cleanly when no skills/ directory exists.
+            bind_research_skills_bundle(
+                ctx,
+                bundle_dir=ext_bundle_dir,
+                enforce_audit=True,
+            )
         else:
             bind_empty_extension_registry(ctx)
+            bind_empty_skills_registry(ctx)
 
     def _ensure_workbench_context(
         self,

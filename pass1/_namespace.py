@@ -19,9 +19,11 @@ _REPO_ROOT = _PASS1_DIR.parent
 _PASS1_PACKAGES: frozenset[str] = frozenset({
     "scene_adapter",
     "authoring_adapter",
-    "joint_rgb",
+    "geometry",
+    "retarget",
+    "intake",
+    "recon",
     "frontend",
-    "motion",
     "evaluation_adapter",
     "tools",
 })
@@ -206,11 +208,11 @@ def build_pass1_pythonpath(
 ) -> str:
     """Build a deduplicated PYTHONPATH pairing a Pass 1 root with its owning repo root.
 
-    Pass 1 subprocesses (for example `python -B -m joint_rgb.retarget`) run with
+    Pass 1 subprocesses (for example `python -B -m pass1.retarget.sharpa`) run with
     `primary_root` set to `<release>/pass1`, while `scene_adapter.adapter` also
     imports top-level packages from `<release>` (such as `hardware.profile_loader`).
     The owning parent directory is paired ONLY when `primary_root` is a Pass 1
-    tree (`scene_adapter/` or `joint_rgb/` present) whose parent owns `hardware/`
+    tree (`scene_adapter/` or `retarget/` present) whose parent owns `hardware/`
     or `core/`, preserving strict release isolation across checkouts.
     """
     entries: list[str] = []
@@ -242,7 +244,7 @@ def build_pass1_pythonpath(
             resolved = raw_primary.resolve()
             # Always emit absolute path for relative inputs (never leak "." across cwd changes).
             _add(raw_primary if raw_primary.is_absolute() else resolved)
-            is_pass1_tree = (resolved / "scene_adapter").is_dir() or (resolved / "joint_rgb").is_dir()
+            is_pass1_tree = (resolved / "scene_adapter").is_dir() or (resolved / "retarget").is_dir()
             parent = resolved.parent
             if is_pass1_tree and ((parent / "hardware").is_dir() or (parent / "core").is_dir()):
                 _add(parent)

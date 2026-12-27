@@ -8,7 +8,7 @@ from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 
 from frontend.components import checked, from_frontend, read
-from joint_rgb.appearance import load_obj
+from pass1.geometry.appearance import load_obj
 from semantic_grounding import camera_points, owned_pixels, project
 from scene_adapter.adapter import npz, require
 from .mesh_edits import axis_index

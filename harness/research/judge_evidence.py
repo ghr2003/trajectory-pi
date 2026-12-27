@@ -38,6 +38,7 @@ from core.review.closeup_roi import (
     render_free_camera_tile,
     resolve_bimanual_focus_targets,
 )
+from core.review.evidence_keyframes import select_unified_evidence_keyframes
 from core.sim.bimanual import Scene
 from harness.pass1_loader import load_pass1_tracks_from_scene, load_video_tracks_from_scene
 from workbench.contact_diff import DEFAULT_LOAD_BEARING_FORCE_N
@@ -212,24 +213,19 @@ def select_evidence_keyframes(
     *,
     trace_rows: Sequence[Mapping[str, Any]] = (),
     diagnostics: Mapping[str, Any] | None = None,
+    object_motion_series: Mapping[str, Any] | None = None,
     max_overview_frames: int = 6,
+    rgb_valid_info: Mapping[str, Any] | None = None,
+    camera_track: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Select window overview anchors plus physics-event keyframes (contact onset, peak load, peak wrist drift)."""
+    """Select window overview anchors plus physics-event keyframes via SSOT ``select_unified_evidence_keyframes``."""
     t0, t1 = float(win_s[0]), float(win_s[1])
     if not (math.isfinite(t0) and math.isfinite(t1)):
         raise ValueError(f"win_s endpoints must be finite, got {win_s!r}")
     if t1 < t0:
         t0, t1 = t1, t0
-    dur = max(0.0, t1 - t0)
-    # Smoothly scaled temporal separation for visual overview de-duplication (never masks >25% of short windows)
-    min_sep = max(0.004, min(0.08, dur / 8.0))
 
-    candidates: list[tuple[int, float, str, str | None]] = [
-        (0, round(t0, 6), "window_start", None),
-        (0, round(t1, 6), "window_end", None),
-    ]
-
-    # Physics-driven event detection from trusted trace_rows (zero hardcoded task timestamps)
+    contact_series: dict[str, Any] | None = None
     rows = list(trace_rows or ())
     if rows:
         timed_samples: list[tuple[float, int, float, str | None]] = []
@@ -250,23 +246,13 @@ def select_evidence_keyframes(
 
         if timed_samples:
             timed_samples.sort(key=lambda item: (item[0], item[1]))
-            t_arr = np.asarray([s[0] for s in timed_samples], dtype=np.float64)
-            f_arr = np.asarray([s[2] for s in timed_samples], dtype=np.float64)
-            s_arr = [s[3] for s in timed_samples]
-            above = f_arr >= float(DEFAULT_LOAD_BEARING_FORCE_N)
-            if np.any(above):
-                # 1) Contact onset: first true < thr -> >= thr transition (also catches re-grasps after release)
-                if len(above) >= 2:
-                    trans = np.flatnonzero(above[1:] & (~above[:-1])) + 1
-                    if trans.size > 0:
-                        ti = int(trans[0])
-                        candidates.append((1, round(float(t_arr[ti]), 6), "contact_onset", s_arr[ti]))
-                # 2) Peak hand-object contact load
-                above_idx = np.flatnonzero(above)
-                peak_i = int(above_idx[int(np.argmax(f_arr[above_idx]))])
-                candidates.append((2, round(float(t_arr[peak_i]), 6), "contact_load_peak", s_arr[peak_i]))
+            contact_series = {
+                "times_s": np.asarray([s[0] for s in timed_samples], dtype=np.float64),
+                "total_force_n": np.asarray([s[2] for s in timed_samples], dtype=np.float64),
+                "dominant_side": [s[3] for s in timed_samples],
+            }
 
-    # 3) Per-side peak wrist drift timestamps (prefer raw_video ref when measured, fallback to stage3_retarget)
+    drift_peaks: list[dict[str, Any]] = []
     if isinstance(diagnostics, Mapping):
         per_side_peaks: list[tuple[float, float, str, str | None]] = []
         for key, lbl in (("wrist_drift_vs_video", "video_wrist_drift_peak"), ("wrist_drift_vs_pass1", "stage3_wrist_drift_peak")):
@@ -294,32 +280,34 @@ def select_evidence_keyframes(
                     found_any = True
             if found_any:
                 break
-        # Order highest-drift side first so bimanual drift side is always captured in close-ups
         per_side_peaks.sort(key=lambda item: (-item[0], item[1]))
         for rank_i, (_pmm, pt, lbl, side_lbl) in enumerate(per_side_peaks):
-            candidates.append((3 if rank_i == 0 else 4, round(pt, 6), lbl, side_lbl))
+            drift_peaks.append({
+                "time_s": float(pt),
+                "reason": lbl,
+                "side": side_lbl,
+                "priority": 3 if rank_i == 0 else 4,
+                "protected": rank_i == 0,
+            })
 
-    # Window midpoint as fallback overview anchor
-    candidates.append((5, round(0.5 * (t0 + t1), 6), "window_mid", None))
-
-    chosen: list[dict[str, Any]] = []
-    event_dedup_s = min(min_sep, float(DEFAULT_EVENT_DEDUP_S))
-    for _prio, ts, reason, side_lbl in sorted(candidates, key=lambda x: (x[0], x[1])):
-        if len(chosen) >= max(3, int(max_overview_frames)):
-            break
-        if any(abs(ts - float(c["time_s"])) < 1e-5 for c in chosen):
-            continue
-        if reason not in ("window_start", "window_end"):
-            sep_lim = min_sep if reason == "window_mid" else event_dedup_s
-            if any(abs(ts - float(c["time_s"])) < sep_lim for c in chosen):
-                continue
-        entry: dict[str, Any] = {"time_s": float(ts), "reason": reason}
-        if side_lbl in ("left", "right"):
-            entry["side"] = side_lbl
-        chosen.append(entry)
-
-    chosen.sort(key=lambda c: float(c["time_s"]))
-    return chosen
+    return select_unified_evidence_keyframes(
+        (t0, t1),
+        contact_series=contact_series,
+        object_motion_series=object_motion_series,
+        drift_peaks=drift_peaks,
+        max_frames=max(3, int(max_overview_frames)),
+        include_boundaries=True,
+        start_reason="window_start",
+        end_reason="window_end",
+        mid_reason="window_mid",
+        min_sep_divisor=8.0,
+        min_sep_cap_s=0.08,
+        load_bearing_force_n=float(DEFAULT_LOAD_BEARING_FORCE_N),
+        event_dedup_s=float(DEFAULT_EVENT_DEDUP_S),
+        always_include_side_key=False,
+        rgb_valid_info=rgb_valid_info,
+        camera_track=camera_track,
+    )
 
 
 def _estimate_interaction_focus_3d(
@@ -430,12 +418,13 @@ def render_closeup_evidence_sheet(
     # Prioritize physics-event keyframes for close-up inspection (never hardcode timestamps)
     prio_order = {
         "contact_onset": 0,
-        "contact_load_peak": 1,
-        "video_wrist_drift_peak": 2,
-        "stage3_wrist_drift_peak": 3,
-        "window_mid": 4,
-        "window_end": 5,
-        "window_start": 6,
+        "object_motion_mid": 1,
+        "contact_load_peak": 2,
+        "video_wrist_drift_peak": 3,
+        "stage3_wrist_drift_peak": 4,
+        "window_mid": 5,
+        "window_end": 6,
+        "window_start": 7,
     }
     picked = sorted(keyframes, key=lambda k: (prio_order.get(str(k.get("reason")), 9), float(k["time_s"])))[: max(1, int(max_closeup_rows))]
     picked.sort(key=lambda k: float(k["time_s"]))

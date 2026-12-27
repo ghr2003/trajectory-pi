@@ -15,7 +15,7 @@ if _REPO_ROOT not in sys.path:
 
 from pass1._namespace import build_pass1_pythonpath
 from .components import artifact, checked, read
-from .run import frontend_deployment, reference_banks, sha, write
+from .contracts import frontend_deployment, reference_banks, sha, write
 
 _REFRESH_SCHEMA = 'video_only.frontend_retarget_refresh.v1'
 
@@ -99,7 +99,7 @@ def refreshed_frontend(parent_binding, deployment_path, output):
     write(runtime_config, deployment)
     retarget = output/'joint'/'retarget'
     command = [
-        deployment['hand_python'], '-B', '-m', 'joint_rgb.retarget',
+        deployment['hand_python'], '-B', '-m', 'pass1.retarget.sharpa',
         '--input', str(prepared_manifest.parent), '--run', str(fit_manifest.parent),
         '--hand-root', deployment['hand_root'], '--deployment', str(runtime_config),
         '--output', str(retarget),
@@ -130,7 +130,7 @@ def refreshed_frontend(parent_binding, deployment_path, output):
     if files['sharpa_reference']['sha256'] != files['hand_reference_'+primary]['sha256']:
         raise ValueError('Refreshed primary alias differs from its declared hand')
     front['reference_summary']['solved_hand_frames'] = binding['hands'][primary]['solved_frames']
-    from joint_rgb.bridge import build_bank, write_bank
+    from pass1.retarget.bank import build_bank, write_bank
     for side, name, suffix in reference_banks(hints):
         hand_name = 'SHARPA_REFERENCE.npz' if side == primary else binding['hands'][side]['reference']
         folder = output/'joint'/('bank'+suffix)

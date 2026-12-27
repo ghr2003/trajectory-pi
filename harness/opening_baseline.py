@@ -51,12 +51,12 @@ def _sanitize_json_value(val: Any) -> Any:
     if hasattr(val, "item") and callable(getattr(val, "item")):
         try:
             return _sanitize_json_value(val.item())
-        except Exception:
+        except (TypeError, ValueError, RuntimeError, AttributeError):
             pass
     if hasattr(val, "tolist") and callable(getattr(val, "tolist")):
         try:
             return _sanitize_json_value(val.tolist())
-        except Exception:
+        except (TypeError, ValueError, RuntimeError, AttributeError):
             pass
     return str(val)
 
@@ -95,7 +95,7 @@ def _resolve_reference_sha256(tools: Any) -> str | None:
                 s = _sha256_file_optional(Path(str(sources[2])))
                 if s:
                     return s
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
             pass
     inputs = getattr(tools, "inputs", None) or {}
     cfg = getattr(tools, "config", None) or {}
@@ -130,7 +130,7 @@ def _resolve_native_contract_sha256(tools: Any) -> str | None:
             p = tools._resolve_native_contract_path()
             if p is not None:
                 return _sha256_file_optional(Path(p))
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
             pass
     return None
 
@@ -373,9 +373,15 @@ def build_opening_summary(
     from .opening_contract_summary import (
         build_acceptance_contract_summary,
         build_scene_hand_physics_cards,
+        build_source_trust_summary,
+        format_opening_checkup_lines,
     )
+    from .pass1_loader import resolve_hand_reference_provenance_for_tools
 
     hand_chains, physics_card = build_scene_hand_physics_cards(model, scene, dt_s=dt_s)
+
+    prov_doc = resolve_hand_reference_provenance_for_tools(tools, scene=scene)
+    source_trust = build_source_trust_summary(prov_doc)
 
     native_contract_doc: Mapping[str, Any] | None = None
     eval_contract_doc: Mapping[str, Any] | None = None
@@ -446,6 +452,7 @@ def build_opening_summary(
             "actual_time_s": ["N+1"], "reference_time_s": ["N+1"],
         },
         "physics_card": physics_card,
+        "source_trust": source_trust,
         "acceptance_contract": acceptance_contract,
         "phases": phases,
         "total_phases": total_phases,
@@ -453,8 +460,33 @@ def build_opening_summary(
         "baseline_key": baseline_key,
         "baseline_eval": baseline_eval,
     }
+    # Optional read-only Pass-1 evidence provenance passthrough (e.g. mocap vs rgbd vs monocular_rgb).
+    try:
+        from .opening_contract_summary import _sanitize_blind_token
+        qr_doc = None
+        for cand in (
+            Path(tools.root) / "input" / "quality_review.json",
+            Path(tools.root) / "store" / "input" / "quality_review.json",
+        ):
+            if cand.is_file():
+                parsed_qr = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(parsed_qr, Mapping):
+                    qr_doc = parsed_qr
+                    break
+        if isinstance(qr_doc, Mapping) and isinstance(qr_doc.get("evidence_preflight"), Mapping):
+            ep = qr_doc["evidence_preflight"]
+            out["evidence_preflight"] = {
+                "modality": _sanitize_blind_token(ep.get("modality", "unknown")),
+                "evidence_tier": _sanitize_blind_token(ep.get("evidence_tier") or qr_doc.get("evidence_tier") or "unknown"),
+                "depth_source": _sanitize_blind_token(ep.get("depth_source") or "unknown"),
+                "scale_anchor": _sanitize_blind_token(ep.get("scale_anchor") or "unknown"),
+                "warnings": [_sanitize_blind_token(w) for w in (ep.get("warnings") or ())[:6]],
+            }
+    except Exception:
+        pass
     if baseline_skipped_reason:
         out["baseline_skipped_reason"] = str(baseline_skipped_reason)
+    out["opening_checkup_lines"] = format_opening_checkup_lines(out)
     return out
 
 
@@ -538,6 +570,9 @@ def ensure_opening_baseline_eval(
             window_s=eff_win,
         )
         summary["baseline_eval"] = {**cached, "cached": True}
+        from .opening_contract_summary import format_opening_checkup_lines
+
+        summary["opening_checkup_lines"] = format_opening_checkup_lines(summary)
         if callable(getattr(_ctx, "set_opening_summary", None)):
             _ctx.set_opening_summary(summary)
         _atomic_write_json(Path(tools.root) / "repair" / "OPENING_SUMMARY.json", summary)
@@ -702,6 +737,9 @@ def ensure_opening_baseline_eval(
         window_s=eff_win,
     )
     summary["baseline_eval"] = {**entry, "cached": False}
+    from .opening_contract_summary import format_opening_checkup_lines
+
+    summary["opening_checkup_lines"] = format_opening_checkup_lines(summary)
     if callable(getattr(_ctx, "set_opening_summary", None)):
         _ctx.set_opening_summary(summary)
     _atomic_write_json(Path(tools.root) / "repair" / "OPENING_SUMMARY.json", summary)

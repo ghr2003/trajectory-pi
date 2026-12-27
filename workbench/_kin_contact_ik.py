@@ -1,4 +1,4 @@
-"""White-box contact-keyframe IK, SSOT force preload, rolling/moving continuation, and path interpolation.
+"""White-box contact-keyframe IK, SSOT force preload, contact rolling continuation, and path interpolation.
 
 Design invariants (strictly embodiment-agnostic & white-box):
 - Zero hardcoded digit names, actuator names, object IDs, or task recipes: every hand, chain,
@@ -25,8 +25,19 @@ from ._kin_comotion import _clip_f4_safe_1d, _interp_pose_track
 from ._kin_hand_geom import (
     _as_float_array,
     _resolve_hand_kinematics,
+    compute_hand_fk,
+    compute_hand_gaps,
+    get_chains_fast,
+    get_static_meta_fast,
     orient_geom_pair_distance,
+    pose_hand_and_obj_scratch,
+    prepare_obj_gap_geometry,
     resolve_affine_position_servo_map,
+)
+from ._kin_memo import (
+    canonical_digest,
+    chains_signature_for_sides,
+    compute_model_fingerprint,
 )
 from .candidate import Candidate, RolloutResult, _copy_mutable_dense
 from .kinematics_math import Pose, quat_hemisphere_align, quat_normalize_wxyz
@@ -146,7 +157,7 @@ def _resolve_obj_pose7(
     rt = np.asarray(tr['times_s'], dtype=np.float64).reshape(-1)
     if rt.size == 0:
         raise ValueError(f'Reference track for {obj_id!r} is empty')
-    dt_tol = float((getattr(ctx, 'meta', None) or {}).get('dt_s') or 0.01) + 1e-6
+    dt_tol = float(get_static_meta_fast(ctx).get('dt_s') or 0.01) + 1e-6
     if t_val < float(rt[0]) - dt_tol or t_val > float(rt[-1]) + dt_tol:
         raise ValueError(
             f"keyframe t_s={t_val:.4f}s exceeds reference track range [{float(rt[0]):.4f}, {float(rt[-1]):.4f}]s for {obj_id!r}"
@@ -340,34 +351,104 @@ def _unpack_keyframe(keyframe: Any, nu: int) -> tuple[np.ndarray, np.ndarray, np
     return p.copy(), (q / qn).copy(), u.copy(), t_s
 
 
-def _geom_min_world_z(model: mujoco.MjModel, geom_ids: np.ndarray, fk_xyz: np.ndarray, fk_rot: np.ndarray) -> np.ndarray:
-    """Exact minimum world-Z height of each collision geom in ``fk_xyz[G,3], fk_rot[G,3,3]``."""
-    h = np.asarray(fk_xyz[:, 2], dtype=np.float64).copy()
-    gtype_mesh = int(mujoco.mjtGeom.mjGEOM_MESH)
-    gtype_capsule = int(mujoco.mjtGeom.mjGEOM_CAPSULE)
-    gtype_cyl = int(mujoco.mjtGeom.mjGEOM_CYLINDER)
-    gtype_sphere = int(mujoco.mjtGeom.mjGEOM_SPHERE)
-    for i, gid in enumerate(geom_ids.tolist()):
+_Z_MESH_T = int(mujoco.mjtGeom.mjGEOM_MESH)
+_Z_CAPSULE_T = int(mujoco.mjtGeom.mjGEOM_CAPSULE)
+_Z_CYL_T = int(mujoco.mjtGeom.mjGEOM_CYLINDER)
+_Z_SPHERE_T = int(mujoco.mjtGeom.mjGEOM_SPHERE)
+
+
+def _prepare_geom_z_specs(model: mujoco.MjModel, geom_ids: np.ndarray) -> list[tuple[int, Any]]:
+    """Precompute immutable per-geom shape specs for repeated ``_geom_min_world_z`` queries."""
+    specs: list[tuple[int, Any]] = []
+    for gid in geom_ids.tolist():
         g = int(gid)
-        z_local = fk_rot[i, 2, :]
-        sz = model.geom_size[g]
         gt = int(model.geom_type[g])
-        if gt == gtype_mesh:
+        if gt == _Z_MESH_T:
             mid = int(model.geom_dataid[g])
             adr = int(model.mesh_vertadr[mid])
             num = int(model.mesh_vertnum[mid])
-            if num > 0:
-                verts = model.mesh_vert[adr : adr + num]
-                h[i] += float(np.min(verts @ z_local))
-        elif gt == gtype_sphere:
-            h[i] -= float(sz[0])
-        elif gt == gtype_capsule:
-            h[i] -= float(sz[0]) + float(sz[1]) * abs(float(z_local[2]))
-        elif gt == gtype_cyl:
-            h[i] -= float(sz[0]) * float(np.linalg.norm(z_local[:2])) + float(sz[1]) * abs(float(z_local[2]))
+            verts = model.mesh_vert[adr : adr + num] if num > 0 else None
+            specs.append((_Z_MESH_T, verts))
+        elif gt == _Z_SPHERE_T:
+            specs.append((_Z_SPHERE_T, float(model.geom_size[g, 0])))
+        elif gt == _Z_CAPSULE_T:
+            sz = model.geom_size[g]
+            specs.append((_Z_CAPSULE_T, (float(sz[0]), float(sz[1]))))
+        elif gt == _Z_CYL_T:
+            sz = model.geom_size[g]
+            specs.append((_Z_CYL_T, (float(sz[0]), float(sz[1]))))
         else:
-            h[i] -= float(sz @ np.abs(z_local))
+            sz = model.geom_size[g]
+            specs.append((-1, (float(sz[0]), float(sz[1]), float(sz[2]))))
+    return specs
+
+
+def _geom_min_world_z(
+    model: mujoco.MjModel,
+    geom_ids: np.ndarray,
+    fk_xyz: np.ndarray,
+    fk_rot: np.ndarray,
+    *,
+    z_specs: Sequence[tuple[int, Any]] | None = None,
+) -> np.ndarray:
+    """Exact minimum world-Z height of each collision geom in ``fk_xyz[G,3], fk_rot[G,3,3]``."""
+    h = np.asarray(fk_xyz[:, 2], dtype=np.float64).copy()
+    specs = _prepare_geom_z_specs(model, geom_ids) if z_specs is None else z_specs
+    for i, (gt, payload) in enumerate(specs):
+        z_local = fk_rot[i, 2, :]
+        if gt == _Z_MESH_T:
+            if payload is not None:
+                h[i] += float(np.min(payload @ z_local))
+        elif gt == _Z_SPHERE_T:
+            h[i] -= payload
+        elif gt == _Z_CAPSULE_T:
+            h[i] -= payload[0] + payload[1] * abs(float(z_local[2]))
+        elif gt == _Z_CYL_T:
+            h[i] -= payload[0] * math.hypot(float(z_local[0]), float(z_local[1])) + payload[1] * abs(float(z_local[2]))
+        else:
+            h[i] -= (
+                payload[0] * abs(float(z_local[0]))
+                + payload[1] * abs(float(z_local[1]))
+                + payload[2] * abs(float(z_local[2]))
+            )
     return h
+
+
+def _precompute_inter_chain_pairs(
+    model: mujoco.MjModel,
+    chains: Sequence[Mapping[str, Any]],
+    side: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute sorted colliding inter-chain geom pairs and summed bounding radii for ``side``."""
+    chain_geoms = [list(c['geom_ids']) for c in chains if str(c.get('side')) == str(side)]
+    pairs: set[tuple[int, int]] = set()
+    for i, ch_a in enumerate(chain_geoms):
+        for ch_b in chain_geoms[:i]:
+            for ga in ch_a:
+                gi = int(ga)
+                for gb in ch_b:
+                    gj = int(gb)
+                    if gi != gj:
+                        pairs.add((gi, gj) if gi < gj else (gj, gi))
+    ga_list: list[int] = []
+    gb_list: list[int] = []
+    rb_list: list[float] = []
+    contype = model.geom_contype
+    conaff = model.geom_conaffinity
+    rbound = model.geom_rbound
+    for ga, gb in sorted(pairs):
+        if not ((int(contype[ga]) & int(conaff[gb])) or (int(contype[gb]) & int(conaff[ga]))):
+            continue
+        ga_list.append(ga)
+        gb_list.append(gb)
+        rb_a = float(rbound[ga])
+        rb_b = float(rbound[gb])
+        rb_list.append((rb_a + rb_b) if (rb_a > 0.0 and rb_b > 0.0) else -1.0)
+    return (
+        np.asarray(ga_list, dtype=np.int64),
+        np.asarray(gb_list, dtype=np.int64),
+        np.asarray(rb_list, dtype=np.float64),
+    )
 
 
 def _inter_chain_barrier_rows(
@@ -383,54 +464,62 @@ def _inter_chain_barrier_rows(
     scan_margin_m: float = _DIGIT_BARRIER_SCAN_MARGIN_M,
     scratch: mujoco.MjData,
     hull_cache: dict[int, Any] | None = None,
+    kin_api: Any = None,
+    precomputed_pose: bool = False,
+    precomputed_pairs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    dof_ids: np.ndarray | None = None,
+    jac_a: np.ndarray | None = None,
+    jac_b: np.ndarray | None = None,
 ) -> list[tuple[int, int, float, np.ndarray]]:
     """Linearized inter-chain soft clearance constraints on a private ``MjData`` (zero ``ctx.data`` mutation).
 
     Uses SSOT ``orient_geom_pair_distance`` (immune to MuJoCo 3.3.7 swapped endpoints on mixed geom types)
     and exact affine position-servo mapping ``q_eq = ctrl * dq_du + q_off`` for both FK and control gradients.
+    Inter-chain distances and joint-space gradients are strictly SE(3)-invariant under rigid hand-root motion,
+    so when ``precomputed_pose=True`` this directly reuses the already-posed ``scratch`` after
+    ``mj_kinematics`` + ``mj_comPos`` without re-running full-scene ``mj_fwdPosition``.
     """
     m = ctx.model
-    mujoco.mj_resetData(m, scratch)
-    scratch.qpos[m.jnt_qposadr[jids]] = ctrl[aids] * dq_du + q_off
-    mujoco.mj_fwdPosition(m, scratch)
+    if not precomputed_pose:
+        mujoco.mj_resetData(m, scratch)
+        scratch.qpos[m.jnt_qposadr[jids]] = ctrl[aids] * dq_du + q_off
+        mujoco.mj_kinematics(m, scratch)
+        mujoco.mj_comPos(m, scratch)
 
-    chain_geoms = [list(c['geom_ids']) for c in ctx.meta['chains'] if str(c.get('side')) == str(side)]
-    pairs: set[tuple[int, int]] = set()
-    for i, ch_a in enumerate(chain_geoms):
-        for ch_b in chain_geoms[:i]:
-            for ga in ch_a:
-                for gb in ch_b:
-                    if int(ga) != int(gb):
-                        lo_g, hi_g = (int(ga), int(gb)) if int(ga) < int(gb) else (int(gb), int(ga))
-                        pairs.add((lo_g, hi_g))
+    if precomputed_pairs is None:
+        ga_arr, gb_arr, rb_sum = _precompute_inter_chain_pairs(m, get_chains_fast(ctx, kin_api), side)
+    else:
+        ga_arr, gb_arr, rb_sum = precomputed_pairs
+    if ga_arr.size == 0:
+        return []
 
-    jac_a = np.zeros((3, int(m.nv)), dtype=np.float64)
-    jac_b = np.zeros((3, int(m.nv)), dtype=np.float64)
-    dof_ids = np.asarray(m.jnt_dofadr[jids], dtype=np.int64)
     scan_max = float(margin_m) + float(scan_margin_m)
+    xpos = scratch.geom_xpos
+    diffs = xpos[ga_arr] - xpos[gb_arr]
+    c_dists = np.sqrt(np.einsum('ij,ij->i', diffs, diffs))
+    near_idx = np.flatnonzero((rb_sum <= 0.0) | ((c_dists - rb_sum) < scan_max))
+    if near_idx.size == 0:
+        return []
+
+    ja = np.zeros((3, int(m.nv)), dtype=np.float64) if jac_a is None else jac_a
+    jb = np.zeros((3, int(m.nv)), dtype=np.float64) if jac_b is None else jac_b
+    dofs = np.asarray(m.jnt_dofadr[jids], dtype=np.int64) if dof_ids is None else dof_ids
+    geom_bodyid = m.geom_bodyid
     rows: list[tuple[int, int, float, np.ndarray]] = []
-    for ga, gb in sorted(pairs):
-        if not (
-            (int(m.geom_contype[ga]) & int(m.geom_conaffinity[gb]))
-            or (int(m.geom_contype[gb]) & int(m.geom_conaffinity[ga]))
-        ):
-            continue
-        rb_a = float(m.geom_rbound[ga])
-        rb_b = float(m.geom_rbound[gb])
-        if rb_a > 0.0 and rb_b > 0.0:
-            if float(np.linalg.norm(scratch.geom_xpos[ga] - scratch.geom_xpos[gb])) - rb_a - rb_b >= scan_max:
-                continue
+    for k_idx in near_idx.tolist():
+        ga = int(ga_arr[k_idx])
+        gb = int(gb_arr[k_idx])
         res_pair = orient_geom_pair_distance(m, scratch, ga, gb, scan_max, hull_cache=hull_cache)
         if res_pair is None:
             continue
         dist, pt_a, pt_b, n = res_pair
         if n is None or dist >= scan_max - 1e-3:
             continue
-        jac_a.fill(0.0)
-        jac_b.fill(0.0)
-        mujoco.mj_jac(m, scratch, jac_a, None, pt_a, int(m.geom_bodyid[ga]))
-        mujoco.mj_jac(m, scratch, jac_b, None, pt_b, int(m.geom_bodyid[gb]))
-        grad_u = ((n @ (jac_a - jac_b))[dof_ids]) * dq_du
+        ja.fill(0.0)
+        jb.fill(0.0)
+        mujoco.mj_jac(m, scratch, ja, None, pt_a, int(geom_bodyid[ga]))
+        mujoco.mj_jac(m, scratch, jb, None, pt_b, int(geom_bodyid[gb]))
+        grad_u = ((n @ (ja - jb))[dofs]) * dq_du
         rows.append((ga, gb, dist, grad_u))
     return rows
 
@@ -630,18 +719,93 @@ def fit_contact_keyframe(
     bounds_lo = servo['eff_lo']
     bounds_hi = servo['eff_hi']
 
+    from .kin_api import (
+        KinematicsWorkbenchAPI,
+        _body_geoms_for_surface,
+        _geom_local_surface_sdf_and_normal,
+        _resolve_body_or_geom,
+    )
+
+    _use_fast_kin = (
+        isinstance(kin_api, KinematicsWorkbenchAPI)
+        and 'hand_gaps' not in kin_api.__dict__
+        and 'hand_fk' not in kin_api.__dict__
+        and type(kin_api).hand_gaps is KinematicsWorkbenchAPI.hand_gaps
+        and type(kin_api).hand_fk is KinematicsWorkbenchAPI.hand_fk
+    )
+
+    skip_obj_gaps = (clear_val is None) and (not gaps_map)
+    obj_b = -1
+    obj_geoms: list[int] = []
+    obj_precomp: dict[str, Any] | None = None
+    scratch = mujoco.MjData(m)
+    if _use_fast_kin and not skip_obj_gaps:
+        obj_b, obj_g = _resolve_body_or_geom(m, obj_id, model_meta=get_static_meta_fast(ctx))
+        obj_geoms = _body_geoms_for_surface(m, obj_b, obj_g)
+        obj_precomp = prepare_obj_gap_geometry(m, root, obj_b, obj_geoms, active_gids, scratch=scratch)
+
+    memo = getattr(kin_api, '_ik_memo', None) if _use_fast_kin else None
+    memo_key: str | None = None
+    if memo is not None and memo.enabled and memo.max_entries > 0:
+        memo_key = canonical_digest(
+            'fit_contact_keyframe.v1',
+            compute_model_fingerprint(m),
+            chains_signature_for_sides(kin_api.chains, (side,)),
+            str(side),
+            str(obj_id),
+            int(obj_b),
+            tuple(int(g) for g in obj_geoms),
+            pose7,
+            p0,
+            q0,
+            a0,
+            t_s0,
+            p,
+            q,
+            a,
+            active_gids,
+            tuple((int(gid), arr) for gid, arr in goals_map.items()),
+            tuple((int(gid), float(val)) for gid, val in gaps_map.items()),
+            tuple((int(gid), loc_p, w_g) for gid, (loc_p, w_g) in pins_map.items()),
+            clear_val,
+            digit_clear_val,
+            floor_z_val,
+            ps_arr,
+            local_sig,
+            goal_sig,
+            gap_sig,
+            pin_sig,
+            max_iters_i,
+            snap_limits_b,
+            snap_tol,
+            scan_margin,
+            step_scale_lim,
+            max_step_frac_f,
+            conv_tol_f,
+        )
+        cached = memo.get(memo_key)
+        if cached is not None:
+            return cached
+
     # Scale actuator control variables so |x_j| = 1 always equals prior_scale[2] in physical joint radians.
     s_vec = np.concatenate((np.repeat(ps_arr[:2], 3), ps_arr[2] / np.abs(dq_du)))
     n_var = int(s_vec.size)
-    scratch = mujoco.MjData(m)
     root_qadr = int(m.jnt_qposadr[root_jnt])
     j_qadr = np.asarray(m.jnt_qposadr[jids], dtype=np.int64)
     j_dof = np.asarray(m.jnt_dofadr[jids], dtype=np.int64)
     eye3 = np.eye(3, dtype=np.float64)
     jac_buf = np.zeros((3, int(m.nv)), dtype=np.float64)
+    jac_ic_a = np.zeros((3, int(m.nv)), dtype=np.float64)
+    jac_ic_b = np.zeros((3, int(m.nv)), dtype=np.float64)
     hull_cache = getattr(kin_api, '_hull_cache', None)
+    resolved_hand = (root, root_jnt, active_gids, aids, jids)
+    z_specs = _prepare_geom_z_specs(m, active_gids)
+    inter_chain_pairs = (
+        _precompute_inter_chain_pairs(m, kin_api.chains, side)
+        if digit_clear_val is not None
+        else None
+    )
 
-    skip_obj_gaps = (clear_val is None) and (not gaps_map)
     floor_margin = 0.0 if clear_val is None else max(0.0, clear_val)
     converged = False
     last_step_norm = math.inf
@@ -649,6 +813,11 @@ def fit_contact_keyframe(
     id_to_pos = {gid: pos for pos, gid in enumerate(ids_list)}
     goal_idx = [id_to_pos[gid] for gid in goals_map]
     goal_targets = np.asarray(list(goals_map.values()), dtype=np.float64).reshape(-1, 3) if goals_map else np.zeros((0, 3), dtype=np.float64)
+    default_gap_tgt = 0.0 if clear_val is None else clear_val
+    target_gaps = np.asarray([gaps_map.get(gid, default_gap_tgt) for gid in ids_list], dtype=np.float64)
+    eq_mask = np.asarray([gid in gaps_map for gid in ids_list], dtype=bool)
+    ineq_base_mask = (~eq_mask) & (clear_val is not None)
+    eye_nvar = np.eye(n_var, dtype=np.float64)
 
     # Optional SE(3)-invariant wrist-frame endpoint shape prior: preserves human chain-tip geometry
     # in the moving wrist frame while leaving global wrist 6-DoF translation/rotation unconstrained.
@@ -661,34 +830,103 @@ def fit_contact_keyframe(
             if ch['side'] == side and len(ch['geom_ids']) and int(ch['geom_ids'][-1]) in id_to_pos
         ]
         if local_end_idx:
-            prior_xyz = kin_api.hand_fk(side, p0, q0, a0, active_gids)['xyz'][0]
+            if _use_fast_kin:
+                prior_xyz = compute_hand_fk(
+                    m,
+                    kin_api.chains,
+                    side,
+                    p0,
+                    q0,
+                    a0,
+                    active_gids,
+                    jac=False,
+                    scratch=scratch,
+                    resolved_hand=resolved_hand,
+                    servo_map=servo,
+                )['xyz'][0]
+            else:
+                prior_xyz = kin_api.hand_fk(side, p0, q0, a0, active_gids)['xyz'][0]
             local_targets = (prior_xyz[local_end_idx] - p0) @ r0.as_matrix()
 
     for _it in range(max_iters_i):
-        if skip_obj_gaps:
-            gap_arr = np.ones((len(ids_list),), dtype=np.float64)
-            grad_arr = np.zeros((len(ids_list), n_var), dtype=np.float64)
-        else:
-            g_res = kin_api.hand_gaps(side, p, q, a, obj_id, pose7, active_gids)
-            gap_arr = g_res['gap'][0]
-            grad_arr = g_res['gradient'][0]
+        if _use_fast_kin:
+            pose_hand_and_obj_scratch(
+                m,
+                scratch,
+                root_qadr,
+                j_qadr,
+                aids,
+                dq_du,
+                q_off,
+                p,
+                q,
+                a,
+                obj_precomp=obj_precomp,
+                obj_pose7=pose7,
+            )
+            if skip_obj_gaps:
+                gap_arr = np.ones((len(ids_list),), dtype=np.float64)
+                grad_arr = np.zeros((len(ids_list), n_var), dtype=np.float64)
+            else:
+                g_res = compute_hand_gaps(
+                    m,
+                    kin_api.chains,
+                    side,
+                    p,
+                    q,
+                    a,
+                    obj_b,
+                    obj_geoms,
+                    pose7,
+                    active_gids,
+                    sdf_normal_fn=_geom_local_surface_sdf_and_normal,
+                    hull_cache=hull_cache,
+                    scratch=scratch,
+                    precomputed_pose=True,
+                    resolved_hand=resolved_hand,
+                    servo_map=servo,
+                    obj_precomp=obj_precomp,
+                )
+                gap_arr = g_res['gap'][0]
+                grad_arr = g_res['gradient'][0]
 
-        fk_res = kin_api.hand_fk(side, p, q, a, active_gids, jac=True)
+            fk_res = compute_hand_fk(
+                m,
+                kin_api.chains,
+                side,
+                p,
+                q,
+                a,
+                active_gids,
+                jac=True,
+                scratch=scratch,
+                precomputed_pose=True,
+                resolved_hand=resolved_hand,
+                servo_map=servo,
+            )
+        else:
+            if skip_obj_gaps:
+                gap_arr = np.ones((len(ids_list),), dtype=np.float64)
+                grad_arr = np.zeros((len(ids_list), n_var), dtype=np.float64)
+            else:
+                g_res = kin_api.hand_gaps(side, p, q, a, obj_id, pose7, active_gids)
+                gap_arr = g_res['gap'][0]
+                grad_arr = g_res['gradient'][0]
+
+            fk_res = kin_api.hand_fk(side, p, q, a, active_gids, jac=True)
+
         xyz = fk_res['xyz'][0]
         rot_g = fk_res['rot'][0]
         j_fk = fk_res['jac'][0]
-        h_z = _geom_min_world_z(m, active_gids, xyz, rot_g)
+        h_z = _geom_min_world_z(m, active_gids, xyz, rot_g, z_specs=z_specs)
 
         prior_res = np.concatenate((p - p0, (r * r0.inv()).as_rotvec(), a[aids] - a0[aids])) / s_vec
         valid = np.isfinite(grad_arr).all(axis=1) & np.isfinite(gap_arr)
-        default_gap_tgt = 0.0 if clear_val is None else clear_val
-        target_gaps = np.asarray([gaps_map.get(gid, default_gap_tgt) for gid in ids_list], dtype=np.float64)
-        eq_mask = np.asarray([gid in gaps_map for gid in ids_list], dtype=bool)
         valid_eq = valid & eq_mask
-        valid_ineq = valid & (~eq_mask) & (clear_val is not None)
+        valid_ineq = valid & ineq_base_mask
         gap_err = gap_arr - target_gaps
 
-        m_blocks = [np.eye(n_var, dtype=np.float64)]
+        m_blocks = [eye_nvar]
         b_blocks = [prior_res]
         if local_sig is not None and local_end_idx:
             j_local = j_fk[local_end_idx].reshape(-1, n_var).copy()
@@ -704,12 +942,13 @@ def fit_contact_keyframe(
             b_blocks.append(gap_err[valid_eq] / gap_sig)
 
         if pins_map:
-            mujoco.mj_resetData(m, scratch)
-            scratch.qpos[root_qadr : root_qadr + 3] = p
-            scratch.qpos[root_qadr + 3 : root_qadr + 7] = q
-            scratch.qpos[j_qadr] = a[aids] * dq_du + q_off
-            mujoco.mj_kinematics(m, scratch)
-            mujoco.mj_comPos(m, scratch)
+            if not _use_fast_kin:
+                mujoco.mj_resetData(m, scratch)
+                scratch.qpos[root_qadr : root_qadr + 3] = p
+                scratch.qpos[root_qadr + 3 : root_qadr + 7] = q
+                scratch.qpos[j_qadr] = a[aids] * dq_du + q_off
+                mujoco.mj_kinematics(m, scratch)
+                mujoco.mj_comPos(m, scratch)
             for gid, (loc_pt, goal_w) in pins_map.items():
                 gx = id_to_pos[gid]
                 pt_w = xyz[gx] + rot_g[gx] @ loc_pt
@@ -741,29 +980,16 @@ def fit_contact_keyframe(
                 scan_margin_m=scan_margin,
                 scratch=scratch,
                 hull_cache=hull_cache,
+                kin_api=kin_api,
+                precomputed_pose=_use_fast_kin,
+                precomputed_pairs=inter_chain_pairs,
+                dof_ids=j_dof,
+                jac_a=jac_ic_a,
+                jac_b=jac_ic_b,
             ):
                 row_full = np.concatenate((np.zeros(6, dtype=np.float64), grad_u))
                 n_blocks.append(((row_full * s_vec) / gap_sig).reshape(1, -1))
                 d_blocks.append(np.array([(dist_ab - digit_clear_val) / gap_sig], dtype=np.float64))
-
-        m_mat = np.vstack(m_blocks)
-        b_vec = np.concatenate(b_blocks)
-        if n_blocks:
-            n_mat = np.vstack(n_blocks)
-            d_vec = np.concatenate(d_blocks)
-
-            def _fun(x: np.ndarray) -> np.ndarray:
-                return np.concatenate((m_mat @ x + b_vec, np.minimum(n_mat @ x + d_vec, 0.0)))
-
-            def _jac(x: np.ndarray) -> np.ndarray:
-                active = (n_mat @ x + d_vec) < 0.0
-                return np.vstack((m_mat, n_mat * active[:, None]))
-        else:
-            def _fun(x: np.ndarray) -> np.ndarray:
-                return m_mat @ x + b_vec
-
-            def _jac(x: np.ndarray) -> np.ndarray:
-                return m_mat
 
         lim_lo = np.where(np.isfinite(bounds_lo), (bounds_lo - a[aids]) / s_vec[6:], -1.0)
         lim_hi = np.where(np.isfinite(bounds_hi), (bounds_hi - a[aids]) / s_vec[6:], 1.0)
@@ -787,6 +1013,41 @@ def fit_contact_keyframe(
             break
         x_base = np.where(pinned, 0.5 * (lo + hi), 0.0)
         x0_free = np.clip(np.zeros(free_idx.size, dtype=np.float64), lo[free_idx], hi[free_idx])
+
+        m_mat = np.vstack(m_blocks)
+        b_vec = np.concatenate(b_blocks)
+        n_mat_active: np.ndarray | None = None
+        d_vec_active: np.ndarray | None = None
+        if n_blocks:
+            n_mat_all = np.vstack(n_blocks)
+            d_vec_all = np.concatenate(d_blocks)
+            # Exact box-bound pruning (zero approximation): rows whose exact minimum over the
+            # feasible box [eff_lo, eff_hi] is >= 1e-12 can never become < 0, so their contribution
+            # to min(n @ x + d, 0) and its Jacobian is identically zero everywhere in the box.
+            eff_lo = np.where(pinned, x_base, lo)
+            eff_hi = np.where(pinned, x_base, hi)
+            row_min = d_vec_all + np.sum(
+                np.minimum(n_mat_all * eff_lo[None, :], n_mat_all * eff_hi[None, :]),
+                axis=1,
+            )
+            can_activate = ~(row_min >= 1e-12)
+            if bool(np.any(can_activate)):
+                n_mat_active = n_mat_all[can_activate]
+                d_vec_active = d_vec_all[can_activate]
+
+        if n_mat_active is not None and d_vec_active is not None:
+            def _fun(x: np.ndarray) -> np.ndarray:
+                return np.concatenate((m_mat @ x + b_vec, np.minimum(n_mat_active @ x + d_vec_active, 0.0)))
+
+            def _jac(x: np.ndarray) -> np.ndarray:
+                active = (n_mat_active @ x + d_vec_active) < 0.0
+                return np.vstack((m_mat, n_mat_active * active[:, None]))
+        else:
+            def _fun(x: np.ndarray) -> np.ndarray:
+                return m_mat @ x + b_vec
+
+            def _jac(x: np.ndarray) -> np.ndarray:
+                return m_mat
 
         if pinned.any():
             def _fun_f(xf: np.ndarray) -> np.ndarray:
@@ -824,16 +1085,73 @@ def fit_contact_keyframe(
             break
 
     # Final diagnostic summary on solved keyframe (pure read-only FK + gaps)
-    fk_fin = kin_api.hand_fk(side, p, q, a, active_gids, jac=False)
-    xyz_fin = fk_fin['xyz'][0]
-    h_fin = _geom_min_world_z(m, active_gids, xyz_fin, fk_fin['rot'][0])
-    if skip_obj_gaps:
-        gap_fin = np.full((len(ids_list),), np.nan, dtype=np.float64)
-        nrm_fin = np.full((len(ids_list), 3), np.nan, dtype=np.float64)
+    if _use_fast_kin:
+        pose_hand_and_obj_scratch(
+            m,
+            scratch,
+            root_qadr,
+            j_qadr,
+            aids,
+            dq_du,
+            q_off,
+            p,
+            q,
+            a,
+            obj_precomp=obj_precomp,
+            obj_pose7=pose7,
+        )
+        fk_fin = compute_hand_fk(
+            m,
+            kin_api.chains,
+            side,
+            p,
+            q,
+            a,
+            active_gids,
+            jac=False,
+            scratch=scratch,
+            precomputed_pose=True,
+            resolved_hand=resolved_hand,
+            servo_map=servo,
+        )
+        xyz_fin = fk_fin['xyz'][0]
+        h_fin = _geom_min_world_z(m, active_gids, xyz_fin, fk_fin['rot'][0], z_specs=z_specs)
+        if skip_obj_gaps:
+            gap_fin = np.full((len(ids_list),), np.nan, dtype=np.float64)
+            nrm_fin = np.full((len(ids_list), 3), np.nan, dtype=np.float64)
+        else:
+            g_fin = compute_hand_gaps(
+                m,
+                kin_api.chains,
+                side,
+                p,
+                q,
+                a,
+                obj_b,
+                obj_geoms,
+                pose7,
+                active_gids,
+                sdf_normal_fn=_geom_local_surface_sdf_and_normal,
+                hull_cache=hull_cache,
+                scratch=scratch,
+                precomputed_pose=True,
+                resolved_hand=resolved_hand,
+                servo_map=servo,
+                obj_precomp=obj_precomp,
+            )
+            gap_fin = g_fin['gap'][0]
+            nrm_fin = g_fin['gradient'][0, :, :3]
     else:
-        g_fin = kin_api.hand_gaps(side, p, q, a, obj_id, pose7, active_gids)
-        gap_fin = g_fin['gap'][0]
-        nrm_fin = g_fin['gradient'][0, :, :3]
+        fk_fin = kin_api.hand_fk(side, p, q, a, active_gids, jac=False)
+        xyz_fin = fk_fin['xyz'][0]
+        h_fin = _geom_min_world_z(m, active_gids, xyz_fin, fk_fin['rot'][0], z_specs=z_specs)
+        if skip_obj_gaps:
+            gap_fin = np.full((len(ids_list),), np.nan, dtype=np.float64)
+            nrm_fin = np.full((len(ids_list), 3), np.nan, dtype=np.float64)
+        else:
+            g_fin = kin_api.hand_gaps(side, p, q, a, obj_id, pose7, active_gids)
+            gap_fin = g_fin['gap'][0]
+            nrm_fin = g_fin['gradient'][0, :, :3]
 
     geom_to_chain_id = {
         int(g): str(ch.get('chain_id'))
@@ -860,7 +1178,7 @@ def fit_contact_keyframe(
             })
 
     dq_phys = (a[aids] - a0[aids]) * dq_du if aids.size else np.zeros((0,), dtype=np.float64)
-    return {
+    result = {
         't_s': t_s0,
         'pos_m': p,
         'quat_wxyz': q,
@@ -874,6 +1192,9 @@ def fit_contact_keyframe(
         'joint_rms_deg': round(float(np.degrees(np.sqrt(np.mean(dq_phys ** 2)))), 3) if dq_phys.size else 0.0,
         'geom_reports': geom_reports,
     }
+    if memo is not None and memo_key is not None:
+        memo.put(memo_key, result)
+    return result
 
 
 def apply_contact_preload(
@@ -1053,100 +1374,6 @@ def roll_contact_keyframes(
     return out
 
 
-def continue_moving_contact(
-    ctx: Any,
-    kin_api: Any,
-    cand: Any,
-    side: str,
-    obj_id: Any,
-    targets: Sequence[tuple[float, Sequence[float] | np.ndarray, Mapping[int, Sequence[float] | np.ndarray]]],
-    *,
-    history_weight: float = 0.35,
-    gap_m: float = 0.0004,
-    preload_n: float = 1.0,
-    **fit_kwargs: Any,
-) -> list[dict[str, Any]]:
-    """Warm-started contact-keyframe continuation along a moving object sequence ``[(t_s, obj_pose, goals), ...]``.
-
-    Returns one dict per target containing ``t_s``, ``keyframe``, ``unit_preload_delta_ctrl``, and ``actuator_ids``.
-    """
-    hist_w = _require_finite_float_not_bool('history_weight', history_weight, min_val=0.0, max_val=1.0)
-    gap_val = _require_finite_float_not_bool('gap_m', gap_m)
-    preload_val = _require_finite_float_not_bool('preload_n', preload_n, min_val=0.0)
-    if not targets:
-        raise ValueError('targets must be non-empty')
-
-    out: list[dict[str, Any]] = []
-    prev_key: dict[str, Any] | None = None
-    prev_pose: np.ndarray | None = None
-    prev_t: float | None = None
-    m = ctx.model
-    _, _, chain_gids, _, _ = _resolve_hand_kinematics(m, kin_api.chains, side, None)
-    chain_gid_set = set(chain_gids.tolist())
-    nu = int(m.nu)
-
-    for idx_t, (t_raw, o_raw, goals_raw) in enumerate(targets):
-        t_val = _require_finite_float_not_bool(f'targets[{idx_t}].t_s', t_raw)
-        if prev_t is not None and t_val <= prev_t:
-            raise ValueError(f'targets must have strictly increasing t_s; got {t_val} after {prev_t}')
-        o_pose = _resolve_obj_pose7(ctx, kin_api, obj_id, o_raw, fallback_t_s=t_val)
-        if not isinstance(goals_raw, Mapping):
-            raise TypeError(f'targets[{idx_t}].goals must be a mapping of {{geom_or_chain: xyz}}')
-        clean_goals: dict[int, Any] = {}
-        seen_raw: dict[int, Any] = {}
-        for g, v in goals_raw.items():
-            gid = _resolve_hand_contact_geom_id(m, kin_api.chains, side, g, chain_gid_set, label=f'targets[{idx_t}].goals')
-            if gid in seen_raw:
-                raise ValueError(f'Duplicate resolved geom_id {gid} in targets[{idx_t}].goals (keys {seen_raw[gid]!r} and {g!r})')
-            seen_raw[gid] = g
-            clean_goals[gid] = v
-        k_prior = sample_hand_keyframe(cand, side, t_val)
-        init_k: dict[str, Any] | None = None
-        if prev_key is not None and prev_pose is not None:
-            init_k = transport_hand_keyframe(prev_key, prev_pose, o_pose, nu=nu)
-            k_prior = _blend_keyframes(k_prior, init_k, hist_w)
-
-        gap_targets = dict.fromkeys(clean_goals.keys(), gap_val)
-        fitted = fit_contact_keyframe(
-            ctx,
-            kin_api,
-            side,
-            obj_id,
-            o_pose,
-            k_prior,
-            goals=clean_goals,
-            gaps=gap_targets,
-            init_key=init_k,
-            **fit_kwargs,
-        )
-        fitted['t_s'] = t_val
-        if preload_val > 0.0 and clean_goals:
-            pre = apply_contact_preload(
-                ctx,
-                kin_api,
-                side,
-                obj_id,
-                o_pose,
-                fitted,
-                dict.fromkeys(clean_goals.keys(), preload_val),
-            )
-            delta_ctrl = (pre['ctrl'] - fitted['ctrl']) / preload_val
-            act_ids = pre['preload_report']['actuator_ids']
-        else:
-            delta_ctrl = np.zeros((nu,), dtype=np.float64)
-            act_ids = []
-        out.append({
-            't_s': t_val,
-            'keyframe': fitted,
-            'unit_preload_delta_ctrl': delta_ctrl,
-            'actuator_ids': act_ids,
-        })
-        prev_key = fitted
-        prev_pose = o_pose
-        prev_t = t_val
-    return out
-
-
 def interpolate_hand_path(
     ctx: Any,
     cand: Any,
@@ -1178,7 +1405,7 @@ def interpolate_hand_path(
     if str(side) not in hand_slots:
         raise ValueError(f'Unknown hand side {side!r}; available: {hand_order}')
     h_idx = hand_slots[str(side)]
-    hand_meta = next((h for h in ctx.meta['hands'] if str(h.get('side')) == str(side)), None)
+    hand_meta = next((h for h in (get_static_meta_fast(ctx).get('hands') or ()) if str(h.get('side')) == str(side)), None)
     if hand_meta is None:
         raise ValueError(f'Hand side {side!r} not found in ctx.meta["hands"]')
     aids = np.asarray(hand_meta['actuator_ids'], dtype=np.int64)
@@ -1382,7 +1609,6 @@ def interpolate_hand_path(
 
 __all__ = [
     'apply_contact_preload',
-    'continue_moving_contact',
     'fit_contact_keyframe',
     'interpolate_hand_path',
     'roll_contact_keyframes',

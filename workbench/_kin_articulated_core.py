@@ -23,6 +23,7 @@ from core.sim.passive_joints import (
     extract_passive_joint_state,
 )
 
+from ._kin_hand_geom import get_static_meta_fast
 from .kinematics_math import (
     quat_hemisphere_align,
     quat_normalize_wxyz,
@@ -369,7 +370,7 @@ def inspect_body_load_scope(model: mujoco.MjModel, body_id: int) -> dict[str, An
 def discover_passive_mechanisms(ctx: Any) -> list[dict[str, Any]]:
     """Dynamically enumerate all non-actuated scalar passive joints in ``ctx.model`` (read-only)."""
     model = ctx.model
-    meta = ctx.meta if isinstance(ctx.meta, Mapping) else {}
+    meta = get_static_meta_fast(ctx)
     hand_jids = _hand_joint_id_set(model, meta)
     hinge_t = int(mujoco.mjtJoint.mjJNT_HINGE)
     slide_t = int(mujoco.mjtJoint.mjJNT_SLIDE)
@@ -883,7 +884,7 @@ def resolve_entity_support_params(
 ) -> tuple[int, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]:
     """Resolve compiled subtree mass, COM (posed at ``passive_qpos``), gravity, support normal/point, and exact ``mu``."""
     m = ctx.model
-    root_bid = resolve_body_id(m, ctx.meta, obj_id)
+    root_bid = resolve_body_id(m, get_static_meta_fast(ctx), obj_id)
     subtree = collect_subtree_ids(m, root_bid)
     total_mass = float(np.sum(m.body_mass[subtree]))
     if total_mass <= 0.0:

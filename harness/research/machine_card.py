@@ -25,6 +25,7 @@ from ._deliverable_audit import (
     AUDITED_NON_CODE_TEXT_SUFFIXES,
     audit_deliverable_bundle_non_code,
 )
+from .skill_audit import audit_skills_bundle
 from workbench.research_ext import (
     ExtensionRegistryProxy,
     bind_research_extension_bundle,
@@ -34,6 +35,7 @@ from workbench.sandbox import make_extension_safe_builtins
 
 MACHINE_CARD_SCHEMA = "trajectory.machine_card.v1"
 DEFAULT_MAX_INJECTED_CARD_BYTES = 4096
+ALLOWED_VISIBILITY_TIERS: frozenset[str] = frozenset({"L1", "L2", "L3"})
 
 _ALLOWED_CARD_TOP_KEYS: frozenset[str] = frozenset({
     "schema",
@@ -41,6 +43,7 @@ _ALLOWED_CARD_TOP_KEYS: frozenset[str] = frozenset({
     "methods",
     "assets",
     "notes",
+    "visibility_tier",
 })
 ALLOWED_CARD_TOP_KEYS: frozenset[str] = _ALLOWED_CARD_TOP_KEYS
 _ALLOWED_METHOD_KEYS: frozenset[str] = frozenset({
@@ -97,6 +100,12 @@ def validate_machine_card_doc(
         assets_v = card_doc["assets"]
         if not isinstance(assets_v, (list, Mapping)):
             errs.append("A1_CARD.json 'assets' must be a list or object")
+    if "visibility_tier" in card_doc:
+        vt_v = card_doc["visibility_tier"]
+        if not isinstance(vt_v, str) or vt_v not in ALLOWED_VISIBILITY_TIERS:
+            errs.append(
+                f"A1_CARD.json 'visibility_tier' must be one of {sorted(ALLOWED_VISIBILITY_TIERS)}, got {vt_v!r}"
+            )
 
     raw_bytes = len(json.dumps(card_doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if max_card_bytes > 0 and raw_bytes > int(max_card_bytes):
@@ -153,6 +162,7 @@ def build_compact_opening_card(
     max_card_bytes: int = DEFAULT_MAX_INJECTED_CARD_BYTES,
     enforce_ast_audit: bool = True,
     forbidden_tokens: Iterable[str] | None = None,
+    w1_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build a bounded machine-readable opening card for ``bundle_dir`` inside sandboxed builtins."""
     digest, manifest = compute_extension_bundle_digest(bundle_dir)
@@ -180,12 +190,20 @@ def build_compact_opening_card(
     card_errors: list[str] = []
     if help_doc.get("card_error"):
         card_errors.append(str(help_doc["card_error"]))
+    forb_set = frozenset(forbidden_tokens or ())
     nc_audit = audit_deliverable_bundle_non_code(
         bundle_root,
-        forbidden_case_tokens=frozenset(forbidden_tokens or ()),
+        forbidden_case_tokens=forb_set,
     )
     if not nc_audit["ok"]:
         card_errors.extend(nc_audit["violations"])
+    skills_audit = audit_skills_bundle(
+        bundle_root,
+        w1_dir=w1_dir,
+        forbidden_case_tokens=forb_set,
+    )
+    if not skills_audit["ok"]:
+        card_errors.extend(skills_audit["violations"])
     if explicit_card is not None:
         card_errors.extend(validate_machine_card_doc(explicit_card, max_card_bytes=budget or DEFAULT_MAX_INJECTED_CARD_BYTES))
         for m in explicit_card.get("methods") or ():
@@ -232,6 +250,8 @@ def build_compact_opening_card(
             card_out["notes"] = [str(n)[:320] for n in explicit_card["notes"][:12]]
         if explicit_card.get("assets"):
             card_out["assets"] = explicit_card["assets"]
+        if isinstance(explicit_card.get("visibility_tier"), str) and explicit_card["visibility_tier"] in ALLOWED_VISIBILITY_TIERS:
+            card_out["visibility_tier"] = explicit_card["visibility_tier"]
     else:
         all_methods_list = [
             {
@@ -264,6 +284,8 @@ def build_compact_opening_card(
             "truncated": True,
             "total_methods": len(all_methods_list),
         }
+        if card_out.get("visibility_tier"):
+            base_doc["visibility_tier"] = card_out["visibility_tier"]
 
         def _fits(doc_obj: Mapping[str, Any]) -> bool:
             return len(json.dumps(doc_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= budget
@@ -302,11 +324,14 @@ def build_compact_opening_card(
     return {
         "bundle_digest": digest,
         "card": card_out,
+        "visibility_tier": card_out.get("visibility_tier"),
         "all_methods": all_methods_list,
         "serialized_bytes": len(encoded),
         "max_card_bytes": int(max_card_bytes),
         "truncated": truncated,
-        "non_code_audit_ok": bool(nc_audit["ok"]),
+        "non_code_audit_ok": bool(nc_audit["ok"] and skills_audit["ok"]),
+        "skills_audit": skills_audit,
+        "skills_catalog": list(skills_audit.get("skills") or ()),
         "validation_errors": card_errors,
         "available_symbols": [f"ctx.ext.{k}" for k in sorted(methods_info.keys())],
         "manifest_files": sorted(manifest.keys()),
@@ -319,54 +344,70 @@ def format_opening_ext_card_text(
     max_card_bytes: int = DEFAULT_MAX_INJECTED_CARD_BYTES,
     enforce_ast_audit: bool = True,
     forbidden_tokens: Iterable[str] | None = None,
+    w1_dir: str | Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Render a compact, zero-turn-discovery text block for the Solver opening prompt (strictly <= max_card_bytes).
 
-    Supports BOTH Python ``ctx.ext`` extension bundles AND pure non-code experience/prior bundles
-    (``A1_CARD.json`` with ``methods: []``, ``notes``, ``assets``, and/or ``desk/*.md|*.json|*.npz``).
-    Non-code deliverables that fail Red-Line #1 / case-ID / prompt-injection audit are never injected.
+    Supports BOTH Python ``ctx.ext`` extension bundles, pure non-code experience/prior bundles
+    (``A1_CARD.json`` with ``methods: []``, ``notes``, ``assets``, and/or ``desk/*.md|*.json|*.npz``),
+    and semantic-free physical-fingerprint skills (``desk/skills/<id>.md`` surfaced solely via a
+    compact 1-line-per-card catalog for on-demand ``ctx.skills.read('<id>')``).
+    Non-code or skills deliverables that fail auditing are never injected (fail-closed).
     """
     info = build_compact_opening_card(
         bundle_dir,
         max_card_bytes=max_card_bytes,
         enforce_ast_audit=enforce_ast_audit,
         forbidden_tokens=forbidden_tokens,
+        w1_dir=w1_dir,
     )
     all_methods = info.get("all_methods") or []
     card_doc = info.get("card") if isinstance(info.get("card"), Mapping) else {}
-    # SSOT fail-closed gate (R2-P1-3): trust authoritative boolean from audit_deliverable_bundle_non_code!
-    if not bool(info.get("non_code_audit_ok", True)):
+    skills_audit = info.get("skills_audit") if isinstance(info.get("skills_audit"), Mapping) else {}
+    # SSOT fail-closed gate: trust authoritative booleans from non-code & skills auditors!
+    if not bool(info.get("non_code_audit_ok", True)) or not bool(skills_audit.get("ok", True)):
         return "", info
     manifest_files = [str(f) for f in (info.get("manifest_files") or ())]
+    # Exclude skills/*.md from generic Desk files hints so Solver NEVER bypasses ctx.skills.read('<id>')!
     non_code_assets = [
         f for f in manifest_files
         if f != "A1_CARD.json"
         and not f.endswith(".py")
+        and not f.startswith("skills/")
         and not Path(f).name.startswith((".", "_"))
     ]
+    skills_catalog = [s for s in (info.get("skills_catalog") or ()) if isinstance(s, Mapping) and s.get("id")]
     explicit_summary = str(card_doc.get("summary") or "").strip()
     explicit_notes = [str(n).strip() for n in (card_doc.get("notes") or ()) if str(n).strip()]
     explicit_assets = card_doc.get("assets")
-    has_non_code_surface = bool(explicit_summary) or bool(explicit_notes) or bool(explicit_assets) or bool(non_code_assets)
+    has_non_code_surface = (
+        bool(explicit_summary)
+        or bool(explicit_notes)
+        or bool(explicit_assets)
+        or bool(non_code_assets)
+        or bool(skills_catalog)
+    )
     if not all_methods and not has_non_code_surface:
         return "", info
 
     budget = int(max_card_bytes) if int(max_card_bytes) > 0 else DEFAULT_MAX_INJECTED_CARD_BYTES
+    vis_tier = info.get("visibility_tier")
+    tier_tag = f" [Tier {vis_tier}]" if isinstance(vis_tier, str) and vis_tier in ALLOWED_VISIBILITY_TIERS else ""
     if all_methods:
         header = (
-            f"[Available ctx.ext methods & advisory priors | bundle={info['bundle_digest'][:12]} | "
+            f"[Available ctx.ext methods & advisory priors{tier_tag} | bundle={info['bundle_digest'][:12]} | "
             f"optional researcher artifacts; frozen contract remains authoritative; inspect via ctx.ext.help()]\n"
         )
     else:
         header = (
-            f"[Advisory Experience & Prior Card | bundle={info['bundle_digest'][:12]} | "
+            f"[Advisory Experience & Prior Card{tier_tag} | bundle={info['bundle_digest'][:12]} | "
             f"optional researcher artifacts in desk/; frozen contract remains authoritative]\n"
         )
     if len(header.encode("utf-8")) > budget:
         compact_hdr = (
-            f"[ctx.ext {info['bundle_digest'][:12]}: call ctx.ext.help()]\n"
+            f"[ctx.ext{tier_tag} {info['bundle_digest'][:12]}: call ctx.ext.help()]\n"
             if all_methods
-            else f"[Advisory priors {info['bundle_digest'][:12]}: see desk/]\n"
+            else f"[Advisory priors{tier_tag} {info['bundle_digest'][:12]}: see desk/]\n"
         )
         return compact_hdr.encode("utf-8")[:budget].decode("utf-8", errors="ignore"), info
 
@@ -423,6 +464,15 @@ def format_opening_ext_card_text(
         ]
         _try_append(f"Desk files: {', '.join(asset_hints)}\n", reserve=footer_reserve if omitted > 0 else 0)
 
+    if skills_catalog:
+        sk_hdr = "Optional physical-fingerprint skills (call ctx.skills.read('<id>') ONLY when symptom matches):\n"
+        if _try_append(sk_hdr, reserve=footer_reserve if omitted > 0 else 0):
+            for sk in skills_catalog:
+                prims_s = ", ".join(str(p) for p in (sk.get("primitives") or ()))
+                sk_line = f"- {sk['id']}: {sk['fingerprint']} [uses: {prims_s}]\n"
+                if not _try_append(sk_line, reserve=footer_reserve if omitted > 0 else 0):
+                    break
+
     if omitted > 0:
         notice = f"... ({omitted} more methods; call ctx.ext.help() for full index)\n"
         if not _try_append(notice):
@@ -442,6 +492,7 @@ def run_extension_l0_smoke(
     max_card_bytes: int = DEFAULT_MAX_INJECTED_CARD_BYTES,
     enforce_ast_audit: bool = True,
     forbidden_tokens: Iterable[str] | None = None,
+    w1_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Method-specific zero-LLM L0 smoke validation inside sandboxed builtins (parity with _worker.py & service.py)."""
     violations: list[str] = []
@@ -504,12 +555,20 @@ def run_extension_l0_smoke(
             violations.append(f"uninspectable_signature:{short_sym}:{exc}")
 
     # Audit all non-code textual deliverables (A1_CARD.json, *.md, *.json, *.txt, etc.) for Red-Line #1 & anti-cheat
+    forb_smoke = frozenset(forbidden_tokens or ())
     nc_smoke_aud = audit_deliverable_bundle_non_code(
         bundle_dir,
-        forbidden_case_tokens=frozenset(forbidden_tokens or ()),
+        forbidden_case_tokens=forb_smoke,
     )
     if not nc_smoke_aud["ok"]:
         violations.extend(nc_smoke_aud["violations"])
+    sk_smoke_aud = audit_skills_bundle(
+        bundle_dir,
+        w1_dir=w1_dir,
+        forbidden_case_tokens=forb_smoke,
+    )
+    if not sk_smoke_aud["ok"]:
+        violations.extend(sk_smoke_aud["violations"])
 
     # Validate explicit A1_CARD.json if present
     card_path = Path(bundle_dir).resolve() / "A1_CARD.json"
@@ -583,6 +642,7 @@ def run_extension_l0_smoke(
 __all__ = [
     "ALLOWED_CARD_TOP_KEYS",
     "ALLOWED_METHOD_KEYS",
+    "ALLOWED_VISIBILITY_TIERS",
     "DEFAULT_MAX_INJECTED_CARD_BYTES",
     "MACHINE_CARD_SCHEMA",
     "build_compact_opening_card",

@@ -4,8 +4,8 @@ Treats a verified canonical `operation_library_v1` mocap clip (e.g. TACO or GRAB
 never EgoDex) as a zero-perception-error Stage 1 Frontend emitting the standard
 SHA-256-bound `video_only_frontend_manifest_v1` directory, then feeding straight
 into the existing Pass 1 Stage 2 -> Stage 3 -> Stage 4 pipeline:
-  - Reuses `joint_rgb.retarget` (`calibrated_retarget` + `fill_retarget` +
-    `smooth_work_center`) and `joint_rgb.bridge` (`build_bank` / `write_bank`).
+  - Reuses `pass1.retarget.sharpa` (`calibrated_retarget` + `fill_retarget` +
+    `smooth_work_center`) and `pass1.retarget.bank` (`build_bank` / `write_bank`).
   - Emits deterministic zero-LLM `VIDEO_SEMANTIC_SPEC.json` & `AUTHORING_STATE.json`
     strictly validated by `library.phase_interactions.validate` and
     `authoring_adapter.state.validate_spec`.
@@ -52,7 +52,7 @@ from frontend.evidence_provenance import (
     build_channel_provenance,
     classify_mocap_contact_provenance,
 )
-from frontend.known_meshes import inspect_obj_mesh
+from pass1.geometry.mesh_io import inspect_obj_mesh
 from frontend.real_rgb_bridge import (
     REAL_RGB_VIDEO_CAPTURE_SOURCE,
     export_aligned_real_rgb,
@@ -86,7 +86,7 @@ except ImportError:
         validate_rigid_se3_transform,
         verify_bound_camera_world_up,
     )
-from frontend.run import (
+from pass1.frontend.contracts import (
     _validate_hints_contract,
     bank_object,
     frontend_deployment,
@@ -95,8 +95,8 @@ from frontend.run import (
     write as write_json,
 )
 from frontend.source_identity import source_id
-from joint_rgb.appearance import appearance_dependencies, transform_obj
-from joint_rgb.bridge import build_bank, write_bank
+from pass1.geometry.appearance import appearance_dependencies, transform_obj
+from pass1.retarget.bank import build_bank, write_bank
 from library.common import load_clip, se3
 from library.phase_interactions import (
     AIRBORNE_ROLES,
@@ -1699,6 +1699,8 @@ def infer_entity_phases_and_load_groups(
     stationary_rot_rad: float = 0.14,
     min_phase_frames: int = 3,
     enforce_ballistic_physics: bool = True,
+    repair_unphysical_ballistic: bool = False,
+    weak_hand_prior: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Deterministically infer Pass 1 Stage 2 phases, initial_support, and hand hint phases.
 
@@ -1798,6 +1800,7 @@ def infer_entity_phases_and_load_groups(
         compute_passive_env_support_mask,
         infer_support_graph,
         precompute_support_geometry,
+        repair_unphysical_ballistic_phases,
         resolve_opening_initial_supports,
     )
 
@@ -1991,163 +1994,223 @@ def infer_entity_phases_and_load_groups(
             rel_rot = seg_poses[:, :3, :3] @ seg_poses[0, :3, :3].T
             rot_disp = float(Rotation.from_matrix(rel_rot).magnitude().max())
             is_stationary = bool(pos_disp <= stationary_pos_m and rot_disp <= stationary_rot_rad)
-            if is_stationary and oid in child_surface_indices:
+            child_active_motion = False
+            if oid in child_surface_indices:
                 try:
                     from pass1.frontend.articulated_mocap import child_motion_breaks_stationarity
                 except ImportError:
                     from frontend.articulated_mocap import child_motion_breaks_stationarity
 
-                if child_motion_breaks_stationarity(
-                    [ch for ch, _ in child_surface_indices[oid]],
-                    s,
-                    e,
-                    stationary_pos_m=float(stationary_pos_m),
-                    stationary_rot_rad=float(stationary_rot_rad),
-                ):
+                child_active_motion = bool(
+                    child_motion_breaks_stationarity(
+                        [ch for ch, _ in child_surface_indices[oid]],
+                        s,
+                        e,
+                        stationary_pos_m=float(stationary_pos_m),
+                        stationary_rot_rad=float(stationary_rot_rad),
+                    )
+                )
+                if child_active_motion:
                     is_stationary = False
 
             support_entities = [support] if support else []
             ballistic = False
             interactions: list[dict[str, Any]] = []
 
+            def _select_weak_prior_steady_holders() -> list[int]:
+                """SSOT holder filter for weak_hand_prior=True (shared by airborne & articulated-motion phases).
+
+                Drops unmeasured mid-clip boundary-grazing secondary hands whenever at least one steady
+                driving hand is present, while keeping all active hands when every hand is transitioning.
+                """
+                unmeasured_transition_hands: set[int] = set()
+                for hi_t in active_hands:
+                    cinfo_hi = classify_mocap_contact_provenance(
+                        has_label=pair_has_label.get((hand_sides[hi_t], oid), False),
+                        upstream_contact_provenance=contact_provenance,
+                    )
+                    if cinfo_hi.get("measured"):
+                        continue
+                    enters_mid_clip = s > 0 and not bool(contact_bool[s - 1, hi_t, oi])
+                    exits_mid_clip = (e + 1) < n_frames and not bool(contact_bool[e + 1, hi_t, oi])
+                    if enters_mid_clip or exits_mid_clip:
+                        unmeasured_transition_hands.add(hi_t)
+                steady = [hi_t for hi_t in active_hands if hi_t not in unmeasured_transition_hands]
+                return steady if steady else list(active_hands)
+
             if not support_entities and not active_hands:
                 # Airborne without hand contact -> ballistic (non-stationary).
                 ballistic = True
                 is_stationary = False
             elif not support_entities:
-                # Airborne with hand contact: preserve true is_stationary (hovering holds are legal!)
-                # and infer orthogonal mechanics roles (bimanual_grasp / support / grasp) purely from geometry.
-                geom_by_hand: dict[int, dict[str, Any]] = {
-                    hi: _analyze_hand_span_geometry(
-                        hand_keypoints_21[s : e + 1, hi],
-                        seg_poses,
-                        sidx,
-                        region_query_cache=region_query_cache,
-                        frame_offset=s,
-                        hand_idx=hi,
-                        obj_idx=oi,
-                    )
-                    for hi in active_hands
-                }
-                bimanual_hands: set[int] = set()
-                if len(active_hands) >= 2:
-                    for idx_a in range(len(active_hands)):
-                        for idx_b in range(idx_a + 1, len(active_hands)):
-                            ha, hb = active_hands[idx_a], active_hands[idx_b]
-                            ga, gb = geom_by_hand[ha], geom_by_hand[hb]
-                            # Only form a bimanual_grasp pair when NEITHER hand independently holds the
-                            # object via single-hand opposition; otherwise an incidental 1-finger touch on
-                            # the opposite side hijacks the primary holder into bimanual_grasp.
-                            if ga["has_single_hand_opposition"] or gb["has_single_hand_opposition"]:
-                                continue
-                            both_valid = ga["hand_dirs_valid"] & gb["hand_dirs_valid"]
-                            if np.any(both_valid):
-                                cross_cos = float(
-                                    np.median(
-                                        np.einsum(
-                                            "ti,ti->t",
-                                            ga["hand_dirs_world"][both_valid],
-                                            gb["hand_dirs_world"][both_valid],
+                if weak_hand_prior:
+                    # Estimated/monocular 3D hand tracks (hand_3d_gt_available=False) carry 20-60 mm depth
+                    # noise and zero tactile measurement: never fabricate brittle single-finger opposing
+                    # grasp/support pairs from noisy HaWoR fingertips. Emit frozen-contract-compliant union
+                    # role="regrasp" (requiring >=0.05 N continuous hand load across >=80% replay coverage,
+                    # SSOT aligned with support_graph.repair_unphysical_ballistic_phases) for steady airborne
+                    # holder(s), dropping unmeasured boundary-grazing secondary hands when a steady holder exists.
+                    union_groups = [[str(r)] for r in SEMANTIC_REGIONS]
+                    for hi in _select_weak_prior_steady_holders():
+                        interactions.append(
+                            {
+                                "hand": hand_sides[hi],
+                                "role": "regrasp",
+                                "load_groups": [list(g) for g in union_groups],
+                            }
+                        )
+                else:
+                    # Optical mocap (hand_3d_gt_available=True): preserve true is_stationary (hovering holds are legal!)
+                    # and infer orthogonal mechanics roles (bimanual_grasp / support / grasp) purely from 3D geometry.
+                    geom_by_hand: dict[int, dict[str, Any]] = {
+                        hi: _analyze_hand_span_geometry(
+                            hand_keypoints_21[s : e + 1, hi],
+                            seg_poses,
+                            sidx,
+                            region_query_cache=region_query_cache,
+                            frame_offset=s,
+                            hand_idx=hi,
+                            obj_idx=oi,
+                        )
+                        for hi in active_hands
+                    }
+                    bimanual_hands: set[int] = set()
+                    if len(active_hands) >= 2:
+                        for idx_a in range(len(active_hands)):
+                            for idx_b in range(idx_a + 1, len(active_hands)):
+                                ha, hb = active_hands[idx_a], active_hands[idx_b]
+                                ga, gb = geom_by_hand[ha], geom_by_hand[hb]
+                                # Only form a bimanual_grasp pair when NEITHER hand independently holds the
+                                # object via single-hand opposition; otherwise an incidental 1-finger touch on
+                                # the opposite side hijacks the primary holder into bimanual_grasp.
+                                if ga["has_single_hand_opposition"] or gb["has_single_hand_opposition"]:
+                                    continue
+                                both_valid = ga["hand_dirs_valid"] & gb["hand_dirs_valid"]
+                                if np.any(both_valid):
+                                    cross_cos = float(
+                                        np.median(
+                                            np.einsum(
+                                                "ti,ti->t",
+                                                ga["hand_dirs_world"][both_valid],
+                                                gb["hand_dirs_world"][both_valid],
+                                            )
                                         )
                                     )
-                                )
-                            elif (
-                                ga["hand_mean_dir_world"] is not None
-                                and gb["hand_mean_dir_world"] is not None
-                            ):
-                                cross_cos = float(
-                                    np.dot(ga["hand_mean_dir_world"], gb["hand_mean_dir_world"])
-                                )
-                            else:
-                                cross_cos = None
-                            if cross_cos is not None and cross_cos <= REHEARSAL_OPPOSITION_COS_MAX:
-                                bimanual_hands.add(ha)
-                                bimanual_hands.add(hb)
+                                elif (
+                                    ga["hand_mean_dir_world"] is not None
+                                    and gb["hand_mean_dir_world"] is not None
+                                ):
+                                    cross_cos = float(
+                                        np.dot(ga["hand_mean_dir_world"], gb["hand_mean_dir_world"])
+                                    )
+                                else:
+                                    cross_cos = None
+                                if cross_cos is not None and cross_cos <= REHEARSAL_OPPOSITION_COS_MAX:
+                                    bimanual_hands.add(ha)
+                                    bimanual_hands.add(hb)
 
-                raw_roles: dict[int, str] = {}
-                independent_holders: set[int] = set()
-                for hi in active_hands:
-                    geom = geom_by_hand[hi]
-                    if hi in bimanual_hands:
-                        raw_roles[hi] = "bimanual_grasp"
-                    elif geom["has_single_hand_opposition"]:
-                        raw_roles[hi] = "grasp"
-                        independent_holders.add(hi)
-                    else:
-                        region_up_z = geom["region_upward_z"]
-                        underneath_active = [
-                            r for r in geom["active"]
-                            if region_up_z.get(r) is not None
-                            and float(region_up_z[r]) >= REHEARSAL_SUPPORT_UPWARD_Z_MIN
-                        ]
-                        hand_up_z = geom["hand_upward_z_median"]
-                        if underneath_active and (
-                            geom["active"][0] in underneath_active
-                            or (hand_up_z is not None and hand_up_z >= REHEARSAL_SUPPORT_UPWARD_Z_MIN)
-                        ):
-                            raw_roles[hi] = "support"
+                    raw_roles: dict[int, str] = {}
+                    independent_holders: set[int] = set()
+                    for hi in active_hands:
+                        geom = geom_by_hand[hi]
+                        if hi in bimanual_hands:
+                            raw_roles[hi] = "bimanual_grasp"
+                        elif geom["has_single_hand_opposition"]:
+                            raw_roles[hi] = "grasp"
                             independent_holders.add(hi)
-                for hi in active_hands:
-                    if hi not in raw_roles:
-                        # If another hand already provides a valid independent airborne hold, keep a
-                        # non-opposing non-underneath secondary hand as "contact" instead of fabricating
-                        # a second single-hand opposing grasp.
-                        raw_roles[hi] = "contact" if (independent_holders or len(bimanual_hands) >= 2) else "grasp"
+                        else:
+                            region_up_z = geom["region_upward_z"]
+                            underneath_active = [
+                                r for r in geom["active"]
+                                if region_up_z.get(r) is not None
+                                and float(region_up_z[r]) >= REHEARSAL_SUPPORT_UPWARD_Z_MIN
+                            ]
+                            hand_up_z = geom["hand_upward_z_median"]
+                            if underneath_active and (
+                                geom["active"][0] in underneath_active
+                                or (hand_up_z is not None and hand_up_z >= REHEARSAL_SUPPORT_UPWARD_Z_MIN)
+                            ):
+                                raw_roles[hi] = "support"
+                                independent_holders.add(hi)
+                    for hi in active_hands:
+                        if hi not in raw_roles:
+                            # If another hand already provides a valid independent airborne hold, keep a
+                            # non-opposing non-underneath secondary hand as "contact" instead of fabricating
+                            # a second single-hand opposing grasp.
+                            raw_roles[hi] = "contact" if (independent_holders or len(bimanual_hands) >= 2) else "grasp"
 
-                # When contact provenance is unmeasured/proximity-derived (not tactile-measured),
-                # coarse proximity labels lead real skin contact by 1-4 frames on approach/release.
-                # If another steady hand already provides a valid airborne hold (preserving frozen
-                # phase_interactions.validate's has_airborne_hold), downgrade an unmeasured
-                # boundary-transitioning secondary hand to observed role="contact" so the frozen
-                # contract never deadlocks against Real RGB on approach/release timing.
-                unmeasured_transition_hands: set[int] = set()
-                for hi in active_hands:
-                    cinfo_hi = classify_mocap_contact_provenance(
-                        has_label=pair_has_label.get((hand_sides[hi], oid), False),
-                        upstream_contact_provenance=contact_provenance,
-                    )
-                    if cinfo_hi.get("measured"):
-                        continue
-                    enters_mid_clip = s > 0 and not bool(contact_bool[s - 1, hi, oi])
-                    exits_mid_clip = (e + 1) < n_frames and not bool(contact_bool[e + 1, hi, oi])
-                    if enters_mid_clip or exits_mid_clip:
-                        unmeasured_transition_hands.add(hi)
+                    # When contact provenance is unmeasured/proximity-derived (not tactile-measured),
+                    # coarse proximity labels lead real skin contact by 1-4 frames on approach/release.
+                    # If another steady hand already provides a valid airborne hold (preserving frozen
+                    # phase_interactions.validate's has_airborne_hold), downgrade an unmeasured
+                    # boundary-transitioning secondary hand to observed role="contact" so the frozen
+                    # contract never deadlocks against Real RGB on approach/release timing.
+                    unmeasured_transition_hands: set[int] = set()
+                    for hi in active_hands:
+                        cinfo_hi = classify_mocap_contact_provenance(
+                            has_label=pair_has_label.get((hand_sides[hi], oid), False),
+                            upstream_contact_provenance=contact_provenance,
+                        )
+                        if cinfo_hi.get("measured"):
+                            continue
+                        enters_mid_clip = s > 0 and not bool(contact_bool[s - 1, hi, oi])
+                        exits_mid_clip = (e + 1) < n_frames and not bool(contact_bool[e + 1, hi, oi])
+                        if enters_mid_clip or exits_mid_clip:
+                            unmeasured_transition_hands.add(hi)
 
-                steady_single_holders = {
-                    hi for hi in active_hands
-                    if raw_roles[hi] in ("grasp", "support", "regrasp")
-                    and hi not in unmeasured_transition_hands
-                }
-                for hi in active_hands:
-                    side = hand_sides[hi]
-                    geom = geom_by_hand[hi]
-                    role = raw_roles[hi]
-                    if (
-                        len(active_hands) >= 2
-                        and steady_single_holders
-                        and hi in unmeasured_transition_hands
-                        and hi not in steady_single_holders
-                    ):
-                        # Never leave a lone bimanual_grasp partner behind; if hi was in
-                        # bimanual_hands, steady_single_holders already satisfies airborne hold.
-                        role = "contact"
-                    load_groups = _select_load_groups_from_geometry(geom, role=role)
-                    interactions.append(
-                        {
-                            "hand": side,
-                            "role": role,
-                            "load_groups": load_groups,
-                        }
-                    )
-                # Guard: if downgrading left only 1 bimanual_grasp hand (while steady_single_holders holds),
-                # normalize any orphan bimanual_grasp to "contact" to strictly satisfy phase_interactions.validate().
-                bm_idxs = [idx_i for idx_i, inter in enumerate(interactions) if inter["role"] == "bimanual_grasp"]
-                if len(bm_idxs) == 1:
-                    orphan_hi = active_hands[bm_idxs[0]]
-                    interactions[bm_idxs[0]]["role"] = "contact"
-                    interactions[bm_idxs[0]]["load_groups"] = _select_load_groups_from_geometry(
-                        geom_by_hand[orphan_hi], role="contact"
-                    )
+                    steady_single_holders = {
+                        hi for hi in active_hands
+                        if raw_roles[hi] in ("grasp", "support", "regrasp")
+                        and hi not in unmeasured_transition_hands
+                    }
+                    for hi in active_hands:
+                        side = hand_sides[hi]
+                        geom = geom_by_hand[hi]
+                        role = raw_roles[hi]
+                        if (
+                            len(active_hands) >= 2
+                            and steady_single_holders
+                            and hi in unmeasured_transition_hands
+                            and hi not in steady_single_holders
+                        ):
+                            # Never leave a lone bimanual_grasp partner behind; if hi was in
+                            # bimanual_hands, steady_single_holders already satisfies airborne hold.
+                            role = "contact"
+                        load_groups = _select_load_groups_from_geometry(geom, role=role)
+                        interactions.append(
+                            {
+                                "hand": side,
+                                "role": role,
+                                "load_groups": load_groups,
+                            }
+                        )
+                    # Guard: if downgrading left only 1 bimanual_grasp hand (while steady_single_holders holds),
+                    # normalize any orphan bimanual_grasp to "contact" to strictly satisfy phase_interactions.validate().
+                    bm_idxs = [idx_i for idx_i, inter in enumerate(interactions) if inter["role"] == "bimanual_grasp"]
+                    if len(bm_idxs) == 1:
+                        orphan_hi = active_hands[bm_idxs[0]]
+                        interactions[bm_idxs[0]]["role"] = "contact"
+                        interactions[bm_idxs[0]]["load_groups"] = _select_load_groups_from_geometry(
+                            geom_by_hand[orphan_hi], role="contact"
+                        )
+            elif weak_hand_prior:
+                # Supported phase under estimated/monocular hand prior:
+                # - Never fabricate unmeasured per-finger role="contact" force gates on parked/resting rigid
+                #   objects or pre-lift approaches (final_review.py hard-fails unloaded contact fingers!).
+                # - When an articulated child link is actively moving on a supported base (e.g., closing a
+                #   laptop lid or pulling a drawer), emit union role="regrasp" (valid for non-stationary
+                #   supported phases in phase_interactions.validate) so passive_equilibrium.py and Pass-2
+                #   preserve the driving hand(s) without brittle single-finger hallucinations.
+                if child_active_motion and active_hands:
+                    union_groups = [[str(r)] for r in SEMANTIC_REGIONS]
+                    for hi in _select_weak_prior_steady_holders():
+                        interactions.append(
+                            {
+                                "hand": hand_sides[hi],
+                                "role": "regrasp",
+                                "load_groups": [list(g) for g in union_groups],
+                            }
+                        )
             else:
                 for hi in active_hands:
                     side = hand_sides[hi]
@@ -2224,6 +2287,27 @@ def infer_entity_phases_and_load_groups(
         entities_kind_map[str(rev_name)] = "static"
     for oid in object_ids:
         entities_kind_map[str(oid)] = "free"
+    if repair_unphysical_ballistic:
+        static_id_set = {eid for eid, k in entities_kind_map.items() if k == "static"}
+        repair_unphysical_ballistic_phases(
+            entity_phases=entity_phases,
+            object_ids=object_ids,
+            object_poses=object_poses,
+            timestamps=timestamps,
+            hand_sides=hand_sides,
+            hand_keypoints_21=hand_keypoints_21,
+            surface_indices=surface_indices,
+            query_closest_to_surface=_query_closest_to_surface,
+            com_local_by_object=support_graph["com_local_by_object"],
+            geom_min_dist=support_graph["geom_min_dist"],
+            unmeasured_mask=unmeasured_mask,
+            static_ids=static_id_set,
+            initial_support_clearance_m=float(initial_support_clearance_m),
+            stationary_pos_m=float(stationary_pos_m),
+            stationary_rot_rad=float(stationary_rot_rad),
+            support_geom=support_geom,
+            child_surface_indices=child_surface_indices if child_surface_indices else None,
+        )
     opening_map = {str(oid): entity_phases[oid]["phases"][0] for oid in object_ids}
     resolved_init_all, _topo_order = resolve_opening_initial_supports(entities_kind_map, opening_map)
     for oid in object_ids:
@@ -2349,16 +2433,16 @@ def _run_default_retarget(
     retarget_dir: Path,
     deployment: Mapping[str, Any],
 ) -> None:
-    """Invoke the existing calibrated Sharpa SDK retargeter (`joint_rgb.retarget`)."""
+    """Invoke the calibrated Sharpa SDK retargeter (`pass1.retarget.sharpa`)."""
     hand_python = deployment.get("hand_python")
     hand_root = deployment.get("hand_root")
     if not hand_python or not hand_root:
-        raise ValueError("Deployment requires 'hand_python' and 'hand_root' to run joint_rgb.retarget")
+        raise ValueError("Deployment requires 'hand_python' and 'hand_root' to run pass1.retarget.sharpa")
     cmd = [
         str(hand_python),
         "-B",
         "-m",
-        "joint_rgb.retarget",
+        "pass1.retarget.sharpa",
         "--input",
         str(prepared_dir),
         "--run",
@@ -2378,7 +2462,7 @@ def _run_default_retarget(
     completed = subprocess.run(cmd, cwd=str(PIPELINE_ROOT), env=env, capture_output=True, text=True)
     if completed.returncode != 0:
         raise RuntimeError(
-            f"joint_rgb.retarget failed (exit {completed.returncode}):\n"
+            f"pass1.retarget.sharpa failed (exit {completed.returncode}):\n"
             f"STDOUT:\n{completed.stdout[-2000:]}\nSTDERR:\n{completed.stderr[-2000:]}"
         )
 
@@ -2616,6 +2700,8 @@ def build_mocap_frontend(
     # workspace & virtual rendering while mounting child links as `parts` on parent entities.
     raw_render_object_ids = list(object_ids)
     raw_render_obj_poses = shifted_obj_poses
+    raw_contact_arr = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
+    obs_audit_record: dict[str, Any] | None = None
     auto_mech_report_record: dict[str, Any] | None = None
     mech_spec_record: dict[str, Any] | None = None
     ambiguous_mech_pairs: list[dict[str, Any]] = []
@@ -2625,96 +2711,31 @@ def build_mocap_frontend(
                 f"Unsupported articulated_mechanisms string {articulated_mechanisms!r}; expected 'auto'"
             )
         try:
-            from pass1.scene_adapter.auto_mechanism_discovery import (
-                VALID_AMBIGUOUS_POLICIES,
-                discover_articulated_mechanisms,
-                resolve_deployment_mass_priors,
-                seed_missing_parent_masses,
-            )
+            from pass1.scene_adapter.layer_a_discovery import run_layer_a_mechanism_discovery
         except ImportError:
-            from scene_adapter.auto_mechanism_discovery import (
-                VALID_AMBIGUOUS_POLICIES,
-                discover_articulated_mechanisms,
-                resolve_deployment_mass_priors,
-                seed_missing_parent_masses,
-            )
-        if ambiguous_mechanism_policy not in VALID_AMBIGUOUS_POLICIES:
-            raise ValueError(
-                f"Unsupported ambiguous_mechanism_policy={ambiguous_mechanism_policy!r}; "
-                f"expected one of {VALID_AMBIGUOUS_POLICIES}"
-            )
+            from scene_adapter.layer_a_discovery import run_layer_a_mechanism_discovery
         dep_sa = deployment.get("backend", deployment).get("scene_adapter", {})
         dep_phys = dep_sa.get("physics") if isinstance(dep_sa, Mapping) else {}
-        priors = resolve_deployment_mass_priors(dep_phys)
-        poses_map = {oid: shifted_obj_poses[:, oi] for oi, oid in enumerate(object_ids)}
         meshes_map = {oid: (object_vertices[oid], object_faces[oid]) for oid in object_ids}
-        auto_report = discover_articulated_mechanisms(
-            poses_map,
-            meshes_by_obj=meshes_map,
-            explicit_masses_kg=object_masses,
-            density_kg_m3=priors["density_kg_m3"] if priors["default_mass_mode"] != "fixed" else None,
-            mass_clamp_kg=priors["mass_clamp_kg"],
-            fallback_mass_kg=priors["fallback_mass_kg"],
-        )
-        # Also run purely geometric static rigid-attachment discovery (P1 gravity unsupportable /
-        # P2 friction-cone impossibility) on remaining unclaimed objects.
-        try:
-            from pass1.scene_adapter.rigid_attachment import discover_rigid_attachments
-        except ImportError:
-            from scene_adapter.rigid_attachment import discover_rigid_attachments
-        claimed_1dof_children = [
-            str(m["child_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
-        ]
-        claimed_1dof_parents = [
-            str(m["parent_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
-        ]
-        raw_contact_for_attach = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
-        rigid_attach_report = discover_rigid_attachments(
-            object_ids,
-            shifted_obj_poses,
+        layer_a = run_layer_a_mechanism_discovery(
+            object_ids=object_ids,
+            shifted_obj_poses=shifted_obj_poses,
             meshes_by_obj=meshes_map,
             timestamps=pts_s,
             z_table_m=0.0,
-            contact=raw_contact_for_attach,
-            hand_keypoints_21=hand_kp_21_world,
-            claimed_children=claimed_1dof_children,
-            claimed_parents=claimed_1dof_parents,
+            explicit_masses_kg=object_masses,
             physics_cfg=dep_phys,
+            contact=raw_contact_arr,
+            hand_keypoints_21=hand_kp_21_world,
+            object_valid=raw_obj_valid,
+            ambiguous_mechanism_policy=ambiguous_mechanism_policy,
+            artifact_dir=out / "inputs",
         )
-        auto_report["rigid_attachments"] = rigid_attach_report
-        if rigid_attach_report["attachment_specs"]:
-            auto_report["mechanism_spec"]["articulated_mechanisms"].extend(
-                rigid_attach_report["attachment_specs"]
-            )
-            # Remove newly rigidly attached pairs from ambiguous_pairs so they are not double-flagged.
-            attached_keys = {
-                (str(r["parent_id"]), str(r["child_id"])) for r in rigid_attach_report["attachment_specs"]
-            }
-            auto_report["ambiguous_pairs"] = [
-                p for p in auto_report["ambiguous_pairs"]
-                if (str(p.get("parent_id")), str(p.get("child_id"))) not in attached_keys
-                and (str(p.get("child_id")), str(p.get("parent_id"))) not in attached_keys
-            ]
-        inputs_dir_auto = out / "inputs"
-        inputs_dir_auto.mkdir(parents=True, exist_ok=True)
-        auto_report_path = inputs_dir_auto / "AUTO_MECHANISM_REPORT.json"
-        mech_spec_path = inputs_dir_auto / "MECHANISM_SPEC.json"
-        serializable_report = {k: v for k, v in auto_report.items() if k != "accepted_high_conf"}
-        serializable_report["accepted_high_conf"] = [
-            {k: v for k, v in r.items() if k != "fit"} for r in auto_report["accepted_high_conf"]
-        ]
-        write_json(auto_report_path, serializable_report)
-        write_json(mech_spec_path, auto_report["mechanism_spec"])
-        auto_mech_report_record = _file_record(auto_report_path)
-        mech_spec_record = _file_record(mech_spec_path)
-        ambiguous_mech_pairs = list(auto_report["ambiguous_pairs"])
-        if ambiguous_mech_pairs and ambiguous_mechanism_policy == "fail_closed":
-            pairs_lbl = [f"{p['parent_id']}->{p['child_id']}" for p in ambiguous_mech_pairs]
-            raise ValueError(
-                f"Ambiguous articulated mechanism candidates {pairs_lbl} require adjudication "
-                f"(ambiguous_mechanism_policy='fail_closed'); inspect {auto_report_path}"
-            )
-        eff_articulated_decls = list(auto_report["mechanism_spec"]["articulated_mechanisms"])
+        obs_audit_record = _file_record(layer_a["artifact_paths"]["track_observability_audit"])
+        auto_mech_report_record = _file_record(layer_a["artifact_paths"]["auto_mechanism_report"])
+        mech_spec_record = _file_record(layer_a["artifact_paths"]["mechanism_spec"])
+        ambiguous_mech_pairs = list(layer_a["ambiguous_pairs"])
+        eff_articulated_decls = list(layer_a["mechanism_specs"])
     else:
         eff_articulated_decls = (
             list(articulated_mechanisms)
@@ -2723,7 +2744,6 @@ def build_mocap_frontend(
         )
     articulated_folded: dict[str, Any] | None = None
     articulated_artifact_files: dict[str, dict[str, Any]] = {}
-    raw_contact_arr = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
     if eff_articulated_decls:
         try:
             from pass1.frontend.articulated_mocap import (
@@ -3373,7 +3393,7 @@ def build_mocap_frontend(
             f"Retarget hand_sides {retarget_binding.get('hand_sides')!r} != clip hands {sides!r}"
         )
 
-    # 8. Build reference banks via existing joint_rgb.bridge for full RGB frontend parity.
+    # 8. Build reference banks via pass1.retarget.bank for canonical frontend parity.
     artifacts_map: dict[str, dict[str, Any]] = {
         "intrinsics": _file_record(intrinsics_path),
         "timeline": _file_record(timeline_path),
@@ -3532,13 +3552,14 @@ def build_mocap_frontend(
         "mocap_contact_npz": _file_record(mocap_contact_path) if mocap_contact_path is not None else None,
         "contact_provenance": contact_info["channel_source"],
         "upstream_contact_provenance": contact_info["upstream_contact_provenance"],
-        "retarget_backend": "joint_rgb.retarget" if retarget_fn is None else "injected_retarget_fn",
+        "retarget_backend": "pass1.retarget.sharpa" if retarget_fn is None else "injected_retarget_fn",
     }
     if articulated_folded and articulated_artifact_files:
         mocap_provenance["articulated_mechanisms"] = copy.deepcopy(articulated_artifact_files["articulated_mechanisms"])
         mocap_provenance["passive_joint_names"] = list(articulated_folded["passive_joint_names"])
         mocap_provenance["articulated_records"] = copy.deepcopy(articulated_folded["records"])
     if auto_mech_report_record is not None:
+        mocap_provenance["track_observability_audit"] = copy.deepcopy(obs_audit_record)
         mocap_provenance["auto_mechanism_report"] = copy.deepcopy(auto_mech_report_record)
         mocap_provenance["mechanism_spec"] = copy.deepcopy(mech_spec_record)
         mocap_provenance["ambiguous_mechanism_pairs"] = copy.deepcopy(ambiguous_mech_pairs)
@@ -3831,6 +3852,9 @@ def build_mocap_semantic_spec_and_state(
         raise ValueError("Reviewed static support missing from the bound scene")
     articulated_children_s2 = None
     art_rec = prov.get("articulated_mechanisms") if isinstance(prov, Mapping) else None
+    if not (isinstance(art_rec, Mapping) and art_rec.get("path")):
+        rprov = front.get("recon_provenance") if isinstance(front.get("recon_provenance"), Mapping) else {}
+        art_rec = rprov.get("articulated_mechanisms") if isinstance(rprov, Mapping) else None
     if isinstance(art_rec, Mapping) and art_rec.get("path"):
         try:
             from pass1.frontend.articulated_mocap import load_articulated_children_for_stage2
@@ -3843,6 +3867,9 @@ def build_mocap_semantic_spec_and_state(
             checked_fn=checked,
             read_json_fn=read_json,
         )
+    from harness.pass1_loader import resolve_hand_reference_provenance
+
+    hand_3d_gt_available = bool(resolve_hand_reference_provenance(manifest=front)["hand_3d_gt_available"])
     entity_phases, _, _ = infer_entity_phases_and_load_groups(
         reviewed_supports=reviews,
         object_ids=free_entity_ids,
@@ -3855,6 +3882,9 @@ def build_mocap_semantic_spec_and_state(
         worktop_id=worktop_id,
         contact=contact_arr,
         contact_provenance=upstream_contact_prov if isinstance(upstream_contact_prov, str) else None,
+        enforce_ballistic_physics=True,
+        repair_unphysical_ballistic=not hand_3d_gt_available,
+        weak_hand_prior=not hand_3d_gt_available,
         articulated_children=articulated_children_s2,
     )
 

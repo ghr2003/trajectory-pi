@@ -17,6 +17,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from verifier.provider_auth import is_codex_subscription_provider
+
 from .capture import UNKNOWN
 from .eligibility import POOL_NEGATIVE, POOL_POSITIVE, POOL_QUARANTINE, strictest_pool
 from .index import IndexQueryConfig, MultiModalIndex
@@ -474,6 +476,14 @@ class MemoryAdvisor:
         review_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         kinematic_mirror_map: Mapping[str, Any] | None = None,
         artifact_dir: str | Path | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking: str | None = None,
+        auth_path: str | Path | None = None,
+        models_path: str | Path | None = None,
+        credential_path: str | Path | None = None,
+        base_url: str | None = None,
+        api: str | None = None,
     ) -> None:
         self._store = store
         self._index = index or MultiModalIndex()
@@ -490,6 +500,14 @@ class MemoryAdvisor:
         self._review_fn = review_fn
         self._kinematic_mirror_map = dict(kinematic_mirror_map) if isinstance(kinematic_mirror_map, Mapping) else None
         self._artifact_dir = Path(artifact_dir).resolve() if artifact_dir is not None else (store.run_root / 'repair' / 'motor_memory_cache')
+        self._provider = str(provider).strip() if isinstance(provider, str) and provider.strip() else None
+        self._model = str(model).strip() if isinstance(model, str) and model.strip() else None
+        self._thinking = str(thinking).strip() if isinstance(thinking, str) and thinking.strip() else None
+        self._auth_path = str(Path(auth_path).expanduser().resolve()) if auth_path else None
+        self._models_path = str(Path(models_path).expanduser().resolve()) if models_path else None
+        self._credential_path = str(Path(credential_path).expanduser().resolve()) if credential_path else None
+        self._base_url = str(base_url).strip() if isinstance(base_url, str) and base_url.strip() else None
+        self._api = str(api).strip() if isinstance(api, str) and api.strip() else None
         self._lock = threading.Lock()
         self._offers: dict[str, dict[str, Any]] = {}
         self._max_offers = 32
@@ -601,6 +619,22 @@ class MemoryAdvisor:
                 for h in hits
             ],
         }
+        if self._provider:
+            review_req['provider'] = self._provider
+        if self._model:
+            review_req['model'] = self._model
+        if self._thinking:
+            review_req['thinking'] = self._thinking
+        if self._auth_path:
+            review_req['auth_path'] = self._auth_path
+        if self._models_path:
+            review_req['models_path'] = self._models_path
+        if self._credential_path and (not self._provider or is_codex_subscription_provider(self._provider)):
+            review_req['credential_path'] = self._credential_path
+        if self._base_url:
+            review_req['base_url'] = self._base_url
+        if self._api:
+            review_req['api'] = self._api
 
         try:
             review_out = self._invoke_isolated_review(review_req)

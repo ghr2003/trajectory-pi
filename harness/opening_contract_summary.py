@@ -464,9 +464,140 @@ def build_scene_hand_physics_cards(
     return hand_chains, physics_card
 
 
+def build_source_trust_summary(
+    provenance_doc: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Build SSOT 3-tier ``source_trust`` block strictly from ``resolve_hand_reference_provenance`` output.
+
+    - Track-1 Optical Mocap (``hand_3d_gt_available=True``): ``hand_prior="mocap_gt"`` (zero behavior change).
+    - Track-2/3 Estimated (``hand_3d_gt_available=False``): ``hand_prior="monocular_weak_prior"`` with explicit
+      blind-word-sanitized guidance anchoring placement & posture on Real RGB + physics contact balance.
+    """
+    prov = provenance_doc if isinstance(provenance_doc, Mapping) else {}
+    raw_gt = prov.get("hand_3d_gt_available")
+    hand_gt = True if raw_gt is None else bool(raw_gt)
+    raw_prov = _sanitize_blind_token(prov.get("provenance") or ("optical_mocap" if hand_gt else "monocular_rgb_estimated"))
+    raw_src = _sanitize_blind_token(prov.get("source") or "default_optical_mocap")
+
+    if hand_gt:
+        return {
+            "scene_geometry": "frozen_verified",
+            "object_track": "target_anchor",
+            "hand_prior": "mocap_gt",
+            "hand_3d_gt_available": True,
+            "provenance": raw_prov or "optical_mocap",
+            "provenance_source": raw_src or "default_optical_mocap",
+        }
+    return {
+        "scene_geometry": "frozen_verified",
+        "object_track": "target_anchor",
+        "hand_prior": "monocular_weak_prior",
+        "hand_3d_gt_available": False,
+        "provenance": raw_prov or "monocular_rgb_estimated",
+        "provenance_source": raw_src or "estimated",
+        "guidance": _sanitize_blind_token(
+            "Scene geometry/worktop are frozen_verified and object_track is target_anchor; "
+            "3D hand_prior is monocular/estimated (weak prior) — anchor contact placement & whole-hand "
+            "posture on Real RGB + physics contact balance rather than chasing Stage-3 hand drift."
+        ),
+    }
+
+
+def format_opening_checkup_lines(opening_summary: Mapping[str, Any]) -> list[str]:
+    """Pure deterministic 3-line Turn-0 checkup formatted strictly from existing ``opening_summary`` fields.
+
+    Zero secondary physics/simulation computation; shared SSOT across Production Pass-2 and Research Lab A/B.
+    """
+    if not isinstance(opening_summary, Mapping):
+        return []
+
+    st = opening_summary.get("source_trust") if isinstance(opening_summary.get("source_trust"), Mapping) else {}
+    ep = opening_summary.get("evidence_preflight") if isinstance(opening_summary.get("evidence_preflight"), Mapping) else {}
+    hand_prior = _sanitize_blind_token(st.get("hand_prior") or "mocap_gt")
+    scene_geo = _sanitize_blind_token(st.get("scene_geometry") or "frozen_verified")
+    obj_anchor = _sanitize_blind_token(st.get("object_track") or "target_anchor")
+    mod_parts: list[str] = []
+    if ep.get("modality"):
+        mod_parts.append(f"modality={_sanitize_blind_token(ep['modality'])}")
+    if ep.get("evidence_tier"):
+        mod_parts.append(f"tier={_sanitize_blind_token(ep['evidence_tier'])}")
+    mod_suffix = f" ({', '.join(mod_parts)})" if mod_parts else ""
+    prior_note = (
+        " [trust Real RGB + physics balance over Stage-3 hand drift]"
+        if st.get("hand_3d_gt_available") is False
+        else ""
+    )
+    line1 = (
+        f"1) Source & Trust: scene={scene_geo}, object_track={obj_anchor}, "
+        f"hand_prior={hand_prior}{mod_suffix}{prior_note}"
+    )
+
+    objs = [str(o) for o in (opening_summary.get("objects") or ()) if str(o).strip()]
+    pc = opening_summary.get("physics_card") if isinstance(opening_summary.get("physics_card"), Mapping) else {}
+    pms = pc.get("passive_mechanisms") if isinstance(pc.get("passive_mechanisms"), Sequence) else ()
+    pm_tags: list[str] = []
+    for pm in pms:
+        if isinstance(pm, Mapping):
+            jn = _sanitize_blind_token(pm.get("joint_name") or pm.get("joint_id") or "joint")
+            jt = _sanitize_blind_token(pm.get("joint_type") or "joint")
+            pm_tags.append(f"{jn}:{jt}")
+    if not pm_tags:
+        ac = opening_summary.get("acceptance_contract") if isinstance(opening_summary.get("acceptance_contract"), Mapping) else {}
+        pj_tols = ac.get("passive_joint_tolerances") if isinstance(ac.get("passive_joint_tolerances"), Mapping) else {}
+        pm_tags = [_sanitize_blind_token(k) for k in sorted(pj_tols.keys())]
+    mech_str = f"passive_joints=[{', '.join(pm_tags)}]" if pm_tags else "passive_joints=none(rigid)"
+
+    hcs = opening_summary.get("hand_chains") if isinstance(opening_summary.get("hand_chains"), Sequence) else ()
+    hand_strs: list[str] = []
+    for hc in hcs:
+        if isinstance(hc, Mapping) and hc.get("side"):
+            cids = [str(c) for c in (hc.get("chain_ids") or ()) if str(c).strip()]
+            hand_strs.append(f"{hc['side']}({len(cids)}ch)")
+    hand_summary = ", ".join(hand_strs) if hand_strs else "none"
+    line2 = (
+        f"2) Scene & Kinematics: objects=[{', '.join(objs)}], "
+        f"{mech_str}, hands=[{hand_summary}]"
+    )
+
+    be = opening_summary.get("baseline_eval") if isinstance(opening_summary.get("baseline_eval"), Mapping) else None
+    tc = opening_summary.get("task_clock") if isinstance(opening_summary.get("task_clock"), Mapping) else {}
+    win_raw = tc.get("short_window_s")
+    win_str = (
+        f"[{float(win_raw[0]):.2f}..{float(win_raw[1]):.2f}s]"
+        if isinstance(win_raw, (list, tuple)) and len(win_raw) == 2
+        else (
+            f"[{float(tc.get('start_reference_s') or 0.0):.2f}..{float(tc.get('task_end_reference_s') or 0.0):.2f}s]"
+            if tc.get("task_end_reference_s") is not None
+            else "window=unknown"
+        )
+    )
+    if be is not None:
+        qual = be.get("qualified")
+        bref = be.get("batch_ref")
+        ff = be.get("first_failure") if isinstance(be.get("first_failure"), Mapping) else {}
+        if qual is True:
+            b_state = f"qualified=true (reuse via ctx.load_batch({bref!r}))" if bref else "qualified=true"
+        else:
+            ft = ff.get("reference_time_s")
+            fk = _sanitize_blind_token(ff.get("kind") or ff.get("reason") or "failed")
+            ft_s = f"@t={float(ft):.3f}s" if _finite_float_or_none(ft) is not None else ""
+            b_state = (
+                f"qualified=false first_failure={fk}{ft_s} (reuse via ctx.load_batch({bref!r}))"
+                if bref
+                else f"qualified=false first_failure={fk}{ft_s}"
+            )
+    else:
+        skip_r = opening_summary.get("baseline_skipped_reason")
+        b_state = f"pending ({_sanitize_blind_token(skip_r)})" if skip_r else "pending (run ctx.eval_native([ctx.base()]))"
+    line3 = f"3) Baseline Status: {win_str} -> {b_state}"
+    return [line1, line2, line3]
+
+
 __all__ = [
     "build_acceptance_contract_summary",
     "build_contact_physics_summary",
     "build_scene_hand_physics_cards",
+    "build_source_trust_summary",
     "extract_compact_phases",
+    "format_opening_checkup_lines",
 ]

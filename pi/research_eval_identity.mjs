@@ -116,6 +116,7 @@ export function computeNormalizedPlanDigest({
   protocolDigest = '',
   evalTier = null,
   solveVisualCheck = null,
+  earlyStopOnRegression = false,
 }) {
   let normRows;
   if (Array.isArray(caseSpecs) && caseSpecs.length > 0) {
@@ -139,6 +140,8 @@ export function computeNormalizedPlanDigest({
         provider: llmConfig.provider ?? null,
         model: llmConfig.model ?? null,
         thinking: llmConfig.thinking ?? null,
+        ...(llmConfig.base_url ? { base_url: String(llmConfig.base_url) } : {}),
+        ...(llmConfig.api ? { api: String(llmConfig.api) } : {}),
       }
     : null;
 
@@ -154,6 +157,7 @@ export function computeNormalizedPlanDigest({
     solve_budget: solveBudget && typeof solveBudget === 'object' ? solveBudget : null,
     llm: normLlm,
     ...(solveVisualCheck && solveVisualCheck.enabled ? { solve_visual_check: solveVisualCheck } : {}),
+    ...(earlyStopOnRegression && String(scope || '') === 'blind_val_loop' ? { early_stop_on_regression: true } : {}),
   });
 }
 
@@ -170,6 +174,9 @@ export function aggregateVisualAttempts(attempts) {
       observed_total_tokens: 0,
       input_tokens: 0,
       output_tokens: 0,
+      provider_cost_usd: 0,
+      observed_provider_cost_usd: 0,
+      provider_cost_complete: true,
       latency_ms: 0,
       usage_complete: true,
     };
@@ -178,6 +185,9 @@ export function aggregateVisualAttempts(attempts) {
   let observedTotalTokens = 0;
   let observedInputTokens = 0;
   let observedOutputTokens = 0;
+  let observedProviderCostUsd = 0;
+  let anyProviderCostPresent = false;
+  let providerCostComplete = true;
   let anyInputMissing = false;
   let anyOutputMissing = false;
   let latencyMs = 0;
@@ -188,6 +198,14 @@ export function aggregateVisualAttempts(attempts) {
     const tTok = _finiteOpt(a.total_tokens);
     const iTok = _finiteOpt(a.input_tokens);
     const oTok = _finiteOpt(a.output_tokens);
+    const cUsd = _finiteOpt(a.provider_cost_usd);
+    if (cUsd !== null && cUsd >= 0) {
+      observedProviderCostUsd += cUsd;
+      anyProviderCostPresent = true;
+    }
+    if (a.provider_cost_complete === false) {
+      providerCostComplete = false;
+    }
     if (tTok !== null && tTok >= 0) {
       observedTotalTokens += tTok;
     } else if (iTok !== null && oTok !== null && iTok >= 0 && oTok >= 0) {
@@ -207,6 +225,7 @@ export function aggregateVisualAttempts(attempts) {
       anyOutputMissing = true;
     }
   }
+  const obsCostRounded = Number(observedProviderCostUsd.toFixed(8));
   return {
     attempts: rows,
     n_attempts: rows.length,
@@ -216,6 +235,9 @@ export function aggregateVisualAttempts(attempts) {
     output_tokens: (usageComplete && !anyOutputMissing) ? observedOutputTokens : null,
     observed_input_tokens: observedInputTokens,
     observed_output_tokens: observedOutputTokens,
+    provider_cost_usd: providerCostComplete ? (anyProviderCostPresent ? obsCostRounded : 0) : null,
+    observed_provider_cost_usd: obsCostRounded,
+    provider_cost_complete: providerCostComplete,
     latency_ms: Number(latencyMs.toFixed(3)),
     usage_complete: usageComplete,
   };

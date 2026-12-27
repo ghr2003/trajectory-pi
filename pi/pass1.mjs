@@ -8,6 +8,17 @@ import { parseArgs } from 'node:util';
 import { Type } from 'typebox';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { localModelRuntime } from './model_runtime.mjs';
+import {
+  assertModelCapabilities,
+  assertProviderAuthConfigured,
+  defaultTransportForProvider,
+  extractProviderCostUsd,
+  formatProviderPreflightSummary,
+  isCodexSubscriptionProvider,
+  normalizeProvider,
+  redactSecretText,
+  sanitizeCredentialPathForProvider,
+} from './provider_auth.mjs';
 import { jsonDocument, parsedDocument } from './pass1-json.mjs';
 import { createPass1Context, createStageTurnBudgetHandler, formatToolResult, MAX_TOOL_TEXT_BYTES } from './pass1-context.mjs';
 import { PASS1_STALL_TIMEOUT_MS, promptPass1WithRetry } from './pass1-retry.mjs';
@@ -44,12 +55,9 @@ const { values: args } = parseArgs({options:{
   'stop-after-stage':{type:'string'},
   'shared-cache-dir':{type:'string'},
 }});
-if (!args.machine || !args.output || !['hints','authoring'].includes(args.mode)) {
-  throw new Error('Specify --machine, --output and --mode hints|authoring.');
+if (!args.machine || !args.output || args.mode !== 'authoring') {
+  throw new Error('Specify --machine, --output and --mode authoring (legacy --mode hints / SAM-3D hints path has been retired; use pass1.intake).');
 }
-const anchorReview=Boolean(args['refresh-mesh-anchors']);
-if (anchorReview && (args.mode!=='hints' || args.resume))
-  throw new Error('Mesh anchor review requires a fresh hints session.');
 const baseStatePath = typeof args['base-state'] === 'string' && args['base-state'].trim()
   ? args['base-state'].trim()
   : null;
@@ -114,30 +122,48 @@ if (!args.check && proxy && (
   process.exit();
 }
 const desired = {
-  provider: settings.model?.provider ?? 'openai-codex',
+  provider: normalizeProvider(settings.model?.provider, 'openai-codex'),
   id: settings.model?.id ?? 'gpt-6-astra',
   thinking: settings.model?.thinking ?? 'high',
+  baseUrl: settings.model?.base_url ?? settings.base_url ?? null,
+  api: settings.model?.api ?? null,
 };
 if (!args.check && (!args.release || !args.target || !args.workspace)) {
   throw new Error('Specify the installed --release, --target and remote --workspace.');
 }
 const local = resolve(args.output);
-const credentialsFile = settings.codex_auth_path ?? '~/.codex/auth.json';
-const authPath = credentialsFile.startsWith('~/') ? join(homedir(),credentialsFile.slice(2)) : resolve(credentialsFile);
+const rawCredentialsFile = settings.codex_auth_path ?? '~/.codex/auth.json';
+const resolvedCodexPath = rawCredentialsFile.startsWith('~/') ? join(homedir(), rawCredentialsFile.slice(2)) : resolve(rawCredentialsFile);
+const credentialPath = sanitizeCredentialPathForProvider(desired.provider, resolvedCodexPath);
+const explicitAuthPath = settings.auth_path
+  ? (settings.auth_path.startsWith('~/') ? join(homedir(), settings.auth_path.slice(2)) : resolve(settings.auth_path))
+  : resolve(local, 'auth.json');
+const explicitModelsPath = settings.models_path
+  ? (settings.models_path.startsWith('~/') ? join(homedir(), settings.models_path.slice(2)) : resolve(settings.models_path))
+  : resolve(local, 'models.json');
 await mkdir(local,{recursive:true,mode:0o700});
 const modelRuntime = await localModelRuntime({
-  credentialPath:authPath,
-  authPath:resolve(local,'auth.json'),modelsPath:resolve(local,'models.json'),
+  provider: desired.provider,
+  credentialPath,
+  authPath: explicitAuthPath,
+  modelsPath: explicitModelsPath,
+  requiredModelId: desired.id,
+  baseUrl: desired.baseUrl,
+  api: desired.api,
 });
-const model = modelRuntime.getModel(desired.provider,desired.id);
-if (!model?.input.includes('image')) throw new Error('Astra image input is unavailable');
+const model = modelRuntime.getModel(desired.provider, desired.id);
+if (!model) throw new Error(`Pass 1 model unavailable: ${desired.provider}/${desired.id}`);
+assertModelCapabilities(model, { thinking: desired.thinking, requireImage: true });
 const auth = modelRuntime.hasConfiguredAuth(desired.provider);
 const base = {
-  model:model.id, provider:model.provider, thinking:desired.thinking, authentication_configured:auth,
-  image_input:true, noTools:'builtin', blocker:auth ? null : 'Subscription authentication is missing',
-  mode:args.mode,
+  model: model.id, provider: model.provider, api: model.api, base_url: model.baseUrl,
+  thinking: desired.thinking, authentication_configured: auth,
+  image_input: true, noTools: 'builtin',
+  blocker: auth ? null : `${desired.provider} authentication is missing`,
+  mode: args.mode,
 };
-if (!auth) throw new Error(base.blocker);
+assertProviderAuthConfigured(modelRuntime, desired.provider);
+process.stderr.write(`${formatProviderPreflightSummary(model, { thinking: desired.thinking })}\n`);
 
 const identityPath=resolve(local,'AUTHORING_SESSION');
 let authoringSession;
@@ -150,7 +176,7 @@ if(args.mode==='authoring'){
 }
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const remote = {release:args.release,target:args.target,workspace:args.workspace,mode:args.mode,
-  refresh_mesh_anchors:anchorReview, session:authoringSession, runtime:settings.compute.preview_python ?? settings.compute.python,
+  session:authoringSession, runtime:settings.compute.preview_python ?? settings.compute.python,
   ...(baseStatePath ? { base_state_path: baseStatePath } : {}),
   ...(stage3Window ? { stage3_window: stage3Window } : {}),
   ...(realEndContextPath ? { real_end_context_path: realEndContextPath } : {}),
@@ -438,24 +464,6 @@ function stageSystemPrompt(stageName, activeWindow = null, activeStage3Mode = nu
   }
   return extras.length ? `${basePrompt}\n\n${extras.join('\n\n')}` : basePrompt;
 }
-
-const hintsPrompt = `You are the independent RGB hints author. Inspect actual original frames via rgb_frames. Submit the document via submit_document. Use only source RGB. No labels, past episode, hidden coordinates, force or task-specific prior. Preserve uncertain evidence. Use schema video_only_agent_hints_v1 with reconstruction (schema rgb_reconstruction_hints_v1, exact source fields from inspect, review {status:"reviewed",reviewer:"${desired.id} ${desired.thinking}"}, hands, objects, relations), interaction (ordered hands array and hand, optional primary_object and primary_target), scene_entities and registration. Each visible hand requires a frame, side, bbox_xyxy, evidence:"visible", visible_extent and note. Each object anchor requires an arbitrary identifier as role matching scene_entities, frame, points_uv, point_labels 0/1, visible_extent, evidence:"visible" and note. Before selecting each movable object’s SAM-3D anchor, compare original RGB across opening, pickup or reorientation, interaction and release. Choose a completely visible, unoccluded frame whenever one exists, and use it as the direct object segmentation prompt. Include distinct positive points covering every identifiable component, including the handle and each visible working end or differently colored material when present. Use side views across the clip for joint_rgb orientation evidence. Keep an unobstructed complete frame for mesh reconstruction even when a partially occluded side view reveals a discriminating shape. Separately record each source-supported rest interval as a registration relation with kind:"supported_by", subject, target and inclusive frames. A reconstruction anchor may fall outside those rest intervals. Each registration.objects item may include optional resting_pose ("flat_broad_face" when a thin/planar object clearly rests flat on its broad face on the support surface, "upright_base" when an upright object clearly rests on its recognizable base, or "unknown" when unclear/irregular; omit or use "unknown" whenever uncertain). Declare free or static kind and a role. Each initial_support has mode and support_entities; environment support lists the observed static entity, other modes use []. Provide both support_plane and gravity_camera_prior keys, using null when absent. A visible support polygon includes entity_id, frame, polygon_uv in original pixels, basis:"reviewed_rgb_polygon", evidence:"visible" and note. Use a documented unit gravity direction only with defensible RGB evidence. Optional registration.mesh_anchors may record {frame,visible_extent,note} for a mesh only at its same-frame direct RGB segmentation prompt. A propagated tracking mask requires independently verified full coverage before it may serve as a reconstruction input. The support_plane collision representation is reserved for a registered static work surface. Do not assume a support from mere proximity. Revisions must follow actual pixels and the validator.
-Minimal valid submit_document JSON example (scene_entities maps each anchor ID to an object/dict, NOT a bare string; registration.objects items ONLY accept ["id","resting_pose","static"] — NO entity_id/kind/role):
-{
-  "schema": "video_only_agent_hints_v1",
-  "reconstruction": {"schema": "rgb_reconstruction_hints_v1", "source": {"video_sha256": "<exact_sha>", "frame_count": 60, "image_size_wh": [1280, 720], "fps": 30}, "review": {"status": "reviewed", "reviewer": "${desired.id} ${desired.thinking}"},
-    "hands": [{"frame": 0, "side": "right", "bbox_xyxy": [100, 120, 260, 280], "evidence": "visible", "visible_extent": "complete", "note": "visible hand"}],
-    "objects": [{"role": "item_a", "frame": 0, "points_uv": [[640, 420]], "point_labels": [1], "visible_extent": "complete", "evidence": "visible", "note": "visible object"}, {"role": "worktop", "frame": 0, "points_uv": [[320, 500]], "point_labels": [1], "visible_extent": "partial", "evidence": "visible", "note": "work surface"}],
-    "relations": []},
-  "interaction": {"hands": ["right"], "hand": "right", "primary_object": "item_a", "primary_target": "worktop"},
-  "scene_entities": {
-    "item_a": {"kind": "free", "role": "manipulated", "initial_support": {"mode": "environment", "support_entities": ["worktop"]}},
-    "worktop": {"kind": "static", "role": "work_surface", "collision_representation": "support_plane", "initial_support": {"mode": "static", "support_entities": []}}},
-  "registration": {"objects": [{"id": "item_a", "static": false, "resting_pose": "unknown"}, {"id": "worktop", "static": true, "resting_pose": "unknown"}],
-    "support_plane": {"entity_id": "worktop", "frame": 0, "polygon_uv": [[200, 520], [900, 520], [960, 680], [180, 680]], "basis": "reviewed_rgb_polygon", "evidence": "visible", "note": "support patch"},
-    "gravity_camera_prior": null, "relations": [{"kind": "supported_by", "subject": "item_a", "target": "worktop", "frames": [0, 20]}]}
-}`;
-const anchorPrompt = `Confirm the SAM-3D geometry input for each existing movable entity using actual original RGB. Read mesh_anchor_request. Inspect each available direct segmentation prompt frame with rgb_frames and inspect other poses separately when judging working-face orientation. Preserve a complete cached mesh and do not replace it with a partial or hand-occluded view. A propagated tracked mask does not qualify as a mesh anchor just because it contains some foreground. Use only the listed direct prompt frame and the same visible_extent as its current_rgb_prompt. Submit only {"mesh_anchors":{entity_id:{"frame":0,"visible_extent":"complete|partial|unknown","note":"visible rationale"}}}, selecting one extent enum for each listed entity. If the direct prompt lacks an entire visible component, report that through the evidence rather than upgrading its visibility. Keep the camera, segmentation prompts, masks, hands, motion and entity IDs unchanged.`;
 
 const STAGE_PROMPTS = {
   mesh: `You are Stage 1 (Mesh Specialist) of the 3-stage Pass 1 authoring pipeline. Your sole responsibility is clean, accurate object meshes and physically plausible rigid mass/density distributions.
@@ -838,8 +846,9 @@ async function runSingleSession({
     systemPrompt,
     model,
   });
+  const effectiveTransport = defaultTransportForProvider(desired.provider, settings.transport);
   const settingsManager = SettingsManager.inMemory({
-    transport: settings.transport ?? 'sse',
+    ...(effectiveTransport ? { transport: effectiveTransport } : {}),
     retry: { enabled: true, maxRetries: 2 },
     compaction: pass1Context.compaction,
   });
@@ -860,7 +869,7 @@ async function runSingleSession({
   });
   await session.bindExtensions({
     mode: 'rpc',
-    onError: error => { process.stderr.write(`Pass 1 extension: ${error.message}\n`); },
+    onError: error => { process.stderr.write(`Pass 1 extension: ${redactSecretText(error?.message ?? String(error))}\n`); },
   });
   try {
     if (session.model.id !== desired.id || session.model.provider !== desired.provider || session.thinkingLevel !== desired.thinking) {
@@ -913,18 +922,23 @@ async function runSingleSession({
       if (event.type === 'tool_execution_end') process.stderr.write(`${prefix}[${event.toolName}] ${event.isError ? 'rejected' : 'done'}\n`);
       if (event.type === 'message_end' && event.message.role === 'assistant') {
         const message = event.message;
+        const { cost, ...tokenUsage } = message.usage ?? {};
         const u = message.usage ?? {};
-        const inTok = Number(u.input ?? 0) + Number(u.cacheRead ?? 0);
+        const inTok = Number(u.input ?? 0) + Number(u.cacheRead ?? 0) + Number(u.cacheWrite ?? 0);
         metrics.peak_input_tokens = Math.max(metrics.peak_input_tokens, inTok);
         metrics.total_input_tokens += inTok;
         metrics.total_output_tokens += Number(u.output ?? 0);
         metrics.cache_read_tokens += Number(u.cacheRead ?? 0);
+        const isCodexSub = isCodexSubscriptionProvider(message.provider);
+        const costUsd = extractProviderCostUsd(message.usage, message.provider);
         writes = writes.then(() => appendFile(resolve(local, 'usage.jsonl'), JSON.stringify({
           time: new Date().toISOString(),
           ...(stageName ? { stage: stageName, stage_run: stageRunName } : {}),
           model: message.model, provider: message.provider,
-          thinking: session.thinkingLevel, usage: message.usage, stopReason: message.stopReason,
-          subscription_usage: 'not_reported_by_provider',
+          thinking: session.thinkingLevel, usage: tokenUsage, stopReason: message.stopReason,
+          provider_cost: !isCodexSub && cost && typeof cost === 'object' ? cost : null,
+          provider_cost_usd: costUsd,
+          subscription_usage: isCodexSub ? 'not_reported_by_provider' : 'not_applicable',
         }) + '\n', { mode: 0o600 }));
       }
       turnBudget.onEvent(event);
@@ -940,7 +954,7 @@ async function runSingleSession({
       isAborted: () => turnBudget.aborted,
       onRetry: ({ attempt, maxRetries, delayMs, error }) => {
         const prefix = stageName ? `[${stageName}] ` : '';
-        process.stderr.write(`[${new Date().toISOString()}] ${prefix}Transient transport error (attempt ${attempt}/${maxRetries}), retrying in ${Math.round(delayMs / 1000)}s: ${error.message}\n`);
+        process.stderr.write(`[${new Date().toISOString()}] ${prefix}Transient transport error (attempt ${attempt}/${maxRetries}), retrying in ${Math.round(delayMs / 1000)}s: ${redactSecretText(error?.message ?? String(error))}\n`);
       },
     });
     await runPrompt(promptText);
@@ -950,7 +964,7 @@ async function runSingleSession({
     }
     let last = session.messages.filter(message => message.role === 'assistant').at(-1);
     if (last?.stopReason === 'error' || last?.stopReason === 'aborted') {
-      throw new Error(last.errorMessage ?? last.stopReason);
+      throw new Error(redactSecretText(last.errorMessage ?? last.stopReason));
     }
     while (
       stageName &&
@@ -969,7 +983,7 @@ async function runSingleSession({
       }
       last = session.messages.filter(message => message.role === 'assistant').at(-1);
       if (last?.stopReason === 'error' || last?.stopReason === 'aborted') {
-        throw new Error(last.errorMessage ?? last.stopReason);
+        throw new Error(redactSecretText(last.errorMessage ?? last.stopReason));
       }
     }
     return { metrics };
@@ -979,53 +993,7 @@ async function runSingleSession({
 }
 
 try {
-  if (args.mode !== 'authoring') {
-    const hintTools = [
-      schemaTool('rgb_frames', 'Inspect the verified original RGB pixels. Supply original frame IDs.',
-        Type.Object({frames:framesSchema, crop_uv_box:Type.Optional(cropUvBoxSchema)},
-        {additionalProperties:false}), async (input, signal) => {
-          const data = await rpc('source', input, signal);
-          sourceViewed ||= Boolean(data.images?.length);
-          return data;
-        }),
-    ];
-    if (anchorReview) {
-      hintTools.push(schemaTool('mesh_anchor_request', 'Read the existing entity IDs and their bound mask frame inventory.',
-        Type.Object({}), (_, signal) => rpc('mesh_anchor_request', {}, signal)));
-    }
-    hintTools.push(schemaTool('submit_document', 'Publish the approved RGB hints.', Type.Object({document:documentInput}),
-      async (input, signal) => {
-        if (submitted) return submitted;
-        if (!sourceViewed) throw new Error('Review actual original RGB before publication.');
-        return recordSubmission(await rpc('submit', {document:parsedDocument(input.document)}, signal));
-      }));
-    const systemPrompt = anchorReview ? anchorPrompt : hintsPrompt;
-    if (args.check) {
-      const checkedInfo = await runSingleSession({
-        sessionRoot: local, modeName: args.mode, tools: hintTools, systemPrompt, promptText: '', resumeSession: false,
-      });
-      console.log(JSON.stringify({ ...base, ...checkedInfo }, null, 2));
-    } else {
-      if (args.resume) {
-        const history = await readFile(resolve(local, 'tools.jsonl'), 'utf8').catch(err => (err.code === 'ENOENT' ? '' : Promise.reject(err)));
-        const records = history.split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
-        sourceViewed = records.some(r => r.tool === 'rgb_frames' && r.status === 'ok' && r.source_view_verified !== false);
-        const existing = await readFile(resolve(local, 'SUBMISSION.json'), 'utf8').catch(err => (err.code === 'ENOENT' ? null : Promise.reject(err)));
-        if (existing) submitted = JSON.parse(existing);
-      }
-      if (!submitted) {
-        const promptText = args.resume
-          ? 'Continue the same source-video assignment. Inspect the source and publish the validated RGB hints.'
-          : anchorReview ? 'Inspect the verified video and select its same-source mesh anchors.'
-          : 'Inspect the verified video and publish its RGB hints.';
-        await runSingleSession({
-          sessionRoot: local, modeName: args.mode, tools: hintTools, systemPrompt, promptText, resumeSession: Boolean(args.resume),
-        });
-      }
-      if (!submitted) throw new Error('Cloud author stopped without a validated submission.');
-      console.log(JSON.stringify(submitted));
-    }
-  } else if (args.check) {
+  if (args.check) {
     const stageChecks = {};
     let defaultContext = null;
     for (const stageName of ['mesh', 'object_semantic', 'hand_rehearsal']) {
@@ -1181,6 +1149,10 @@ try {
     if (!submitted) throw new Error('Cloud author stopped without a validated submission.');
     console.log(JSON.stringify(submitted));
   }
+} catch (error) {
+  const safeMsg = redactSecretText(error?.message ?? String(error));
+  process.stderr.write(`[pass1] fatal error: ${safeMsg}\n`);
+  process.exitCode = 1;
 } finally {
   await closeRemote();
 }

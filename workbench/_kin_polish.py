@@ -35,6 +35,8 @@ from ._kin_contact_ik import (
 )
 from ._kin_hand_geom import (
     _as_float_array,
+    get_chains_fast,
+    get_static_meta_fast,
     orient_geom_pair_distance,
     resolve_affine_position_servo_map,
 )
@@ -86,7 +88,7 @@ def _collision_pairs_for_hand(ctx: Any, hand_meta: Mapping[str, Any]) -> tuple[n
     pairs[:, h_geoms] = 0
 
     side = str(hand_meta['side'])
-    chains = [np.asarray(c['geom_ids'], dtype=np.int64) for c in ctx.meta['chains'] if str(c.get('side')) == side]
+    chains = [np.asarray(c['geom_ids'], dtype=np.int64) for c in get_chains_fast(ctx) if str(c.get('side')) == side]
     for i, ch_a in enumerate(chains):
         for ch_b in chains[:i]:
             ai = np.flatnonzero(np.isin(h_geoms, ch_a))
@@ -122,8 +124,9 @@ def _select_chain_actuators(ctx: Any, side: str, chains_filter: Sequence[str]) -
     want = {str(x).strip().lower() for x in chains_filter if str(x).strip()}
     if not want:
         raise ValueError('chains filter must be non-empty when specified')
+    all_chains = get_chains_fast(ctx)
     matched: list[int] = []
-    for ch in ctx.meta['chains']:
+    for ch in all_chains:
         if str(ch.get('side')) != str(side):
             continue
         cid = str(ch.get('chain_id') or '').strip().lower()
@@ -131,7 +134,7 @@ def _select_chain_actuators(ctx: Any, side: str, chains_filter: Sequence[str]) -
         if cid in want or bool(tags & want):
             matched.extend(int(a) for a in ch['actuator_ids'])
     if not matched:
-        avail = [(c.get('chain_id'), list(c.get('region_tags') or ())) for c in ctx.meta['chains'] if str(c.get('side')) == str(side)]
+        avail = [(c.get('chain_id'), list(c.get('region_tags') or ())) for c in all_chains if str(c.get('side')) == str(side)]
         raise ValueError(f'chains={list(chains_filter)!r} matched no chains on side {side!r}; available={avail}')
     return sorted(set(matched))
 
@@ -206,7 +209,7 @@ def polish_trajectory(
     rt_obs = obs['reference_times_s']
     si_obs = obs['state_integration']
     sc_obs = obs['state_ctrl']
-    dt_tol = float(ctx.meta.get('dt_s') or 0.01) + 1e-6
+    dt_tol = float(get_static_meta_fast(ctx).get('dt_s') or 0.01) + 1e-6
     if t0 < float(rt_obs[0]) - dt_tol or t1 > float(rt_obs[-1]) + dt_tol:
         raise ValueError(
             f't_range [{t0:.4f}, {t1:.4f}]s exceeds observed rollout times [{float(rt_obs[0]):.4f}, {float(rt_obs[-1]):.4f}]s'
@@ -240,7 +243,7 @@ def polish_trajectory(
     n_knots = int(k_idx.size)
 
     m = ctx.model
-    hand_meta = next((h for h in ctx.meta['hands'] if str(h.get('side')) == str(side)), None)
+    hand_meta = next((h for h in (get_static_meta_fast(ctx).get('hands') or ()) if str(h.get('side')) == str(side)), None)
     if hand_meta is None:
         raise ValueError(f'Hand side {side!r} not found in ctx.meta["hands"]')
     root_bid = int(hand_meta['body_id'])
@@ -512,26 +515,27 @@ def sample_contact_loads(
     rt = obs['reference_times_s']
     si = obs['state_integration']
     sc = obs['state_ctrl']
-    dt_tol = float(ctx.meta.get('dt_s') or 0.01) + 1e-6
+    dt_tol = float(get_static_meta_fast(ctx).get('dt_s') or 0.01) + 1e-6
     if t0 < float(rt[0]) - dt_tol or t1 > float(rt[-1]) + dt_tol:
         raise ValueError(
             f't_range [{t0:.4f}, {t1:.4f}]s exceeds observed rollout times [{float(rt[0]):.4f}, {float(rt[-1]):.4f}]s'
         )
 
-    hand_meta = next((h for h in (ctx.meta.get('hands') or ()) if str(h.get('side')) == str(side)), None)
+    static_meta = get_static_meta_fast(ctx)
+    hand_meta = next((h for h in (static_meta.get('hands') or ()) if str(h.get('side')) == str(side)), None)
     if hand_meta is None:
         raise ValueError(f'Hand side {side!r} not found in ctx.meta["hands"]')
 
     prefix = f'{side}:'
     region_geoms: dict[str, list[int]] = {
         str(k)[len(prefix):]: sorted(set(int(g) for g in v['geom_ids']))
-        for k, v in (ctx.meta.get('regions') or {}).items()
+        for k, v in (static_meta.get('regions') or {}).items()
         if str(k).startswith(prefix) and v.get('geom_ids')
     }
     covered_gids: set[int] = {g for gids in region_geoms.values() for g in gids}
     # Always append any uncovered active chain or hand-base collision geoms so partial static regions
     # (e.g. palm-only) never silently drop distal chain contact loads.
-    for ch in (ctx.meta.get('chains') or ()):
+    for ch in get_chains_fast(ctx):
         if str(ch.get('side')) != str(side):
             continue
         gids = sorted(set(int(g) for g in (ch.get('geom_ids') or ())))
@@ -559,7 +563,7 @@ def sample_contact_loads(
     if not region_geoms:
         raise ValueError(f'No collision regions or chains found for hand side {side!r}')
     all_hand_gids = sorted(covered_gids)
-    obj_meta = next((o for o in (ctx.meta.get('objects') or ()) if str(o.get('id')) == str(obj_id)), None)
+    obj_meta = next((o for o in (static_meta.get('objects') or ()) if str(o.get('id')) == str(obj_id)), None)
     if obj_meta is not None:
         obj_bodies = {int(b) for b in obj_meta['body_ids']}
     else:
@@ -629,7 +633,8 @@ def review_rollout(
 
     Returns mean / peak / peak_t_s triples for wrist pos/rot, signed wrist height bias, joint RMS,
     wrist-frame-subtracted chain-tip posture discrepancy (``posture_mm``), world tip discrepancy,
-    and (when ``obj_id`` given) per-chain contact loads, load span, and object pos/rot/gravity-tilt.
+    per-chain counterfactual ``reset_cost_mm``, and (when ``obj_id`` given) per-chain contact loads,
+    load span, and object pos/rot/gravity-tilt.
     """
     n_samp_i = _require_int_not_bool('n_samples', n_samples, min_val=2)
     include_trace_b = _require_bool('include_trace', include_trace)
@@ -648,18 +653,18 @@ def review_rollout(
     rt_obs = obs['reference_times_s']
     si_obs = obs['state_integration']
     sc_obs = obs['state_ctrl']
-    dt_tol = float(ctx.meta.get('dt_s') or 0.01) + 1e-6
+    dt_tol = float(get_static_meta_fast(ctx).get('dt_s') or 0.01) + 1e-6
     if t0 < float(rt_obs[0]) - dt_tol or t1 > float(rt_obs[-1]) + dt_tol:
         raise ValueError(
             f't_range [{t0:.4f}, {t1:.4f}]s exceeds observed rollout times [{float(rt_obs[0]):.4f}, {float(rt_obs[-1]):.4f}]s'
         )
 
     m = ctx.model
-    hand_meta = next((h for h in ctx.meta['hands'] if str(h.get('side')) == str(side)), None)
+    hand_meta = next((h for h in (get_static_meta_fast(ctx).get('hands') or ()) if str(h.get('side')) == str(side)), None)
     if hand_meta is None:
         raise ValueError(f'Hand side {side!r} not found in ctx.meta["hands"]')
     root_bid = int(hand_meta['body_id'])
-    chains = [c for c in ctx.meta['chains'] if str(c.get('side')) == str(side)]
+    chains = [c for c in get_chains_fast(ctx, kin_api) if str(c.get('side')) == str(side)]
     if not chains:
         raise ValueError(f'No active chains found on side {side!r}')
     tip_gids = [int(c['geom_ids'][-1]) for c in chains]
@@ -692,13 +697,58 @@ def review_rollout(
     obj_bodies: set[int] = set()
     obj_ref_pos: np.ndarray | None = None
     obj_ref_rot: Rotation | None = None
+    static_meta_rev = get_static_meta_fast(ctx)
+    all_obj_bodies: set[int] = {
+        int(b)
+        for o in (static_meta_rev.get('objects') or ())
+        for b in (o.get('body_ids') or ())
+        if 0 < int(b) < int(m.nbody)
+    }
     if obj_id is not None:
         tr_o = kin_api.object_reference_track(obj_id)
         obj_bid = int(tr_o['body_id'])
-        om = next((o for o in (ctx.meta.get('objects') or ()) if str(o.get('id')) == str(obj_id)), None)
+        om = next((o for o in (static_meta_rev.get('objects') or ()) if str(o.get('id')) == str(obj_id)), None)
         obj_bodies = {int(b) for b in om['body_ids']} if om is not None else {obj_bid}
         obj_ref_pos, obj_ref_quat = _interp_pose_track(tr_o['times_s'], tr_o['pos_world_m'], tr_o['quat_wxyz'], ts)
         obj_ref_rot = _quat_wxyz_to_rot(obj_ref_quat)
+
+    # Discover relevant passive articulated joints (hinge/slide) on obj_id (or whole scene when obj_id is None)
+    passive_specs: list[dict[str, Any]] = []
+    try:
+        all_passive = kin_api.discover_passive_mechanisms() or ()
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
+        all_passive = ()
+    for pm in all_passive:
+        if not isinstance(pm, Mapping):
+            continue
+        if obj_id is not None:
+            r_ent = str(pm.get('root_entity_id') or '')
+            pm_bid = pm.get('body_id')
+            if r_ent != str(obj_id) and (pm_bid is None or int(pm_bid) not in obj_bodies):
+                continue
+        jname = str(pm.get('joint_name') or '')
+        jid_p = pm.get('joint_id')
+        if not jname or jid_p is None:
+            continue
+        ref_pj = None
+        try:
+            ref_pj = kin_api.passive_joint_reference_track(jname, t0=t0, t1=t1)
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
+            ref_pj = None
+        if not (isinstance(ref_pj, Mapping) and ref_pj.get('times_s') is not None and ref_pj.get('qpos') is not None):
+            continue
+        ref_t_pj = np.asarray(ref_pj['times_s'], dtype=np.float64).reshape(-1)
+        ref_q_pj = np.asarray(ref_pj['qpos'], dtype=np.float64).reshape(-1)
+        if ref_t_pj.size < 2 or ref_q_pj.size != ref_t_pj.size:
+            continue
+        passive_specs.append({
+            'joint_name': jname,
+            'joint_id': int(jid_p),
+            'joint_type': str(pm.get('joint_type') or ''),
+            'qadr': int(m.jnt_qposadr[int(jid_p)]),
+            'q_ref': np.interp(ts, ref_t_pj, ref_q_pj),
+            'q_act': np.empty((len(ts),), dtype=np.float64),
+        })
 
     geom_to_chain = {int(g): ci for ci, ch in enumerate(chains) for g in ch['geom_ids']}
     hand_bodies = {int(b) for b in (hand_meta.get('body_ids') or ())}
@@ -715,6 +765,7 @@ def review_rollout(
     obj_tilt_err = np.empty((len(ts),), dtype=np.float64)
     chain_forces = np.zeros((len(ts), n_chains), dtype=np.float64)
     base_forces = np.zeros((len(ts),), dtype=np.float64)
+    any_obj_forces = np.zeros((len(ts),), dtype=np.float64)
 
     for i, tv in enumerate(ts):
         o_idx = int(np.argmin(np.abs(rt_obs - float(tv))))
@@ -730,6 +781,8 @@ def review_rollout(
         act_rot[i] = d_priv.xmat[root_bid].reshape(3, 3)
         act_tips[i] = d_priv.geom_xpos[tip_gids]
         act_q[i] = d_priv.qpos[q_adrs]
+        for ps in passive_specs:
+            ps['q_act'][i] = float(d_priv.qpos[ps['qadr']])
 
         if obj_bid is not None and obj_ref_pos is not None and obj_ref_rot is not None:
             r_act = Rotation.from_matrix(d_priv.xmat[obj_bid].reshape(3, 3))
@@ -740,13 +793,20 @@ def review_rollout(
             z_act = d_priv.xmat[obj_bid].reshape(3, 3)[:, 2]
             z_ref = r_ref.as_matrix()[:, 2]
             obj_tilt_err[i] = float(np.degrees(math.acos(float(np.clip(np.dot(z_act, z_ref), -1.0, 1.0)))))
+
+        if obj_bodies or all_obj_bodies:
             for ci in range(int(d_priv.ncon)):
                 con = d_priv.contact[ci]
                 g1, g2 = int(con.geom1), int(con.geom2)
                 b1, b2 = int(m.geom_bodyid[g1]), int(m.geom_bodyid[g2])
-                if (b1 in obj_bodies) == (b2 in obj_bodies):
+                in_target = bool(obj_bodies) and ((b1 in obj_bodies) != (b2 in obj_bodies))
+                in_any = bool(all_obj_bodies) and ((b1 in all_obj_bodies) != (b2 in all_obj_bodies))
+                if not in_target and not in_any:
                     continue
-                hg = g2 if b1 in obj_bodies else g1
+                if in_target:
+                    hg = g2 if b1 in obj_bodies else g1
+                else:
+                    hg = g2 if b1 in all_obj_bodies else g1
                 c_idx = geom_to_chain.get(hg)
                 is_hand_base = (c_idx is None) and (int(m.geom_bodyid[hg]) in hand_bodies)
                 if c_idx is None and not is_hand_base:
@@ -754,10 +814,13 @@ def review_rollout(
                 wrench.fill(0.0)
                 mujoco.mj_contactForce(m, d_priv, ci, wrench)
                 fn = max(0.0, float(wrench[0]))
-                if c_idx is not None:
-                    chain_forces[i, c_idx] += fn
-                else:
-                    base_forces[i] += fn
+                if in_any:
+                    any_obj_forces[i] += fn
+                if in_target:
+                    if c_idx is not None:
+                        chain_forces[i, c_idx] += fn
+                    else:
+                        base_forces[i] += fn
 
     vid_pos = np.asarray(v_trk.pos_world_m, dtype=np.float64)
     vid_rot_mat = _quat_wxyz_to_rot(v_trk.quat_wxyz).as_matrix()
@@ -774,11 +837,13 @@ def review_rollout(
     vid_tips_local = np.einsum('tji,tkj->tki', vid_rot_mat, vid_tips - vid_pos[:, None, :])
     posture_mm = np.mean(np.linalg.norm(act_tips_local - vid_tips_local, axis=2), axis=1) * 1e3
 
+    review_decimals = 2  # existing summary precision
+
     def _triple(vec: np.ndarray) -> dict[str, float]:
         pk_i = int(np.argmax(vec))
         return {
-            'mean': round(float(np.mean(vec)), 2),
-            'peak': round(float(vec[pk_i]), 2),
+            'mean': round(float(np.mean(vec)), review_decimals),
+            'peak': round(float(vec[pk_i]), review_decimals),
             'peak_t_s': round(float(ts[pk_i]), 4),
         }
 
@@ -823,6 +888,59 @@ def review_rollout(
             'reach_delta_at_local_peak_mm': round(float(reach_delta[int(np.argmax(local_delta[:, ci])), ci]), 2),
         }
         for ci, label in enumerate(review_labels)
+    }
+
+    # Phase-stratified posture & wrist hotspots (pre_contact / contact / post_release) so non-contact
+    # defects (curled chains before contact or stiff retract after release) are never masked by contact peaks.
+    def _triple_sub(vec: np.ndarray, idxs: np.ndarray) -> dict[str, float]:
+        sub = vec[idxs]
+        rel_pk = int(np.argmax(sub))
+        abs_pk = int(idxs[rel_pk])
+        return {
+            'mean': round(float(np.mean(sub)), 2),
+            'peak': round(float(sub[rel_pk]), 2),
+            'peak_t_s': round(float(ts[abs_pk]), 4),
+        }
+
+    def _summarize_phase(idxs: np.ndarray) -> dict[str, Any]:
+        sub_local = local_delta[idxs, :]
+        # Worst chain in this phase by peak local tip discrepancy
+        per_ch_peak = np.max(sub_local, axis=0)
+        w_ci = int(np.argmax(per_ch_peak))
+        rel_t = int(np.argmax(sub_local[:, w_ci]))
+        abs_t = int(idxs[rel_t])
+        return {
+            't_span_s': [round(float(ts[int(idxs[0])]), 4), round(float(ts[int(idxs[-1])]), 4)],
+            'n_samples': int(idxs.size),
+            'wrist_pos_mm': _triple_sub(wrist_pos_mm, idxs),
+            'wrist_rot_deg': _triple_sub(wrist_rot_deg, idxs),
+            'posture_mm': _triple_sub(posture_mm, idxs),
+            'worst_chain': {
+                'chain': review_labels[w_ci],
+                'local_peak_mm': round(float(sub_local[rel_t, w_ci]), 2),
+                'peak_t_s': round(float(ts[abs_t]), 4),
+                'reach_delta_mm': round(float(reach_delta[abs_t, w_ci]), 2),
+            },
+        }
+
+    phase_force_signal = (chain_forces.sum(axis=1) + base_forces) if obj_bid is not None else any_obj_forces
+    phase_active_idx = np.flatnonzero(phase_force_signal > force_thr_f)
+    phase_review: dict[str, Any] = {}
+    if phase_active_idx.size > 0:
+        first_c = int(phase_active_idx[0])
+        last_c = int(phase_active_idx[-1])
+        if first_c > 0:
+            phase_review['pre_contact'] = _summarize_phase(np.arange(0, first_c, dtype=np.int64))
+        phase_review['contact'] = _summarize_phase(np.arange(first_c, last_c + 1, dtype=np.int64))
+        if last_c + 1 < len(ts):
+            phase_review['post_release'] = _summarize_phase(np.arange(last_c + 1, len(ts), dtype=np.int64))
+    else:
+        phase_review['no_contact'] = _summarize_phase(np.arange(0, len(ts), dtype=np.int64))
+    out['phase_review'] = phase_review
+
+    timing_diag: dict[str, Any] = {
+        'contact_onset_s': round(float(ts[int(phase_active_idx[0])]), 4) if phase_active_idx.size > 0 else None,
+        'contact_end_s': round(float(ts[int(phase_active_idx[-1])]), 4) if phase_active_idx.size > 0 else None,
     }
 
     if obj_bid is not None:
@@ -888,6 +1006,104 @@ def review_rollout(
             'pre_onset_mean_load_n': round(float(np.mean(total_f[pre_sl])), 3),
             'post_onset_mean_load_n': round(float(np.mean(total_f[post_sl])), 3),
         }
+
+        # Reference object motion onset & premature-contact diagnosis (SSOT DEFAULT_MIN_OBJECT_MOTION_M;
+        # compare unrounded raw timestamps/indices BEFORE rounding so same-sample onset never false-triggers!)
+        if obj_ref_pos is not None and obj_ref_rot is not None:
+            from core.sim.passive_joints import DEFAULT_MIN_OBJECT_MOTION_M
+
+            ref_pos_d = np.linalg.norm(obj_ref_pos - obj_ref_pos[0:1, :], axis=1)
+            r0_inv = obj_ref_rot[0].inv()
+            ref_rot_rad = np.linalg.norm((obj_ref_rot * r0_inv).as_rotvec(), axis=1)
+            ref_surf_m = np.hypot(ref_pos_d, obj_rbound * ref_rot_rad) if obj_rbound > 0.0 else ref_pos_d
+            ref_move_hits = np.flatnonzero(ref_surf_m >= float(DEFAULT_MIN_OBJECT_MOTION_M))
+            ref_move_idx = int(ref_move_hits[0]) if ref_move_hits.size > 0 else None
+            ref_move_raw_s = float(ts[ref_move_idx]) if ref_move_idx is not None else None
+            timing_diag['ref_obj_motion_onset_s'] = round(ref_move_raw_s, 4) if ref_move_raw_s is not None else None
+            if active_idx.size > 0 and ref_move_idx is not None and ref_move_raw_s is not None:
+                c_on_idx = int(active_idx[0])
+                c_on_raw_s = float(ts[c_on_idx])
+                lead_s = round(c_on_raw_s - ref_move_raw_s, 4)
+                timing_diag['contact_vs_ref_motion_lead_s'] = lead_s
+                if c_on_idx < ref_move_idx and c_on_raw_s < ref_move_raw_s - 1e-9:
+                    pre_slice = total_f[c_on_idx:ref_move_idx]
+                    if pre_slice.size > 0:
+                        timing_diag['premature_contact_before_ref_motion'] = {
+                            'span_s': [round(c_on_raw_s, 4), round(ref_move_raw_s, 4)],
+                            'early_by_s': round(ref_move_raw_s - c_on_raw_s, 4),
+                            'mean_force_n': round(float(np.mean(pre_slice)), 3),
+                            'peak_force_n': round(float(np.max(pre_slice)), 3),
+                        }
+
+    # Passive articulated joint timing offsets (q_actual vs q_ref milestone crossings, zero hardcoded joint names)
+    if passive_specs:
+        pj_timing: dict[str, Any] = {}
+        for ps in passive_specs:
+            q_r = ps['q_ref']
+            q_a = ps['q_act']
+            if not (bool(np.isfinite(q_r).all()) and bool(np.isfinite(q_a).all())):
+                continue
+            q_err = np.abs(q_a - q_r)
+            pk_q_i = int(np.argmax(q_err))
+            q0 = float(q_r[0])
+            # Measure primary excursion direction from initial q0 to peak signed deviation in q_ref
+            delta_r = q_r - q0
+            pk_ex_i = int(np.argmax(np.abs(delta_r)))
+            max_ex = float(delta_r[pk_ex_i])
+            entry_pj: dict[str, Any] = {
+                'joint_type': ps['joint_type'],
+                'q_ref_span': [round(float(np.min(q_r)), 4), round(float(np.max(q_r)), 4)],
+                'q_act_span': [round(float(np.min(q_a)), 4), round(float(np.max(q_a)), 4)],
+                'q_err_max_abs': round(float(q_err[pk_q_i]), 4),
+                'q_err_peak_t_s': round(float(ts[pk_q_i]), 4),
+                'q_err_terminal': round(float(q_a[-1] - q_r[-1]), 4),
+            }
+            if abs(max_ex) > 1e-3:
+                sgn = 1.0 if max_ex > 0.0 else -1.0
+                prog_r = (q_r - q0) * sgn / abs(max_ex)
+                prog_a = (q_a - q0) * sgn / abs(max_ex)
+
+                def _first_cross(prog: np.ndarray, frac: float) -> float | None:
+                    hits = np.flatnonzero(prog >= frac)
+                    if hits.size == 0:
+                        return None
+                    hi = int(hits[0])
+                    if hi == 0:
+                        return float(ts[0])
+                    p0, p1 = float(prog[hi - 1]), float(prog[hi])
+                    if p1 > p0 + 1e-12:
+                        u = (frac - p0) / (p1 - p0)
+                        return float(ts[hi - 1] + u * (ts[hi] - ts[hi - 1]))
+                    return float(ts[hi])
+
+                for label_m, frac_m in (('onset_10pct', 0.10), ('mid_50pct', 0.50), ('late_80pct', 0.80)):
+                    t_rm = _first_cross(prog_r, frac_m)
+                    t_am = _first_cross(prog_a, frac_m)
+                    if t_rm is not None:
+                        entry_pj[f'ref_{label_m}_t_s'] = round(t_rm, 4)
+                    if t_am is not None:
+                        entry_pj[f'act_{label_m}_t_s'] = round(t_am, 4)
+                    if t_rm is not None and t_am is not None:
+                        # Negative = actual mechanism moves EARLY relative to demo; Positive = DELAYED
+                        entry_pj[f'{label_m}_offset_s'] = round(t_am - t_rm, 4)
+            pj_timing[ps['joint_name']] = entry_pj
+        if pj_timing:
+            timing_diag['passive_joints'] = pj_timing
+
+    out['timing_diagnostics'] = timing_diag
+
+    from ._kin_posture_free import reset_cost_mm
+
+    cost = reset_cost_mm(
+        act_pos - vid_pos,
+        act_rot - vid_rot_mat,
+        vid_tips_local,
+        world_delta,
+        review_decimals,
+    )
+    out['reset_cost_mm'] = {
+        str(ch['chain_id']): _triple(cost[:, i]) for i, ch in enumerate(chains)
+    }
 
     if include_trace_b:
         tr_dict: dict[str, list[float]] = {

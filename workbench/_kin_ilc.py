@@ -27,7 +27,7 @@ from ._kin_contact_ik import (
     _require_rollout_result,
     _rot_to_quat_wxyz,
 )
-from ._kin_hand_geom import _as_float_array
+from ._kin_hand_geom import _as_float_array, get_static_meta_fast
 from .candidate import Candidate, RolloutResult, _copy_mutable_dense
 from .kinematics_math import quat_hemisphere_align, quat_normalize_wxyz
 
@@ -101,7 +101,7 @@ def trim_carry_pose(
     rt_obs = obs['reference_times_s']
     si_obs = obs['state_integration']
     sc_obs = obs['state_ctrl']
-    dt_tol = float(ctx.meta.get('dt_s') or 0.01) + 1e-6
+    dt_tol = float(get_static_meta_fast(ctx).get('dt_s') or 0.01) + 1e-6
     if t0 < float(rt_obs[0]) - dt_tol or t1 > float(rt_obs[-1]) + dt_tol:
         raise ValueError(
             f't_range [{t0:.4f}, {t1:.4f}]s exceeds observed rollout times [{float(rt_obs[0]):.4f}, {float(rt_obs[-1]):.4f}]s'
@@ -226,16 +226,109 @@ def trim_carry_pose(
     return out_cands
 
 
+def _dwell_integral_slow(u: np.ndarray, alpha: float) -> np.ndarray:
+    """Analytical C1 monotone antiderivative G_alpha(u) on [0, 1] with G(0)=0, G(1)=alpha, G'(0)=G'(1)=1, G'>=0."""
+    u_c = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    a = float(alpha)
+    if a <= 0.0:
+        return np.zeros_like(u_c)
+    if a >= 1.0:
+        return u_c.copy()
+    if a >= 0.5:
+        return u_c - (1.0 - a) * (u_c - np.sin(2.0 * math.pi * u_c) / (2.0 * math.pi))
+    out = np.empty_like(u_c)
+    m_in = u_c <= a
+    m_out = u_c >= (1.0 - a)
+    m_hold = (~m_in) & (~m_out)
+    if np.any(m_in):
+        ui = u_c[m_in]
+        out[m_in] = 0.5 * (ui + (a / math.pi) * np.sin(math.pi * ui / a))
+    if np.any(m_hold):
+        out[m_hold] = 0.5 * a
+    if np.any(m_out):
+        w = 1.0 - u_c[m_out]
+        out[m_out] = a - 0.5 * (w + (a / math.pi) * np.sin(math.pi * w / a))
+    return out
+
+
+def _dwell_integral_fast(u: np.ndarray, beta: float) -> np.ndarray:
+    """Analytical C1 monotone antiderivative H_beta(u) on [0, 1] with H(0)=0, H(1)=beta >= 1, H'(0)=H'(1)=1, H'>=1."""
+    u_c = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    b = float(beta)
+    if b <= 1.0:
+        return u_c.copy()
+    return u_c + (b - 1.0) * (u_c - np.sin(2.0 * math.pi * u_c) / (2.0 * math.pi))
+
+
+def _monotone_dwell_warp_times(
+    t_arr: np.ndarray,
+    t_on: float,
+    t_full: float,
+    t_fade: float,
+    t_off: float,
+    delay_s: float,
+) -> np.ndarray:
+    """Piecewise C1 strictly-monotone time warp supporting large shifts up to full ramp width."""
+    r_on = float(t_full - t_on)
+    r_off = float(t_off - t_fade)
+    d = float(delay_s)
+    t_in = np.asarray(t_arr, dtype=np.float64)
+    out = t_in.copy()
+    # Strictly disjoint masks on immutable t_in (prevents in-place double-rewrite at t_full == t_fade!)
+    m_on = (t_in >= t_on) & (t_in <= t_full)
+    m_mid = (t_in > t_full) & (t_in < t_fade)
+    m_off = (t_in >= t_fade) & (t_in <= t_off) & (~m_on)
+
+    if d > 0.0:
+        alpha = max(0.0, 1.0 - d / r_on)
+        beta = 1.0 + d / r_off
+        if np.any(m_on):
+            u = (t_in[m_on] - t_on) / r_on
+            out[m_on] = t_on + r_on * _dwell_integral_slow(u, alpha)
+        if np.any(m_mid):
+            out[m_mid] = t_in[m_mid] - d
+        if np.any(m_off):
+            u = (t_in[m_off] - t_fade) / r_off
+            out[m_off] = (t_fade - d) + r_off * _dwell_integral_fast(u, beta)
+    elif d < 0.0:
+        adv = -d
+        beta = 1.0 + adv / r_on
+        alpha = max(0.0, 1.0 - adv / r_off)
+        if np.any(m_on):
+            u = (t_in[m_on] - t_on) / r_on
+            out[m_on] = t_on + r_on * _dwell_integral_fast(u, beta)
+        if np.any(m_mid):
+            out[m_mid] = t_in[m_mid] + adv
+        if np.any(m_off):
+            u = (t_in[m_off] - t_fade) / r_off
+            out[m_off] = (t_fade + adv) + r_off * _dwell_integral_slow(u, alpha)
+    return out
+
+
 def retime_hand_window(
     ctx: Any,
     cand: Any,
     side: str,
     times_s: Sequence[float],
     delay_s: float,
+    *,
+    mode: str = 'auto',
+    auto_expand_ramp: bool = False,
 ) -> Candidate:
-    """Smoothly delay (``delay_s > 0``) or advance (``delay_s < 0``) one hand over 4-knot envelope ``(on, full, fade, off)``."""
+    """Smoothly delay (``delay_s > 0``) or advance (``delay_s < 0``) one hand over 4-knot envelope ``(on, full, fade, off)``.
+
+    ``mode='auto'`` preserves the exact C2 quintic warp whenever strictly monotone and automatically
+    switches to an analytical C1 monotone-dwell warp when ``|delay_s|`` lies in ``(ramp/1.875, ramp]``.
+    Setting ``auto_expand_ramp=True`` allows safely expanding the entry (for delay) or exit (for advance)
+    ramp into adjacent trajectory headroom when ``|delay_s| > ramp``.
+    """
     if isinstance(delay_s, (bool, np.bool_)) or not math.isfinite(float(delay_s)):
         raise ValueError(f'delay_s must be finite float, got {delay_s!r}')
+    mode_norm = str(mode or 'auto').strip().lower()
+    if mode_norm not in ('auto', 'quintic', 'monotone_dwell'):
+        raise ValueError(f"mode must be 'auto', 'quintic', or 'monotone_dwell', got {mode!r}")
+    if not isinstance(auto_expand_ramp, bool):
+        raise ValueError(f'auto_expand_ramp must be bool, got {auto_expand_ramp!r}')
     t_env = _as_float_array('times_s', times_s).reshape(-1)
     if t_env.size != 4 or not bool(np.isfinite(t_env).all()):
         raise ValueError('times_s must be 4 finite floats (on, full, fade, off)')
@@ -250,7 +343,7 @@ def retime_hand_window(
     if str(side) not in hand_slots:
         raise ValueError(f'Unknown hand side {side!r}; available: {hand_order}')
     h_slot = hand_slots[str(side)]
-    hand_meta = next((h for h in ctx.meta['hands'] if str(h.get('side')) == str(side)), None)
+    hand_meta = next((h for h in (get_static_meta_fast(ctx).get('hands') or ()) if str(h.get('side')) == str(side)), None)
     if hand_meta is None:
         raise ValueError(f'Hand side {side!r} not found in ctx.meta["hands"]')
     aids = np.asarray(hand_meta['actuator_ids'], dtype=np.int64)
@@ -258,19 +351,103 @@ def retime_hand_window(
     t_ref = np.asarray(dense['reference_time_s'], dtype=np.float64)[:-1]
     if t_ref.size < 2 or bool(np.any(np.diff(t_ref) < 0.0)):
         raise ValueError('Candidate reference_time_s must be non-decreasing')
-    w = _quintic_ramp((t_ref - t_on) / (t_full - t_on)) * _quintic_ramp((t_off - t_ref) / (t_off - t_fade))
-    ix = np.flatnonzero(w > 0.0)
-    if ix.size == 0:
-        raise ValueError(f'No commands fall inside envelope [{t_on}, {t_off}]s')
 
-    t_warped = t_ref[ix] - float(delay_s) * w[ix]
-    if ix.size > 1 and bool(np.any(np.diff(t_warped) < 0.0)):
-        min_ramp = min(t_full - t_on, t_off - t_fade)
-        max_mono = min_ramp / 1.875
-        raise ValueError(
-            f'Retimed hand clock reversed (delay_s={float(delay_s):.4f}s vs min ramp {min_ramp:.4f}s; '
-            f'max monotonic |delay_s| < ~{max_mono:.4f}s); lengthen ramp intervals or reduce |delay_s|'
-        )
+    d_val = float(delay_s)
+    eff_t_on, eff_t_off = t_on, t_off
+    r_on = t_full - t_on
+    r_off = t_off - t_fade
+
+    # Check direction-specific monotone feasibility (only r_on limits delay_s > 0; only r_off limits delay_s < 0!)
+    limiting_ramp = r_on if d_val >= 0.0 else r_off
+    max_quintic = limiting_ramp / 1.875
+    used_mode = 'quintic'
+
+    def _full_timeline_monotone(ix_arr: np.ndarray, tw_arr: np.ndarray) -> bool:
+        full_tw = t_ref.copy()
+        full_tw[ix_arr] = tw_arr
+        return full_tw.size <= 1 or not bool(np.any(np.diff(full_tw) < -1e-12))
+
+    quintic_analytically_monotone = abs(d_val) <= max_quintic + 1e-12
+
+    if mode_norm == 'quintic':
+        w = _quintic_ramp((t_ref - eff_t_on) / (t_full - eff_t_on)) * _quintic_ramp((eff_t_off - t_ref) / (eff_t_off - t_fade))
+        ix = np.flatnonzero(w > 0.0)
+        if ix.size == 0:
+            raise ValueError(f'No commands fall inside envelope [{eff_t_on}, {eff_t_off}]s')
+        t_warped = t_ref[ix] - d_val * w[ix]
+        if (not quintic_analytically_monotone) or (not _full_timeline_monotone(ix, t_warped)):
+            raise ValueError(
+                f'Retimed hand clock reversed in quintic mode (delay_s={d_val:.4f}s vs limiting ramp {limiting_ramp:.4f}s; '
+                f'max_quintic_shift_s={max_quintic:.4f}s, max_monotone_dwell_shift_s={limiting_ramp:.4f}s); '
+                "use mode='auto'/'monotone_dwell' or lengthen the limiting ramp"
+            )
+    else:
+        quintic_ok = False
+        if mode_norm == 'auto' and quintic_analytically_monotone:
+            w_try = _quintic_ramp((t_ref - eff_t_on) / (t_full - eff_t_on)) * _quintic_ramp((eff_t_off - t_ref) / (eff_t_off - t_fade))
+            ix_try = np.flatnonzero(w_try > 0.0)
+            if ix_try.size == 0:
+                raise ValueError(f'No commands fall inside envelope [{eff_t_on}, {eff_t_off}]s')
+            tw_try = t_ref[ix_try] - d_val * w_try[ix_try]
+            if _full_timeline_monotone(ix_try, tw_try):
+                ix = ix_try
+                t_warped = tw_try
+                quintic_ok = True
+                used_mode = 'quintic'
+
+        if not quintic_ok:
+            if d_val > 0.0 and d_val > r_on + 1e-12:
+                if auto_expand_ramp:
+                    min_allowed_on = float(t_ref[0])
+                    max_avail_ramp = t_full - min_allowed_on
+                    if d_val > max_avail_ramp + 1e-12:
+                        raise ValueError(
+                            f'Retimed hand delay_s={d_val:.4f}s exceeds maximum monotone headroom '
+                            f'({max_avail_ramp:.4f}s between t_ref[0]={min_allowed_on:.4f}s and t_full={t_full:.4f}s)'
+                        )
+                    pad = min(0.1 * d_val, max(0.0, max_avail_ramp - d_val))
+                    eff_t_on = max(min_allowed_on, t_full - d_val - pad)
+                else:
+                    suggested_on = t_full - d_val
+                    raise ValueError(
+                        f'Retimed hand delay_s={d_val:.4f}s exceeds maximum mathematically monotone shift '
+                        f'max_monotone_shift_s={r_on:.4f}s (max_quintic_shift_s={max_quintic:.4f}s) for entry ramp '
+                        f'[{t_on:.4f}, {t_full:.4f}]s; set t_on <= {suggested_on:.4f}s or pass auto_expand_ramp=True'
+                    )
+            elif d_val < 0.0 and (-d_val) > r_off + 1e-12:
+                adv = -d_val
+                if auto_expand_ramp:
+                    max_allowed_off = float(t_ref[-1])
+                    max_avail_ramp = max_allowed_off - t_fade
+                    if adv > max_avail_ramp + 1e-12:
+                        raise ValueError(
+                            f'Retimed hand advance |delay_s|={adv:.4f}s exceeds maximum monotone headroom '
+                            f'({max_avail_ramp:.4f}s between t_fade={t_fade:.4f}s and t_ref[-1]={max_allowed_off:.4f}s)'
+                        )
+                    pad = min(0.1 * adv, max(0.0, max_avail_ramp - adv))
+                    eff_t_off = min(max_allowed_off, t_fade + adv + pad)
+                else:
+                    suggested_off = t_fade + adv
+                    raise ValueError(
+                        f'Retimed hand advance |delay_s|={adv:.4f}s exceeds maximum mathematically monotone shift '
+                        f'max_monotone_shift_s={r_off:.4f}s (max_quintic_shift_s={max_quintic:.4f}s) for exit ramp '
+                        f'[{t_fade:.4f}, {t_off:.4f}]s; set t_off >= {suggested_off:.4f}s or pass auto_expand_ramp=True'
+                    )
+
+            ix = np.flatnonzero((t_ref > eff_t_on) & (t_ref < eff_t_off))
+            if ix.size == 0:
+                raise ValueError(f'No commands fall inside envelope [{eff_t_on}, {eff_t_off}]s')
+            t_warped = _monotone_dwell_warp_times(t_ref[ix], eff_t_on, t_full, t_fade, eff_t_off, d_val)
+            full_tw = t_ref.copy()
+            full_tw[ix] = t_warped
+            if full_tw.size > 1:
+                min_step = float(np.min(np.diff(full_tw)))
+                if min_step < -1e-9:
+                    raise ValueError(f'Internal non-monotonicity detected in monotone_dwell warp (min_dt={min_step:.6g}s)')
+                if min_step < 0.0:
+                    full_tw = np.maximum.accumulate(full_tw)
+                    t_warped = full_tw[ix]
+            used_mode = 'monotone_dwell'
 
     def _interp_cols(arr: np.ndarray) -> np.ndarray:
         t_c = np.clip(t_warped, float(t_ref[0]), float(t_ref[-1]))
@@ -303,12 +480,15 @@ def retime_hand_window(
     dense['wrist_quaternion_wxyz'] = quat_out
     dense['actuator_target'] = ctrl_out
 
-    rec = {
+    rec: dict[str, Any] = {
         'op': 'retime_hand_window',
         'side': str(side),
         'times_s': [round(t_on, 6), round(t_full, 6), round(t_fade, 6), round(t_off, 6)],
-        'delay_s': round(float(delay_s), 6),
+        'delay_s': round(d_val, 6),
+        'mode': used_mode,
     }
+    if abs(eff_t_on - t_on) > 1e-9 or abs(eff_t_off - t_off) > 1e-9:
+        rec['effective_times_s'] = [round(eff_t_on, 6), round(t_full, 6), round(t_fade, 6), round(eff_t_off, 6)]
     return base_cand.with_dense(dense, edit_record=rec)
 
 

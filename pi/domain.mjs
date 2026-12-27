@@ -1,9 +1,11 @@
 /** Fixed domain transport for the 4-tool harness RPC server. Never calls a model. */
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, posix as posixPath, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { redactSecretText } from './provider_auth.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
@@ -816,11 +818,32 @@ async function defaultOnlineVerifierRunner(config, configPath, policy, signal) {
       ? resolve(dirname(configPath), String(config.node_path))
       : (process.env.NODE_BIN || process.execPath);
     args.push('--node', nodeExe);
+    const expandAuthPath = raw => {
+      const s = String(raw ?? '').trim();
+      if (!s) return null;
+      if (s === '~' || s.startsWith('~/')) return resolve(homedir(), s.slice(2));
+      return resolve(dirname(configPath), s);
+    };
+    const vProvider = config.model?.provider;
+    const vModel = config.model?.id;
+    const vThinking = config.model?.thinking;
+    if (typeof vProvider === 'string' && vProvider.trim()) args.push('--provider', vProvider.trim());
+    if (typeof vModel === 'string' && vModel.trim()) args.push('--model', vModel.trim());
+    if (typeof vThinking === 'string' && vThinking.trim()) args.push('--thinking', vThinking.trim());
+    const vAuthPath = expandAuthPath(config.auth_path);
+    if (vAuthPath) args.push('--auth-path', vAuthPath);
+    const vModelsPath = expandAuthPath(config.models_path);
+    if (vModelsPath) args.push('--models-path', vModelsPath);
+    const vBaseUrl = config.model?.base_url ?? config.base_url;
+    if (typeof vBaseUrl === 'string' && vBaseUrl.trim()) args.push('--base-url', vBaseUrl.trim());
+    const vApi = config.model?.api;
+    if (typeof vApi === 'string' && vApi.trim()) args.push('--api', vApi.trim());
   }
 
   const proc = await runSubprocessCapture(command, args, { env, timeoutMs: policy.timeoutMs, signal });
   if (proc.code !== 0) {
-    throw new Error(`online_visual_verifier exited ${proc.code}: ${(proc.stderr || proc.stdout || '').trim().slice(0, 500)}`);
+    const safeOut = redactSecretText((proc.stderr || proc.stdout || '').trim()).slice(0, 500);
+    throw new Error(`online_visual_verifier exited ${proc.code}: ${safeOut}`);
   }
 
   const verdictDiskPath = resolve(localOutDir, 'INDEPENDENT_VERIFIER_VERDICT.json');

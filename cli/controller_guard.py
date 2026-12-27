@@ -368,7 +368,16 @@ def main(argv_list: list[str] | None = None) -> None:
             prompt = run_prompt_p.read_text(encoding="utf-8") if args.use_run_prompt else DEFAULT_RESUME_PROMPT
         else:
             prompt = (root / "PROMPT.txt").read_text(encoding="utf-8")
-        opening_images = [] if args.resume else resolve_opening_overview_images(cfg, root)
+        opening_images = (
+            []
+            if (
+                args.resume
+                or args.relay_handoff
+                or cfg.get("restore_from_head") is True
+                or bool(str(cfg.get("restore_episode_id") or "").strip())
+            )
+            else resolve_opening_overview_images(cfg, root)
+        )
 
         launch_id = uuid.uuid4().hex
         launch_dir = root / "controller_launches" / launch_id
@@ -415,6 +424,8 @@ def main(argv_list: list[str] | None = None) -> None:
             argv.extend(["--image", str(img_path)])
         if args.resume:
             argv.append("--resume")
+        if args.relay_handoff:
+            argv.append("--relay")
 
         proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL)
         status = {

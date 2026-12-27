@@ -1627,18 +1627,18 @@ payload = json.loads(sys.stdin.read())
 t0 = time.monotonic()
 release = Path(payload['release_root']).resolve(strict=True)
 dep_path = release / 'DEPLOYMENT.json'
-for p in (release / 'harness/src', release / 'pipeline', release / 'operation_library_v1'):
+for p in (release, release / 'pass1'):
     ps = str(p)
     if ps not in sys.path:
         sys.path.insert(0, ps)
 
-from frontend.components import artifact
-from frontend.mocap_frontend import (
+from pass1.frontend.components import artifact
+from pass1.frontend.contracts import write as write_json
+from pass1.frontend.mocap_frontend import (
     INPUT_SOURCE_MODE,
     build_mocap_frontend,
     build_mocap_semantic_spec_and_state,
 )
-from frontend.run import write as write_json
 
 clip_dir = Path(payload['clip_dir']).resolve(strict=True)
 out = Path(payload['frontend_out']).resolve()
@@ -2094,7 +2094,7 @@ def make_remote_python_runner(project: Path, *, retarget_mode: str | None = None
     proj = Path(project).resolve()
     if str(proj) not in sys.path:
         sys.path.insert(0, str(proj))
-    from release_tools import current, ssh
+    from pass1.tools._remote_release import current, ssh
 
     release, manifest, profile = current()
     if not (Path(release['manifest']).parent / 'DEPLOYED.json').is_file():

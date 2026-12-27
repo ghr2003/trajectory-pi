@@ -287,6 +287,7 @@ def _extract_commit_physical_facts(
     *,
     prefix_steps: int | None,
     step_series: Mapping[str, Any] | None = None,
+    dense_controls: Mapping[str, Any] | None = None,
     ref_tracks: Mapping[str, Any] | None = None,
     phase_contract: Mapping[str, Any] | None = None,
     prev_boundary_rows: Sequence[Mapping[str, Any]] | None = None,
@@ -296,6 +297,18 @@ def _extract_commit_physical_facts(
     [P1-2]: NEVER copy full-window ``row_meta`` force/penetration peaks when ``is_partial=True``.
     """
     pre_tel = admitted.get("telemetry") if isinstance(admitted.get("telemetry"), Mapping) else None
+    from .execution_ops import resolve_commit_control_steps
+
+    raw_ctrl_steps = admitted.get("control_steps")
+    explicit_ctrl_steps = (
+        int(raw_ctrl_steps)
+        if isinstance(raw_ctrl_steps, int) and not isinstance(raw_ctrl_steps, bool) and raw_ctrl_steps >= 1
+        else None
+    )
+    if explicit_ctrl_steps is None and isinstance(dense_controls, Mapping):
+        resolved_dense = resolve_commit_control_steps({}, dense=dense_controls)
+        if isinstance(resolved_dense, int) and not isinstance(resolved_dense, bool) and resolved_dense >= 1:
+            explicit_ctrl_steps = int(resolved_dense)
     total_steps = admitted.get("total_candidate_steps") or admitted.get("total_steps")
     if total_steps is None and isinstance(step_series, Mapping):
         total_steps = step_series.get("n_steps")
@@ -305,10 +318,11 @@ def _extract_commit_physical_facts(
         total_steps = pre_tel.get("total_candidate_steps") or pre_tel.get("total_steps")
     if total_steps is None:
         total_steps = admitted.get("native_steps")
+    effective_total = explicit_ctrl_steps if explicit_ctrl_steps is not None else total_steps
     is_partial = (
         prefix_steps is not None
-        and total_steps is not None
-        and int(prefix_steps) < int(total_steps)
+        and effective_total is not None
+        and int(prefix_steps) < int(effective_total)
     )
 
     out: dict[str, Any] = {}
@@ -320,11 +334,17 @@ def _extract_commit_physical_facts(
         assert prefix_steps is not None
         eff_prefix = int(prefix_steps)
         rt_ref = step_series.get("reference_times_s") if isinstance(step_series, Mapping) else None
-        has_ss = rt_ref is not None and len(rt_ref) >= eff_prefix
+        has_t_plus_1_states = (
+            explicit_ctrl_steps is not None
+            and rt_ref is not None
+            and len(rt_ref) == int(explicit_ctrl_steps) + 1
+        )
+        eff_state_len = min(len(rt_ref), eff_prefix + 1) if (has_t_plus_1_states and rt_ref is not None) else eff_prefix
+        has_ss = rt_ref is not None and len(rt_ref) >= eff_state_len
         pre_tel_matches = (
             pre_tel is not None
             and not prev_boundary_rows
-            and int(pre_tel.get("commit_steps") or 0) == eff_prefix
+            and int(pre_tel.get("commit_steps") or 0) == eff_state_len
             and (phase_contract is None or (isinstance(step_series, Mapping) and "phase_contract" in step_series))
             and (ref_tracks is None or (isinstance(step_series, Mapping) and "pass1_hand_tracks" in step_series))
         )
@@ -341,14 +361,14 @@ def _extract_commit_physical_facts(
                 ss_in["phase_contract"] = phase_contract
             recomp = slice_step_series_and_compute_telemetry(
                 ss_in,
-                eff_prefix,
+                eff_state_len,
                 include_lookahead_tail=False,
                 prev_boundary_rows=prev_boundary_rows,
             )
         else:
             recomp = None
 
-        prefix_forces = _compute_prefix_contact_forces(step_series, prefix_steps=eff_prefix)
+        prefix_forces = _compute_prefix_contact_forces(step_series, prefix_steps=eff_state_len)
         for k in ("wrist_max_force_n", "palm_table_max_force_n", "wrist_max_force_by_hand", "max_self_pen_mm", "max_obj_table_pen_mm"):
             rval = recomp.get(k) if recomp is not None else None
             r_missing = rval is None or rval == "unmeasured" or (isinstance(rval, Mapping) and not rval)
@@ -367,7 +387,7 @@ def _extract_commit_physical_facts(
                 out["committed_window_s"] = copy.deepcopy(recomp["committed_window_s"])
             if admitted.get("window_s") is not None:
                 out["candidate_window_s"] = copy.deepcopy(admitted["window_s"])
-            if total_steps is not None and eff_prefix < total_steps:
+            if effective_total is not None and eff_prefix < int(effective_total):
                 rt_arr = (step_series or {}).get("reference_times_s") if isinstance(step_series, Mapping) else ()
                 c_end_s = float(out["committed_window_s"][1]) if out.get("committed_window_s") else 0.0
                 cand_end_s = float(rt_arr[-1]) if (rt_arr is not None and len(rt_arr)) else c_end_s
@@ -376,7 +396,7 @@ def _extract_commit_physical_facts(
                     "status": "uncommitted_future_tail",
                     "start_s": c_end_s,
                     "end_s": cand_end_s,
-                    "remaining_steps": int(total_steps - eff_prefix),
+                    "remaining_steps": int(int(effective_total) - eff_prefix),
                 }
         else:
             slice_mode = "unmeasured_partial_prefix"
@@ -406,9 +426,15 @@ def _extract_commit_physical_facts(
                 ss_in_full["pass1_hand_tracks"] = ref_tracks
             if phase_contract is not None and "phase_contract" not in ss_in_full:
                 ss_in_full["phase_contract"] = phase_contract
+            rt_full = step_series.get("reference_times_s")
+            full_state_len = (
+                len(rt_full)
+                if (explicit_ctrl_steps is not None and rt_full is not None and len(rt_full) == int(explicit_ctrl_steps) + 1)
+                else int(prefix_steps)
+            )
             recomp_seam = slice_step_series_and_compute_telemetry(
                 ss_in_full,
-                int(prefix_steps),
+                full_state_len,
                 include_lookahead_tail=False,
                 prev_boundary_rows=prev_boundary_rows,
             )
@@ -572,6 +598,7 @@ def resolve_commit_slice_review(
 ) -> dict[str, Any]:
     """Strictly slice ``[0, commit_steps]`` and emit phase transitions + zero-threshold extrema."""
     from . import goal as wg
+    from .execution_ops import _load_candidate_dense_controls, resolve_commit_control_steps
     from .ledger import read_strict_json
     from workbench.telemetry import detect_slice_phase_transitions_and_extrema, load_step_series, slice_step_series_and_compute_telemetry
 
@@ -585,7 +612,7 @@ def resolve_commit_slice_review(
     raw_prefix = req.get("requested_prefix_steps")
     if raw_prefix is None:
         raw_prefix = req.get("prefix_steps")
-    req_prefix = int(raw_prefix) if (raw_prefix is not None and not isinstance(raw_prefix, bool)) else None
+    explicit_prefix = int(raw_prefix) if (raw_prefix is not None and not isinstance(raw_prefix, bool)) else None
 
     snap = tools.ledger.snapshot()
     head = tools.ledger.head(snap)
@@ -600,6 +627,7 @@ def resolve_commit_slice_review(
     batch_row: dict[str, Any] = {}
     step_series: dict[str, Any] | None = None
     phase_contract: dict[str, Any] | None = None
+    cand_dir_resolved: Path | None = None
     if eff_bref:
         hp = tools._find_batch_handle_path(eff_bref)
         if hp is not None and hp.is_file():
@@ -628,6 +656,7 @@ def resolve_commit_slice_review(
             eff_cdig = eff_cdig or str(scalar_meta.get("compiled_digest") or "")
             if eff_cid:
                 cdir = Path(str(scalar_meta.get("candidate_dir") or batch_row.get("candidate_dir") or (bdir / "candidates" / eff_cid)))
+                cand_dir_resolved = cdir
                 if (cdir / "STEP_SERIES.npz").is_file() and (cdir / "STEP_SERIES_META.json").is_file():
                     step_series = load_step_series(cdir)
                 elif (bdir / "STEP_SERIES.npz").is_file() and (bdir / "STEP_SERIES_META.json").is_file():
@@ -636,12 +665,18 @@ def resolve_commit_slice_review(
                     step_series = batch_row["step_series"]
             phase_contract = handle_doc.get("phase_contract") if isinstance(handle_doc.get("phase_contract"), dict) else None
 
-    if req_prefix is None and req_ckpt:
-        m_ck = re.match(r"^ckpt_(\d+)_[0-9a-f]+$", req_ckpt)
-        if m_ck:
-            req_prefix = int(m_ck.group(1))
-    if req_prefix is None and isinstance(step_series, Mapping) and step_series.get("reference_times_s") is not None:
-        req_prefix = len(step_series["reference_times_s"])
+    dense_meta = {"candidate_dir": str(cand_dir_resolved)} if cand_dir_resolved is not None else batch_row
+    dense = _load_candidate_dense_controls(tools, eff_bref, eff_cid, dense_meta)
+    req_prefix = resolve_commit_control_steps(
+        batch_row,
+        dense=dense,
+        step_series=step_series,
+        requested_prefix_steps=explicit_prefix,
+        checkpoint_id=req_ckpt or None,
+    )
+    ctrl_len: int | None = None
+    if isinstance(dense, Mapping) and dense.get("actuator_target") is not None and hasattr(dense["actuator_target"], "__len__"):
+        ctrl_len = int(len(dense["actuator_target"]))
 
     if phase_contract is None and isinstance(step_series, Mapping):
         pc = step_series.get("phase_contract")
@@ -686,10 +721,16 @@ def resolve_commit_slice_review(
         ss_in = dict(step_series)
         if phase_contract is not None and "phase_contract" not in ss_in:
             ss_in["phase_contract"] = phase_contract
+        ref_arr_sr = step_series.get("reference_times_s")
+        ref_len_sr = int(len(ref_arr_sr)) if (ref_arr_sr is not None and hasattr(ref_arr_sr, "__len__")) else 0
+        if ctrl_len is not None and ref_len_sr == ctrl_len + 1:
+            state_slice_len = min(ref_len_sr, int(req_prefix) + 1)
+        else:
+            state_slice_len = int(req_prefix)
         prev_boundary_rows = _load_prev_prefix_boundary_rows(tools, head)
         slice_tel = slice_step_series_and_compute_telemetry(
             ss_in,
-            int(req_prefix),
+            state_slice_len,
             include_lookahead_tail=False,
             prev_boundary_rows=prev_boundary_rows,
         )
@@ -700,7 +741,7 @@ def resolve_commit_slice_review(
             analysis.get("slice_extrema_facts"),
             slice_tel=slice_tel,
             step_series=ss_in,
-            prefix_steps=int(req_prefix),
+            prefix_steps=state_slice_len,
         )
 
     review_pending = bool(slice_transitions and not (has_show_3way or has_pos_diff))

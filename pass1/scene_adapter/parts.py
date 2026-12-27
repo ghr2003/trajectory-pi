@@ -3,7 +3,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 import numpy as np
 from frontend.working_parts import BEHAVIORS, ROLES
-from joint_rgb.appearance import load_obj, copy_resource, add_visual, sha
+from pass1.geometry.appearance import load_obj, copy_resource, add_visual, sha
 from .authored_geometry import check_name
 from .passive_patches import validate_passive_patches, add_passive_patches
 

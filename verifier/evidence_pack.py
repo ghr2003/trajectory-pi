@@ -901,6 +901,7 @@ def extract_kinematic_and_contact_facts(
     frozen_task_end_s: float | None = None,
     uncovered_reference_s: float | None = None,
     seam_steps: Sequence[int] | None = None,
+    hand_reference_provenance: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Extract strictly objective, anonymized physical and kinematic telemetry.
 
@@ -949,10 +950,30 @@ def extract_kinematic_and_contact_facts(
     else:
         t0, t1 = 0.0, 0.0
 
-    # Wrist drift vs raw RGB video anchor (and Stage 3 vs raw RGB diagnostic)
+    # Wrist drift vs raw RGB video anchor (ONLY when optical 3D hand mocap GT exists; NEVER mislabel monocular/RGB-D hand guesses as ground truth!)
+    from harness.pass1_loader import resolve_hand_reference_provenance
+
+    prov_info = resolve_hand_reference_provenance(
+        retarget=retarget,
+        manifest=hand_reference_provenance if isinstance(hand_reference_provenance, (Mapping, str)) else None,
+    )
+    hand_3d_gt_available = bool(prov_info["hand_3d_gt_available"])
+
     wrist_drift: dict[str, Any] = {}
     stage3_vs_rgb: dict[str, Any] = {}
-    if retarget is not None and "timestamps" in retarget:
+    if not hand_3d_gt_available:
+        wrist_drift = {
+            "status": "unmeasured_no_3d_hand_mocap_gt",
+            "anchor_source": "panel0_real_rgb_2d_only",
+            "hand_reference_provenance": str(prov_info["provenance"]),
+            "note": (
+                "No 3D optical motion-capture hand ground truth exists for this input; upstream 3D hand tracks "
+                "are noisy monocular/RGB-D estimates rather than ground truth. Audit wrist posture, reach, "
+                "contact placement, and withdrawal strictly from Panel 0 (Real RGB) vs Panel 1 (Candidate Sim) "
+                "visual evidence and executed contact telemetry."
+            ),
+        }
+    elif retarget is not None and "timestamps" in retarget:
         ref_t = np.asarray(retarget["timestamps"], dtype=np.float64).reshape(-1)
         # Prefer raw human video wrist pose as ground-truth anchor; fallback to wrist_synced / root_pose
         anchor_key = "root_pose_video" if "root_pose_video" in retarget else ("wrist_synced" if "wrist_synced" in retarget else "root_pose")
@@ -1122,6 +1143,100 @@ def _select_triptych_sample_times(
     return [merged[int(i)] for i in idxs]
 
 
+def _map_ref_time_to_triptych_frame(
+    ts_ref: float,
+    *,
+    t0: float,
+    t1: float,
+    fps: float,
+    n_frames: int,
+    reference_to_actual_time_map: tuple[Sequence[float], Sequence[float]] | None = None,
+    actual_window_s: tuple[float, float] | None = None,
+) -> int:
+    """Map target ``reference_time_s`` to exact ``REVIEW_TRIPTYCH.mp4`` frame position along ``actual_time_s``."""
+    fps_val = float(fps) if (isinstance(fps, (int, float)) and math.isfinite(float(fps)) and float(fps) > 0.0) else 30.0
+    if not (isinstance(ts_ref, (int, float)) and math.isfinite(float(ts_ref))):
+        return 0
+    ts_f = float(ts_ref)
+    t0_f = float(t0) if math.isfinite(float(t0)) else 0.0
+    t1_f = float(t1) if math.isfinite(float(t1)) else t0_f
+
+    t_act: float | None = None
+    act_origin = 0.0
+    act_end: float | None = None
+
+    if reference_to_actual_time_map is not None:
+        raw_ref, raw_act = reference_to_actual_time_map
+        ref_arr = np.asarray(raw_ref, dtype=np.float64).reshape(-1)
+        act_arr = np.asarray(raw_act, dtype=np.float64).reshape(-1)
+        if (
+            ref_arr.size >= 2
+            and ref_arr.size == act_arr.size
+            and bool(np.all(np.isfinite(ref_arr)))
+            and bool(np.all(np.isfinite(act_arr)))
+            and bool(np.all(np.diff(ref_arr) >= -1e-9))
+            and bool(np.all(np.diff(act_arr) >= -1e-9))
+        ):
+            act_origin = float(act_arr[0])
+            act_end = float(act_arr[-1])
+            if ts_f <= float(ref_arr[0]) + 1e-9:
+                t_act = float(act_arr[0])
+            elif ts_f >= float(ref_arr[-1]) - 1e-9:
+                t_act = float(act_arr[-1])
+            else:
+                # Collapse constant-reference plateaus cleanly (first at start, last at end, midpoint in interior)
+                uniq_ref: list[float] = []
+                uniq_act: list[float] = []
+                start_k = 0
+                n_pts = int(ref_arr.size)
+                while start_k < n_pts:
+                    end_k = start_k
+                    while end_k + 1 < n_pts and abs(float(ref_arr[end_k + 1]) - float(ref_arr[start_k])) <= 1e-9:
+                        end_k += 1
+                    uniq_ref.append(float(ref_arr[start_k]))
+                    if start_k == 0:
+                        uniq_act.append(float(act_arr[start_k]))
+                    elif end_k == n_pts - 1:
+                        uniq_act.append(float(act_arr[end_k]))
+                    else:
+                        uniq_act.append(0.5 * (float(act_arr[start_k]) + float(act_arr[end_k])))
+                    start_k = end_k + 1
+                if len(uniq_ref) >= 2:
+                    t_act = float(np.interp(ts_f, np.asarray(uniq_ref, dtype=np.float64), np.asarray(uniq_act, dtype=np.float64)))
+                else:
+                    t_act = float(act_arr[0])
+
+    if t_act is None and actual_window_s is not None:
+        a0, a1 = float(actual_window_s[0]), float(actual_window_s[1])
+        if math.isfinite(a0) and math.isfinite(a1) and a1 > a0 + 1e-9 and t1_f > t0_f + 1e-9:
+            alpha = min(1.0, max(0.0, (ts_f - t0_f) / (t1_f - t0_f)))
+            t_act = a0 + alpha * (a1 - a0)
+            act_origin = a0
+            act_end = a1
+
+    if t_act is not None:
+        # Match review_triptych.py exact frame grid:
+        # Full videos always start at 0.0 (duration ~= act_end); cropped sub-window videos start at act_origin.
+        if n_frames > 0 and act_end is not None and act_end > 1e-9:
+            full_from_zero = (
+                act_origin > 0.5 / fps_val
+                and n_frames > 1
+                and ((n_frames - 1) / fps_val) >= (act_end - 0.5 / fps_val)
+            )
+            grid_origin = 0.0 if full_from_zero else act_origin
+            rel_end = max(0.0, act_end - grid_origin)
+            if rel_end > 1e-9:
+                grid = np.array([min(rel_end, i / fps_val) for i in range(n_frames)], dtype=np.float64)
+                grid[-1] = rel_end
+                return int(np.argmin(np.abs(grid - (t_act - grid_origin))))
+        fidx = int(round((t_act - act_origin) * fps_val))
+    else:
+        fidx = int(round((ts_f - t0_f) * fps_val)) if t0_f > 0.0 and (n_frames / fps_val) < (t1_f - 0.5) else int(round(ts_f * fps_val))
+    if n_frames > 0:
+        return max(0, min(n_frames - 1, fidx))
+    return max(0, fidx)
+
+
 def build_composite_triptych_images(
     *,
     output_dir: str | Path,
@@ -1129,15 +1244,20 @@ def build_composite_triptych_images(
     triptych_video_path: str | Path | None = None,
     triptych_frames: Sequence[Mapping[str, Any]] | None = None,
     reference_window_s: tuple[float, float] = (0.0, 1.0),
+    reference_to_actual_time_map: tuple[Sequence[float], Sequence[float]] | None = None,
+    actual_window_s: tuple[float, float] | None = None,
     num_samples: int = 4,
     frames_per_sheet: int = 2,
     event_times_s: Sequence[float] = (),
     header_height_px: int = 66,
+    include_staged_panel: bool = True,
 ) -> list[str]:
-    """Build blinded, event-aligned 3-way composite sheets with 2x zoomed active ROI crops.
+    """Build blinded, event-aligned comparison sheets with 2x zoomed active ROI crops.
 
     Strips original video headers (which may carry raw object/run labels) and draws clean
-    anonymized `t_ref=...s | Panel 0: Real RGB | Panel 1: Stage 3 Ref | Panel 2: Candidate` bars.
+    anonymized panel bars:
+    - ``include_staged_panel=True`` (3D mocap GT): ``Panel 0: Real RGB | Panel 1: Stage 3 Ref | Panel 2: Candidate Sim``
+    - ``include_staged_panel=False`` (weak visual prior): ``Panel 0: Real RGB | Panel 1: Candidate Sim``
     """
     out_p = Path(output_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -1165,9 +1285,15 @@ def build_composite_triptych_images(
             if fps <= 0.0:
                 fps = 30.0
             for ts in target_ts:
-                fidx = int(round((ts - t0) * fps)) if t0 > 0.0 and (n_frames / fps) < (t1 - 0.5) else int(round(ts * fps))
-                if n_frames > 0:
-                    fidx = max(0, min(n_frames - 1, fidx))
+                fidx = _map_ref_time_to_triptych_frame(
+                    ts,
+                    t0=t0,
+                    t1=t1,
+                    fps=fps,
+                    n_frames=n_frames,
+                    reference_to_actual_time_map=reference_to_actual_time_map,
+                    actual_window_s=actual_window_s,
+                )
                 cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
                 ok, bgr = cap.read()
                 if not ok or bgr is None:
@@ -1193,19 +1319,32 @@ def build_composite_triptych_images(
         p1 = body.crop((pw, 0, 2 * pw, bh))
         p2 = body.crop((2 * pw, 0, 3 * pw, bh))
 
-        roi_boxes = _detect_active_roi_boxes(p1, p2, crop_w=max(120, pw // 2), crop_h=max(90, (bh * 2) // 3), max_rois=2)
+        roi_boxes = _detect_active_roi_boxes(
+            p1 if include_staged_panel else p2,
+            p2,
+            crop_w=max(120, pw // 2),
+            crop_h=max(90, (bh * 2) // 3),
+            max_rois=2,
+        )
+        t_val = float(item["t_s"])
+        if include_staged_panel:
+            panels_spec = (
+                (f"t={t_val:.2f}s | Panel 0: Real RGB (Anchor)", p0),
+                ("Panel 1: Stage 3 Ref (May Have Artifacts)", p1),
+                ("Panel 2: Candidate Sim", p2),
+            )
+        else:
+            panels_spec = (
+                (f"t={t_val:.2f}s | Panel 0: Real RGB (Anchor)", p0),
+                ("Panel 1: Candidate Sim", p2),
+            )
+        n_cols = len(panels_spec)
         roi_h = bh // 2
         row_h = 22 + bh + 18 + roi_h
-        row_img = Image.new("RGB", (3 * pw, row_h), (16, 18, 24))
+        row_img = Image.new("RGB", (n_cols * pw, row_h), (16, 18, 24))
         draw = ImageDraw.Draw(row_img)
 
-        t_val = float(item["t_s"])
-        col_labels = (
-            f"t={t_val:.2f}s | Panel 0: Real RGB (Anchor)",
-            "Panel 1: Stage 3 Ref (May Have Artifacts)",
-            "Panel 2: Candidate Sim",
-        )
-        for ci, (lbl, tile) in enumerate(zip(col_labels, (p0, p1, p2))):
+        for ci, (lbl, tile) in enumerate(panels_spec):
             x0 = ci * pw
             draw.rectangle([x0, 0, x0 + pw - 1, 21], fill=(28, 32, 42))
             draw.text((x0 + 6, 4), lbl, fill=(232, 236, 244), font=font)
@@ -1257,13 +1396,18 @@ def sanitize_blind_mapping(obj: Any) -> Any:
     return obj
 
 
-def load_verified_closeup_manifest(out_dir: str | Path) -> tuple[list[str], list[dict[str, Any]]]:
+def load_verified_closeup_manifest(
+    out_dir: str | Path,
+    *,
+    expected_include_staged_panel: bool | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
     """Load and cryptographically verify pre-rendered native-res ROI close-ups under ``out_dir/blind_closeups``.
 
     P0-4 fail-closed invariants:
     - Rejects non-list / `str` / `bytes` payloads, unsafe filenames, and symlinks.
     - Requires a valid 64-hex SHA-256 on EVERY image and verifies disk bytes match.
     - Recomputes and verifies `evidence_digest` and `image_sha256` membership on EVERY provenance row.
+    - When ``expected_include_staged_panel`` is specified, rejects stale manifests whose panel mode disagrees.
     """
     import re
     from core.review.closeup_roi import verify_closeup_provenance_record
@@ -1285,6 +1429,10 @@ def load_verified_closeup_manifest(out_dir: str | Path) -> tuple[list[str], list
     doc = json.loads(manifest_p.read_text(encoding="utf-8"))
     if not isinstance(doc, Mapping):
         raise ValueError(f"Invalid close-up manifest format: {manifest_p}")
+    if expected_include_staged_panel is not None:
+        manifest_staged = bool(doc.get("include_staged_panel", True))
+        if manifest_staged != bool(expected_include_staged_panel):
+            return [], []
     images_meta = doc.get("images")
     if not isinstance(images_meta, list):
         raise ValueError(f"Invalid images list in close-up manifest: {manifest_p}")

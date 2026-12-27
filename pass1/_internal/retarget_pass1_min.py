@@ -319,6 +319,7 @@ class ContactRetargetConfig:
     obj_deep_dist_m: float = -0.0020
     static_min_dist_m: float = 0.0010
     static_min_dist_t0_m: float = 0.0015
+    t0_zero_penetration: bool = False
     self_non_adj_min_dist_m: float = 0.0010
     self_adj_min_dist_m: float = -0.0010
     self_adj_deep_dist_m: float = -0.0028
@@ -2705,12 +2706,13 @@ def _append_hand_residuals(
     )
     is_kin_bounded = is_kinematic_bounded_profile(constraints_profile)
     is_v2_res = (constraints_profile == 'kinematic_bounded_v2')
-    # First-principles t=0 non-interference under kinematic_bounded_v2: frozen export_original_reset
-    # clamps hands at t=0 during MuJoCo environment-support settling, so any dist < 0 injects
-    # spurious frozen-piston impulses into settling objects. Aim for >= non_contact_obj_min_dist_m.
+    is_t0_strict_res = is_t0 and (is_v2_res or bool(getattr(cfg, 't0_zero_penetration', False)))
+    # First-principles t=0 non-interference under kinematic_bounded_v2 or geometric_init_v1: frozen
+    # export_original_reset clamps hands at t=0 during MuJoCo environment-support settling, so any
+    # dist < 0 injects spurious frozen-piston impulses into settling objects.
     eff_target_clearance_m = (
         max(0.0, float(cfg.target_clearance_m), float(cfg.non_contact_obj_min_dist_m))
-        if (is_t0 and is_v2_res)
+        if is_t0_strict_res
         else float(cfg.target_clearance_m)
     )
     body_to_finger: dict[int, str] = {}
@@ -2872,7 +2874,7 @@ def _append_hand_residuals(
                     n_eff = n_coacd if n_coacd is not None else n_surf
                     eff_st_clearance = (
                         max(float(st.clearance_m), eff_target_clearance_m)
-                        if (is_t0 and is_v2_res)
+                        if is_t0_strict_res
                         else float(st.clearance_m)
                     )
                     err_n_c = eff_st_clearance - float(d_coacd)
@@ -2888,7 +2890,7 @@ def _append_hand_residuals(
             if not used_coacd:
                 eff_st_clearance = (
                     max(float(st.clearance_m), eff_target_clearance_m)
-                    if (is_t0 and is_v2_res)
+                    if is_t0_strict_res
                     else float(st.clearance_m)
                 )
                 tgt_pt = p_surf + (float(st.tip_radius_m) + eff_st_clearance) * n_surf
@@ -3190,7 +3192,7 @@ def _append_hand_residuals(
             is_active_contact_tip = bool(tc_info is not None and tc_info[3] == obj_geom_to_oi[og] and tc_info[4] > 0.25)
             min_allowed = (
                 max(0.0, float(cfg.obj_min_dist_m), float(cfg.non_contact_obj_min_dist_m))
-                if (is_t0 and is_v2_res)
+                if is_t0_strict_res
                 else float(cfg.obj_min_dist_m if is_active_contact_tip else cfg.non_contact_obj_min_dist_m)
             )
             if dist >= min_allowed:
@@ -3200,7 +3202,7 @@ def _append_hand_residuals(
             rows_r.append(np.array([w_obj * (min_allowed - dist)], dtype=np.float64))
             if need_jac and j_push is not None:
                 rows_J.append(_pad_J((w_obj * j_push)[None, :]))
-            obj_deep_thresh = 0.0 if (is_t0 and is_v2_res) else float(cfg.obj_deep_dist_m)
+            obj_deep_thresh = 0.0 if is_t0_strict_res else float(cfg.obj_deep_dist_m)
             if dist < obj_deep_thresh:
                 rows_r.append(np.array([w_obj_deep * (obj_deep_thresh - dist)], dtype=np.float64))
                 if need_jac and j_push is not None:
@@ -3684,7 +3686,7 @@ def _solve_single_hand_frame(
                 cost, diag = cost_try, diag_try
                 lam = max(cfg.damping_min, lam * 0.4)
                 accepted = True
-                ho_clean_limit_mm = 0.0 if (is_t0 and is_v2_solve) else 0.65
+                ho_clean_limit_mm = 0.0 if (is_t0 and (is_v2_solve or bool(getattr(cfg, 't0_zero_penetration', False)))) else 0.65
                 clean_pen = (
                     diag['hand_obj_pen_mm'] <= ho_clean_limit_mm
                     and diag['hand_table_pen_mm'] <= 0.1
@@ -3708,7 +3710,7 @@ def _solve_single_hand_frame(
     _, _, cost, diag = _apply_and_eval(cur_w, cur_q, need_jac=False)
 
     # Check whether explicit penetration or geometric target residuals remain unresolved.
-    ho_unresolved_limit_mm = 1e-6 if (is_t0 and is_v2_solve) else abs(float(cfg.obj_min_dist_m)) * 1000.0 + 1e-6
+    ho_unresolved_limit_mm = 1e-6 if (is_t0 and (is_v2_solve or bool(getattr(cfg, 't0_zero_penetration', False)))) else abs(float(cfg.obj_min_dist_m)) * 1000.0 + 1e-6
     pen_unresolved = bool(
         float(diag.get('hand_obj_pen_mm', 0.0)) > ho_unresolved_limit_mm
         or float(diag.get('hand_table_pen_mm', 0.0)) > 0.0
@@ -3903,7 +3905,7 @@ def _project_collision_escape_seed(
         )[0]
         if is_v2 else False
     )
-    escape_done_pen = 0.0 if (is_t0 and is_v2) else 0.0003
+    escape_done_pen = 0.0 if (is_t0 and (is_v2 or bool(getattr(cfg, 't0_zero_penetration', False)))) else 0.0003
     for _ in range(max(0, int(max_steps))):
         _check_deadline(deadline_monotonic, 'escape_projection')
         if cur_pen <= escape_done_pen:
@@ -4367,6 +4369,8 @@ def _polish_outlier_hand_frame(
             or float(d_row.get('self_adj_pen_mm', 0.0)) > adj_pen_limit_mm
             or float(d_row.get('hand_table_pen_mm', 0.0)) > cfg.outlier_table_pen_trigger_mm
         ):
+            return True
+        if bool(getattr(cfg, 't0_zero_penetration', False)) and is_t0 and ho_mm > 0.0:
             return True
         if is_v2_polish:
             fh_mm = float(d_row.get('fixed_hand_pen_mm', 0.0))
@@ -5395,6 +5399,8 @@ def solve_bimanual_geometric_targets_28dof(
             or float(d_row.get('self_adj_pen_mm', 0.0)) > adj_pen_limit_mm
             or float(d_row.get('hand_table_pen_mm', 0.0)) > cfg.outlier_table_pen_trigger_mm
         ):
+            return True
+        if bool(getattr(cfg, 't0_zero_penetration', False)) and is_t0_frame and ho_mm > 0.0:
             return True
         if is_v2_scene:
             fh_mm = float(d_row.get('fixed_hand_pen_mm', 0.0))

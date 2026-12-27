@@ -355,6 +355,14 @@ def build_release_archive(
         "catalog_digest": catalog_digest,
         "protocol_digest": protocol_digest,
     }
+    if deployment_template is not None:
+        raw_tpl_for_seed = _load_deployment_template(root, deployment_template)
+        tpl_body = copy.deepcopy(raw_tpl_for_seed) if preserve_template_paths else _sanitize_portable_value(raw_tpl_for_seed)
+        if isinstance(tpl_body, dict):
+            for _k in ("joint_code", "frontend_code", "hypothesis_repair_release", "release_id"):
+                tpl_body.pop(_k, None)
+        release_seed["deployment_template_digest"] = _sha256_bytes(_canonical_json_bytes(tpl_body))
+        release_seed["preserve_template_paths"] = bool(preserve_template_paths)
     release_id = _sha256_bytes(_canonical_json_bytes(release_seed))[:20]
     effective_base = release_base or (f"{workspace_root.rstrip('/')}/releases" if workspace_root else None)
     remote_root = f"{effective_base.rstrip('/')}/{release_id}" if effective_base else f"releases/{release_id}"

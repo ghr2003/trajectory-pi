@@ -467,6 +467,8 @@ def _validate_harness_evidence_entry(entry: Mapping[str, Any]) -> dict[str, Any]
         "evidence_kind",
         "is_three_way_compare",
         "is_three_way_complete",
+        "is_rgb_sim_compare",
+        "hand_3d_gt_available",
         "views",
         "compare",
         "columns",

@@ -11,6 +11,14 @@
  *   while honestly marking `usage_complete = false` if any billed call lacked token accounting.
  */
 
+import {
+  defaultTransportForProvider,
+  isCodexSubscriptionProvider,
+  parseOptionalNonNegNumber,
+  redactSecretText,
+  resolveCallProviderCost,
+} from './provider_auth.mjs';
+
 export const DEFAULT_SOLVE_VISUAL_CHECK_POLICY = Object.freeze({
   enabled: false,
   max_checks: 1,
@@ -211,6 +219,8 @@ export async function executeSolvePreStopVisualCheck({
     total_tokens: 0,
     input_tokens: 0,
     output_tokens: 0,
+    provider_cost_usd: 0,
+    provider_cost_complete: true,
     usage_complete: true,
     wall_s: 0,
     bundle_cli_wall_s: 0,
@@ -291,7 +301,11 @@ export async function executeSolvePreStopVisualCheck({
       provider: llmConfig?.provider,
       model: llmConfig?.model,
       thinking: llmConfig?.thinking,
-      transport: llmConfig?.transport ?? (llmConfig?.provider === 'openai-codex' ? 'sse' : undefined),
+      transport: defaultTransportForProvider(llmConfig?.provider, llmConfig?.transport),
+      ...(llmConfig?.auth_path ? { auth_path: llmConfig.auth_path } : {}),
+      ...(llmConfig?.models_path ? { models_path: llmConfig.models_path } : {}),
+      ...(llmConfig?.base_url ? { base_url: llmConfig.base_url } : {}),
+      ...(llmConfig?.api ? { api: llmConfig.api } : {}),
       system_prompt: SOLVE_PRE_STOP_VISUAL_CHECK_PROMPT,
       user_text: `Pre-submission visual check (${wireChunks.length} chunk(s): ${chunkDesc}) over window=${JSON.stringify(bundle.window_duration_s)}s.`,
       images: wireChunks.map(ch => ({ mimeType: ch.mimeType || 'image/jpeg', data: ch.data })),
@@ -307,11 +321,18 @@ export async function executeSolvePreStopVisualCheck({
     costDelta.input_tokens = parsedErrUsage.input;
     costDelta.output_tokens = parsedErrUsage.output;
     costDelta.usage_complete = parsedErrUsage.complete;
+    const errUsd = parseOptionalNonNegNumber(errUsage?.cost?.total);
+    if (errUsd !== null) {
+      costDelta.provider_cost_usd = Number(errUsd.toFixed(8));
+    }
+    if (llmConfig?.provider && !isCodexSubscriptionProvider(llmConfig.provider)) {
+      costDelta.provider_cost_complete = false;
+    }
     return {
       outcome: 'skip_error',
       status: 'UNKNOWN',
       blocking_axes: [],
-      objective_discrepancy: `solve_visual_check_llm_error: ${String(vErr?.message || vErr).slice(0, 240)}`,
+      objective_discrepancy: `solve_visual_check_llm_error: ${redactSecretText(String(vErr?.message || vErr)).slice(0, 240)}`,
       first_failure: null,
       cost_delta: costDelta,
       feedback_text: null,
@@ -325,6 +346,13 @@ export async function executeSolvePreStopVisualCheck({
   costDelta.input_tokens = parsedUsage.input;
   costDelta.output_tokens = parsedUsage.output;
   costDelta.usage_complete = parsedUsage.complete;
+  const visCost = resolveCallProviderCost(visRes, llmConfig?.provider);
+  if (visCost.usd !== null) {
+    costDelta.provider_cost_usd = visCost.usd;
+  }
+  if (!visCost.complete) {
+    costDelta.provider_cost_complete = false;
+  }
 
   const parsed = parseSolveVisualCheckVerdict(visRes?.text || '');
   const needsFix = parsed.status === 'NEEDS_REVISION' || (parsed.status === 'UNKNOWN' && parsed.blocking_axes.length > 0);

@@ -276,6 +276,19 @@ def assert_path_within(root: str | Path, target: str | Path) -> Path:
             except ValueError:
                 continue
         if rel_parts is None:
+            # Handle OS-level parent prefix symlinks strictly ABOVE root (e.g. macOS /var -> /private/var)
+            # by searching TOP-DOWN and forbidding symlinked ancestors at root, so any symlink INSIDE root
+            # (even one looping back to root!) remains in rel_parts and is caught below.
+            for anc in (*reversed(raw.parents), raw):
+                if anc.is_symlink():
+                    continue
+                try:
+                    if anc.resolve() == root_p:
+                        rel_parts = raw.relative_to(anc).parts
+                        break
+                except OSError:
+                    continue
+        if rel_parts is None:
             raise PermissionError(f"Path {raw} escapes allowed root {root_p}")
         cand = root_p.joinpath(*rel_parts) if rel_parts else root_p
     else:

@@ -1394,6 +1394,7 @@ def apply_contact_retarget_28dof_to_products(
     native_joint_limits: Mapping[str, np.ndarray] | None = None,
     retarget_mode: Any = None,
     retarget_constraints_profile: Any = None,
+    stage3_mode: str = 'privileged_rehearsal',
     config: Any | None = None,
 ) -> dict[str, Any]:
     """Run native 28-DoF contact-aware retargeting in-place on Pass 1 ``products['hands']``.
@@ -1499,6 +1500,8 @@ def apply_contact_retarget_28dof_to_products(
     cfg = config if isinstance(config, ContactRetargetConfig) else ContactRetargetConfig()
     if getattr(cfg, 'retarget_constraints_profile', None) != constraints_profile:
         cfg = replace(cfg, retarget_constraints_profile=constraints_profile)
+    if str(stage3_mode) == 'geometric_init_v1' and not bool(getattr(cfg, 't0_zero_penetration', False)):
+        cfg = replace(cfg, t0_zero_penetration=True)
     sides = list(document['hands'])
     hand_bindings = _build_hand_bindings(model, sides, records)
 
@@ -1554,6 +1557,9 @@ def apply_contact_retarget_28dof_to_products(
         pj_qadrs = [int(model.jnt_qposadr[model.joint(jn).id]) for jn in pj_names]
 
     eff_config_dict = asdict(cfg)
+    if not eff_config_dict.get('t0_zero_penetration'):
+        # Keep Track-1 Mocap / default cache key bit-identical with legacy configs!
+        eff_config_dict.pop('t0_zero_penetration', None)
     if pj_names and pj_pos_arr is not None:
         eff_config_dict = dict(
             eff_config_dict,

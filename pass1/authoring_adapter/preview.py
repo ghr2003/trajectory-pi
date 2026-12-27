@@ -23,7 +23,7 @@ def asset_probe(asset):
     """Describe authored asset geometry and observed mesh appearance in local axes."""
     import numpy as np
     from PIL import Image
-    from joint_rgb.appearance import load_obj,texture_uv_options
+    from pass1.geometry.appearance import load_obj, texture_uv_options
 
     path = checked(asset)
     dependencies = {item['path']: item for item in asset.get('appearance', [])}

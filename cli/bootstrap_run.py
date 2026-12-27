@@ -106,7 +106,16 @@ def bootstrap_run(config: dict[str, Any], *, skip_python_check: bool = False) ->
 
             ssh_cfg = cfg.get("ssh")
             ssh_host = ssh_cfg.get("host") if isinstance(ssh_cfg, dict) else None
-            is_ssh_proxy = isinstance(ssh_host, str) and bool(ssh_host.strip())
+            compute_cfg = cfg.get("compute")
+            compute_host = compute_cfg.get("host") if isinstance(compute_cfg, dict) else None
+            is_ssh_proxy = (
+                (isinstance(ssh_host, str) and bool(ssh_host.strip()))
+                or (
+                    isinstance(compute_host, str)
+                    and bool(compute_host.strip())
+                    and compute_host.strip().lower() not in ("local", "localhost", "127.0.0.1", "::1")
+                )
+            )
             if not is_ssh_proxy and isinstance(cfg.get("repair"), dict) and cfg["repair"].get("experiment_protocol_ref"):
                 try:
                     from harness.execution_ops import validate_frozen_protocol_authority  # type: ignore[import-not-found]

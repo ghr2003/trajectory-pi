@@ -36,6 +36,7 @@ from ._kin_contact_ik import (
 from ._kin_hand_geom import (
     _as_float_array,
     _resolve_hand_kinematics,
+    get_static_meta_fast,
     orient_geom_pair_distance,
     resolve_affine_position_servo_map,
 )
@@ -383,7 +384,7 @@ def _discover_contact_geoms_for_side(
                 prox_by_chain[cid] = (gv, int(gi))
     except ValueError:
         # Non-free (hinge/weld) object bodies cannot be placed by hand_gaps; fall back to private start-state geometry.
-        obj_entry = next((o for o in ctx.meta['objects'] if str(o['id']) == str(obj_id)), None)
+        obj_entry = next((o for o in (get_static_meta_fast(ctx).get('objects') or ()) if str(o['id']) == str(obj_id)), None)
         if obj_entry is not None:
             o_bids = {int(b) for b in (obj_entry.get('body_ids') or [obj_entry['body_id']])}
             m = ctx.model
@@ -750,7 +751,7 @@ def plan_axial_gait(
     q_hi = np.where(np.isfinite(q_hi), q_hi, 2.0 * math.pi)
 
     # Resolve object body(ies) & reference track (including time-varying object translation!)
-    obj_entry = next((o for o in ctx.meta['objects'] if str(o['id']) == oid), None)
+    obj_entry = next((o for o in (get_static_meta_fast(ctx).get('objects') or ()) if str(o['id']) == oid), None)
     if obj_entry is None:
         raise ValueError(f'Unknown obj_id {oid!r}')
     obj_bid = int(obj_entry['body_id'])

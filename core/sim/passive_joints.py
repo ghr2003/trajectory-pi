@@ -17,6 +17,10 @@ from typing import Any, Mapping, Sequence
 import mujoco
 import numpy as np
 
+# SSOT physical resting-jitter floor (m): MuJoCo constraint resting jitter is ~1-2 mm;
+# 10 mm cleanly separates genuine object/mechanism manipulation from resting settle.
+DEFAULT_MIN_OBJECT_MOTION_M: float = 0.01
+
 
 def snapshot_passive_joints(scene: Any) -> dict[str, dict[str, Any]]:
     """Read live scalar ``(qpos, qvel, joint_type)`` for every monitored passive joint on ``scene``."""
@@ -660,6 +664,7 @@ def resolve_rehearsal_passive_joints(
 
 
 __all__ = [
+    'DEFAULT_MIN_OBJECT_MOTION_M',
     'apply_reference_passive_joints',
     'build_passive_joint_kinematics',
     'discover_model_passive_scalar_joints',

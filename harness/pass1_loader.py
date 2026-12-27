@@ -212,15 +212,28 @@ def load_pass1_tracks_from_scene(scene: Any) -> dict[str, HandReferenceTrack]:
     return tracks
 
 
-def load_video_tracks_from_scene(scene: Any) -> dict[str, HandReferenceTrack]:
+def load_video_tracks_from_scene(
+    scene: Any,
+    *,
+    include_estimated: bool = False,
+) -> dict[str, HandReferenceTrack]:
     """Extract raw video hand reference tracks (``scene.roots_video`` / ``scene.q_video``) when present.
 
     Strictly distinct from Stage-3 retarget reference tracks (``scene.roots`` / ``scene.q``);
     delegates to ``workbench.telemetry.extract_scene_video_hand_track`` and returns ``{}``
     rather than falling back to Stage-3 tracks or crashing on non-finite/malformed fields.
+
+    SSOT provenance gate: when the scene originates from Track 2 (RGB-D) or Track 3 (monocular RGB)
+    without optical motion-capture 3D hand ground truth (``hand_3d_gt_available=False``), returns ``{}``
+    by default so downstream evaluators (``native_eval``, ``telemetry``, ``judge_evidence``, ``midrun_check``)
+    never compute fake 3D millimeter wrist drift against noisy monocular/RGB-D hand estimates.
     """
     if scene is None:
         return {}
+    prov = resolve_hand_reference_provenance(scene=scene)
+    if not bool(prov["hand_3d_gt_available"]) and not bool(include_estimated):
+        return {}
+
     b = getattr(scene, "b", None)
     t_arr = getattr(scene, "t", None)
     roots_v = getattr(scene, "roots_video", None)
@@ -229,6 +242,7 @@ def load_video_tracks_from_scene(scene: Any) -> dict[str, HandReferenceTrack]:
 
     from workbench.telemetry import extract_scene_video_hand_track
 
+    src_label = "raw_video_reference" if bool(prov["hand_3d_gt_available"]) else f"{prov['provenance']}_hand"
     hands_meta = getattr(b, "hands", None) or ()
     tracks: dict[str, HandReferenceTrack] = {}
     for hi, h in enumerate(hands_meta):
@@ -241,7 +255,7 @@ def load_video_tracks_from_scene(scene: Any) -> dict[str, HandReferenceTrack]:
             slot=hi,
             hand_entry=h,
             times_s=t_arr,
-            source_priority="raw_video_reference",
+            source_priority=src_label,
         )
         if trk is not None:
             tracks[side] = trk
@@ -281,7 +295,326 @@ def load_pass1_tracks_from_path(path: Path | str) -> dict[str, HandReferenceTrac
     return load_pass1_tracks_from_dict(doc)
 
 
+HAND_REF_PROVENANCE_OPTICAL_MOCAP = "optical_mocap"
+HAND_REF_PROVENANCE_RGBD_ESTIMATED = "rgbd_sensor_estimated"
+HAND_REF_PROVENANCE_MONOCULAR_RGB_ESTIMATED = "monocular_rgb_estimated"
+_KNOWN_HAND_REF_PROVENANCES = (
+    HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+    HAND_REF_PROVENANCE_RGBD_ESTIMATED,
+    HAND_REF_PROVENANCE_MONOCULAR_RGB_ESTIMATED,
+)
+
+
+def _normalize_hand_ref_provenance_token(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, np.ndarray):
+        if raw.size == 0:
+            return None
+        raw = raw.item() if raw.ndim == 0 else raw.reshape(-1)[0]
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    tok = str(raw).strip().lower()
+    if not tok:
+        return None
+    if tok in _KNOWN_HAND_REF_PROVENANCES:
+        return tok
+    if tok in ("monocular_rgb", "monocular_estimated", "monocular_rgb_frontend", "monocular_rgb_estimated_hand"):
+        return HAND_REF_PROVENANCE_MONOCULAR_RGB_ESTIMATED
+    if tok in ("rgbd", "metric_rgbd_sensor", "rgbd_frontend", "rgbd_sensor_estimated_hand"):
+        return HAND_REF_PROVENANCE_RGBD_ESTIMATED
+    if tok in ("mocap", "optical_mocap", "egodex", "oakink2_mocap", "mocap_frontend", "optional_mocap_frontend", "none_mocap"):
+        return HAND_REF_PROVENANCE_OPTICAL_MOCAP
+    return None
+
+
+_SYSTEM_SYMLINK_ALIASES = frozenset({"/var", "/tmp", "/etc"})
+
+
+def _has_unsafe_symlink_or_traversal(path: Path, *, allow_dotdot: bool = False) -> bool:
+    if not allow_dotdot and ".." in path.parts:
+        return True
+    try:
+        if path.is_symlink():
+            return True
+        for parent in path.parents:
+            if str(parent) in _SYSTEM_SYMLINK_ALIASES:
+                continue
+            if parent.is_symlink():
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _classify_manifest_hand_provenance(doc: Mapping[str, Any]) -> str | None:
+    for key in ("hand_reference_provenance", "evidence_tier", "depth_source", "input_source_mode"):
+        norm = _normalize_hand_ref_provenance_token(doc.get(key))
+        if norm is not None:
+            return norm
+    rp = doc.get("recon_provenance")
+    if isinstance(rp, Mapping):
+        for key in ("track", "evidence_tier", "depth_source"):
+            norm = _normalize_hand_ref_provenance_token(rp.get(key))
+            if norm is not None:
+                return norm
+    return None
+
+
+def _extract_frontend_manifest_path(doc: Mapping[str, Any]) -> str | None:
+    """Extract linked FRONTEND_MANIFEST path from top-level or legacy config.json reference_layers."""
+    candidates: list[Any] = [doc.get("frontend_manifest")]
+    ref_layers = doc.get("reference_layers")
+    if isinstance(ref_layers, Mapping):
+        imm = ref_layers.get("immutable_original_demo_reference")
+        if isinstance(imm, Mapping):
+            candidates.append(imm.get("frontend_manifest"))
+    for ref in candidates:
+        raw = ref.get("path") if isinstance(ref, Mapping) else ref
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _resolve_linked_frontend_manifest_provenance(
+    doc: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> str | None:
+    fm_raw = _extract_frontend_manifest_path(doc)
+    if not fm_raw:
+        return None
+    fmp_raw = Path(fm_raw)
+    if ".." in fmp_raw.parts:
+        return None
+    if not fmp_raw.is_absolute():
+        if base_dir is None:
+            return None
+        fmp_raw = base_dir / fmp_raw
+    fm_doc = _read_json_dict_safe(fmp_raw)
+    if fm_doc is None:
+        return None
+    return _classify_manifest_hand_provenance(fm_doc)
+
+
+def _read_json_dict_safe(path: Path, *, allow_dotdot: bool = False) -> dict[str, Any] | None:
+    if _has_unsafe_symlink_or_traversal(path, allow_dotdot=allow_dotdot):
+        return None
+    try:
+        if path.is_file():
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        return None
+    return None
+
+
+def resolve_hand_reference_provenance(
+    *,
+    retarget: Mapping[str, Any] | None = None,
+    scene: Any | None = None,
+    manifest: Mapping[str, Any] | str | None = None,
+    manifest_dir: str | Path | None = None,
+    config_path: str | Path | None = None,
+    request_path: str | Path | None = None,
+    out_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Single SSOT resolver distinguishing optical mocap 3D hand GT from monocular/RGB-D hand estimates.
+
+    Returns ``{"provenance": ..., "hand_3d_gt_available": bool, "source": ...}``.
+    Never treats monocular RGB or RGB-D HaWoR estimates as ground-truth optical mocap;
+    defaults to ``optical_mocap`` only when no non-mocap provenance is declared (legacy compatibility).
+    """
+    # 1. Explicit scalar/string on retarget.npz (self-describing across remote & local replay!)
+    if isinstance(retarget, Mapping) and "hand_reference_provenance" in retarget:
+        norm = _normalize_hand_ref_provenance_token(retarget.get("hand_reference_provenance"))
+        if norm is not None:
+            return {
+                "provenance": norm,
+                "hand_3d_gt_available": norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                "source": "retarget_npz",
+            }
+
+    # 2. Scene config (and legacy scene config reference_layers / ancestor fallback for pre-provenance bundles)
+    scene_fallback_paths: list[Path] = []
+    if scene is not None:
+        scfg = getattr(scene, "config", None)
+        if isinstance(scfg, Mapping):
+            norm = _classify_manifest_hand_provenance(scfg)
+            if norm is None and isinstance(scfg.get("model"), Mapping):
+                norm = _classify_manifest_hand_provenance(scfg["model"])
+            if norm is not None:
+                return {
+                    "provenance": norm,
+                    "hand_3d_gt_available": norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                    "source": "scene_config",
+                }
+            linked_norm = _resolve_linked_frontend_manifest_provenance(
+                scfg,
+                base_dir=Path(config_path).parent if config_path else None,
+            )
+            if linked_norm is not None:
+                return {
+                    "provenance": linked_norm,
+                    "hand_3d_gt_available": linked_norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                    "source": "scene_config_frontend_manifest",
+                }
+            # Extract scene model path for legacy ancestor manifest fallback
+            m_cfg = scfg.get("model") if isinstance(scfg.get("model"), Mapping) else {}
+            m_scene = m_cfg.get("scene")
+            if isinstance(m_scene, str) and m_scene.strip():
+                scene_fallback_paths.append(Path(m_scene))
+        b_obj = getattr(scene, "b", None)
+        for attr in ("path", "scene_path", "config_path", "clip_path"):
+            val = getattr(scene, attr, None) or (getattr(b_obj, attr, None) if b_obj is not None else None)
+            if isinstance(val, (str, Path)) and str(val).strip():
+                scene_fallback_paths.append(Path(val))
+
+    # 3. Direct manifest dict or explicit string token (plus linked frontend_manifest.path if readable & safe)
+    if isinstance(manifest, str):
+        norm = _normalize_hand_ref_provenance_token(manifest)
+        if norm is not None:
+            return {
+                "provenance": norm,
+                "hand_3d_gt_available": norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                "source": "explicit_manifest_token",
+            }
+    elif isinstance(manifest, Mapping):
+        norm = _classify_manifest_hand_provenance(manifest)
+        if norm is not None:
+            return {
+                "provenance": norm,
+                "hand_3d_gt_available": norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                "source": "manifest_dict",
+            }
+        base_m = Path(manifest_dir) if manifest_dir is not None else (Path(config_path).parent if config_path else None)
+        linked_norm = _resolve_linked_frontend_manifest_provenance(manifest, base_dir=base_m)
+        if linked_norm is not None:
+            return {
+                "provenance": linked_norm,
+                "hand_3d_gt_available": linked_norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                "source": "frontend_manifest",
+            }
+
+    # 4. Walk config / request / out_dir / legacy scene ancestors for provenance sidecars & manifests
+    search_files: list[Path] = []
+    for raw_p in (config_path, request_path, *scene_fallback_paths):
+        if not raw_p:
+            continue
+        p = Path(raw_p)
+        if _has_unsafe_symlink_or_traversal(p):
+            continue
+        if p.is_file():
+            search_files.append(p)
+            base_d = p.parent
+        else:
+            base_d = p
+        for anc in (base_d, base_d.parent, base_d.parent.parent):
+            search_files.extend([
+                anc / "HAND_REFERENCE_PROVENANCE.json",
+                anc / "INPUT_MANIFEST.json",
+                anc / "scene" / "INPUT_MANIFEST.json",
+                anc / "FRONTEND_MANIFEST.json",
+            ])
+    if out_dir:
+        od = Path(out_dir)
+        if not _has_unsafe_symlink_or_traversal(od):
+            for anc in (od, od.parent, od.parent.parent):
+                search_files.extend([
+                    anc / "HAND_REFERENCE_PROVENANCE.json",
+                    anc / "INPUT_MANIFEST.json",
+                    anc / "scene" / "INPUT_MANIFEST.json",
+                    anc / "FRONTEND_MANIFEST.json",
+                ])
+
+    seen_p: set[Path] = set()
+    for cand in search_files:
+        if _has_unsafe_symlink_or_traversal(cand):
+            continue
+        try:
+            res = cand.resolve()
+        except OSError:
+            continue
+        if res in seen_p:
+            continue
+        seen_p.add(res)
+        doc = _read_json_dict_safe(cand)
+        if doc is None:
+            continue
+        norm = _classify_manifest_hand_provenance(doc)
+        if norm is not None:
+            return {
+                "provenance": norm,
+                "hand_3d_gt_available": norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                "source": f"file:{res.name}",
+            }
+        linked_norm = _resolve_linked_frontend_manifest_provenance(doc, base_dir=cand.parent)
+        if linked_norm is not None:
+            return {
+                "provenance": linked_norm,
+                "hand_3d_gt_available": linked_norm == HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+                "source": "linked_frontend_manifest",
+            }
+
+    return {
+        "provenance": HAND_REF_PROVENANCE_OPTICAL_MOCAP,
+        "hand_3d_gt_available": True,
+        "source": "default_optical_mocap",
+    }
+
+
+def _read_retarget_provenance_scalar_safe(ref_path: str | Path | None) -> dict[str, Any] | None:
+    """Read only the tiny ``hand_reference_provenance`` scalar from a retarget ``.npz`` archive."""
+    if not ref_path:
+        return None
+    p = Path(str(ref_path))
+    if not p.is_file() or p.is_symlink() or p.suffix.lower() != ".npz":
+        return None
+    try:
+        with np.load(p, allow_pickle=False) as npz:
+            if "hand_reference_provenance" in npz.files:
+                return {"hand_reference_provenance": np.array(npz["hand_reference_provenance"], copy=True)}
+    except (OSError, ValueError, KeyError, EOFError):
+        return None
+    return None
+
+
+def resolve_hand_reference_provenance_for_tools(
+    tools: Any,
+    *,
+    scene: Any | None = None,
+) -> dict[str, Any]:
+    """Single SSOT provenance resolver shared identically by ``opening_baseline`` and ``python_bridge``.
+
+    Extracts ``(config_path, ref_path)`` from ``tools._resolve_scene_sources()`` when available alongside
+    ``tools._resolved_request_path``, ``tools.root``, and ``scene`` so Pass-2 prompt routing and
+    show-evidence gate validation can never diverge on relocated/upgraded bundles or stubbed contexts.
+    """
+    cfg_p: str | None = None
+    ref_p: str | None = None
+    if tools is not None and callable(getattr(tools, "_resolve_scene_sources", None)):
+        try:
+            sources = tools._resolve_scene_sources()
+            if isinstance(sources, (list, tuple)) and len(sources) >= 3:
+                cfg_p = str(sources[1]) if sources[1] else None
+                ref_p = str(sources[2]) if sources[2] else None
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
+            pass
+    retarget_prov = _read_retarget_provenance_scalar_safe(ref_p)
+    return resolve_hand_reference_provenance(
+        retarget=retarget_prov,
+        config_path=cfg_p,
+        request_path=getattr(tools, "_resolved_request_path", None) if tools is not None else None,
+        out_dir=getattr(tools, "root", None) if tools is not None else None,
+        scene=scene,
+    )
+
+
 __all__ = [
+    "HAND_REF_PROVENANCE_MONOCULAR_RGB_ESTIMATED",
+    "HAND_REF_PROVENANCE_OPTICAL_MOCAP",
+    "HAND_REF_PROVENANCE_RGBD_ESTIMATED",
     "align_quat_hemisphere_wxyz",
     "load_pass1_tracks_from_dict",
     "load_pass1_tracks_from_path",
@@ -289,4 +622,6 @@ __all__ = [
     "load_video_tracks_from_scene",
     "mat4_to_pos_quat_wxyz",
     "normalize_quat_wxyz",
+    "resolve_hand_reference_provenance",
+    "resolve_hand_reference_provenance_for_tools",
 ]

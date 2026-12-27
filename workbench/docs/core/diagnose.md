@@ -33,3 +33,9 @@ print(dc["missing"], dc["unexpected_extra"])
 - Functional-region items match zone-level contacts (preserving raw contact point count & total load without inflating score on duplicate items); explicit surface-point items match 1-to-1 within `pos_tol_m`.
 - Calling `diff_contacts(plan, cf)` on an evaluated `RolloutResult` (`source_trust='native_sim'`) automatically records trusted contact-diff evidence; `ctx.show(row, ..., compare=('rgb','staged','sim'), contact_plan='goal:<gid>')` does both 3-way visual + sim contact diff in one call.
 - Returns `established`, `missing`, `unexpected_extra`, `penetrations`, `self_collisions`, `regimes`, and canonical `contact_plan_digest`.
+
+## ctx.diag
+<!-- id: diag | symbols: ctx.diag, ctx.diag.screen_clearance, ctx.diag.diagnose_clock_drift | aliases: screen_clearance, diagnose_clock_drift -->
+- Read-only preflight namespace mounted on `ctx.diag` (immutable proxy; zero mutation of `ctx.data`):
+  - `ctx.diag.screen_clearance(cand_or_row=None, *, t_s=None, sides=None, entities=None, dist_cutoff_m=0.05, exclude_static_env=False, max_nearest=10) -> dict`: screens hand-vs-scene signed clearances on a private `MjData` respecting MuJoCo `contype/conaffinity`, parent-child exclusions, `<contact><exclude>`, stationary free obstacles, and exact convex witness repair. Returns `min_clearance_mm`, `n_penetrations`, `penetrations`, `nearest_pairs`, `by_hand`.
+  - `ctx.diag.diagnose_clock_drift(cand_or_row, *, side=None, obj_id=None, n_samples=61) -> dict`: checks command/rollout `reference_time_s` monotonicity & window coverage, simulation-vs-reference clock drift, and cross-correlation phase lag (`estimated_lag_s`: negative = early, positive = delayed) for hands and passive articulated joints.

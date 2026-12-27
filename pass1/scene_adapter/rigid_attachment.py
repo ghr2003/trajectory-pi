@@ -37,7 +37,7 @@ import math
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-from scipy.spatial import ConvexHull, QhullError, cKDTree
+from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.transform import Rotation
 
 from .auto_mechanism_discovery import (
@@ -48,6 +48,15 @@ from .auto_mechanism_discovery import (
     resolve_deployment_mass_priors,
 )
 from .mechanism_fit import compute_relative_trajectory
+from .track_observability import (
+    TrackObservabilityConfig,
+    audit_pair_causal_observability,
+    audit_track_observability,
+    compute_stationary_body_mask,
+    compute_unhanded_mask,
+    has_effective_forcing_channels,
+    _contiguous_true_runs,
+)
 
 
 RIGID_ATTACHMENT_REPORT_SCHEMA = "pass1.rigid_attachment_report.v1"
@@ -67,6 +76,17 @@ class RigidAttachmentConfig:
     max_rel_pos_max_m: float = 0.010
     max_rel_rot_p99_rad: float = math.radians(3.0)
     max_rel_rot_max_rad: float = math.radians(5.0)
+    # Small-part measurement-noise-bounded surface-vertex Gate 2 parameters (derived directly from
+    # max_rel_pos_p99_m / max_rel_rot_p99_rad and AutoMechanismDiscoveryConfig.min_hinge_rad;
+    # active ONLY when unhanded-static optical jitter proves zero excess actuated motion and zero
+    # persistent or single-sided handed state shift):
+    min_unhanded_static_noise_frames: int = 10
+    min_shift_window_frames: int = 3
+    small_part_vert_med_ratio: float = 0.25
+    min_unhanded_noise_ratio: float = 0.10
+    max_small_part_rot_bound_rad: float = 0.15
+    static_parent_step_pos_m: float = 0.003
+    static_parent_step_rot_rad: float = math.radians(1.0)
     # Proof P1: Support clearance & upward parent patch contact band.
     worktop_clearance_m: float = 0.015
     # Child bottom must sit strictly above parent's bottom plane so co-elevated independent objects
@@ -105,9 +125,6 @@ def mesh_com_local(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
         if abs(tot) > 1e-12:
             return o_ref + (vol6 @ (0.25 * (p0 + p1 + p2))) / tot
     return np.mean(verts, axis=0)
-
-
-_mesh_com_local = mesh_com_local
 
 
 def compute_canonical_rigid_relative_pose(
@@ -319,20 +336,6 @@ def _ray_hits_mesh_nearest(
     return True, best_t, hit_pt, hit_n
 
 
-def _ray_hits_mesh(
-    origin: np.ndarray,
-    direction: np.ndarray,
-    v0: np.ndarray,
-    v1: np.ndarray,
-    v2: np.ndarray,
-    *,
-    max_dist: float,
-) -> bool:
-    """Exact Möller–Trumbore ray-triangle hit test within ``(1e-6, max_dist]``."""
-    hit, _, _, _ = _ray_hits_mesh_nearest(origin, direction, v0, v1, v2, max_dist=max_dist)
-    return hit
-
-
 def _parent_upward_support_points_world(
     parent_verts: np.ndarray,
     parent_faces: np.ndarray,
@@ -522,41 +525,61 @@ def _child_cradled_in_tilted_parent(
 
     for orig in (com_origin, lower_origin, bottom_origin):
         for sdir in slip_dirs:
-            if _ray_hits_mesh(orig, sdir, v0, v1, v2, max_dist=max_ray):
+            if _ray_hits_mesh_nearest(orig, sdir, v0, v1, v2, max_dist=max_ray)[0]:
                 return True
     return False
 
 
-def _unhanded_mask_for_child(
-    *,
-    child_idx: int,
-    child_poses: np.ndarray,
-    child_pts_local: np.ndarray,
-    contact: np.ndarray | None,
-    hand_keypoints_21: np.ndarray | None,
-    clear_dist_m: float,
-) -> np.ndarray:
-    """Return boolean mask of frames where child has NO hand contact."""
-    n = len(child_poses)
-    if contact is not None and contact.ndim == 3 and contact.shape[0] == n and child_idx < contact.shape[2]:
-        c_col = contact[:, :, child_idx]
-        if bool(np.any(c_col >= 0)):
-            return np.all(c_col != 1, axis=1)
-    if hand_keypoints_21 is not None and len(hand_keypoints_21) == n:
-        mask = np.ones(n, dtype=bool)
-        for t in range(n):
-            R = child_poses[t, :3, :3]
-            p = child_poses[t, :3, 3]
-            pts_w = child_pts_local @ R.T + p[None, :]
-            kps = hand_keypoints_21[t].reshape(-1, 3)
-            finite = np.all(np.isfinite(kps), axis=1)
-            if not np.any(finite):
-                continue
-            dmin = float(cKDTree(pts_w).query(kps[finite], k=1)[0].min())
-            if dmin < float(clear_dist_m):
-                mask[t] = False
-        return mask
-    return np.ones(n, dtype=bool)
+def _surface_vertex_displacement_metrics(
+    rel: np.ndarray,
+    T_canon: np.ndarray,
+    child_surface_pts_local: np.ndarray,
+) -> dict[str, float]:
+    """Compute physical 3D surface-vertex displacement (m) in the parent frame against ``T_canon``.
+
+    Eliminates small-radius lever-arm angular noise amplification by measuring the actual 3D
+    Euclidean displacement of the child's surface points (median, P95, P99, max, and 95%-inlier
+    pairwise surface diameter).
+    """
+    pts = np.asarray(child_surface_pts_local, dtype=np.float64)
+    if len(rel) == 0 or len(pts) == 0:
+        return {
+            "vert_med_m": 0.0,
+            "vert_p95_m": 0.0,
+            "vert_p99_m": 0.0,
+            "vert_max_m": 0.0,
+            "vert_span_in95_m": 0.0,
+            "child_max_radius_m": 0.0,
+        }
+    R_rel = rel[:, :3, :3]
+    t_rel = rel[:, :3, 3]
+    X_all = np.einsum("tij,nj->tni", R_rel, pts) + t_rel[:, None, :]
+    X_ref = pts @ T_canon[:3, :3].T + T_canon[:3, 3][None, :]
+    frame_max = np.linalg.norm(X_all - X_ref[None, :, :], axis=-1).max(axis=1)
+    v_p95 = float(np.quantile(frame_max, 0.95))
+    in95 = frame_max <= v_p95 + 1e-12
+    X_in95 = X_all[in95]
+    # Exact pairwise maximum surface-point diameter on <= 120 strided inlier frames
+    if len(X_in95) >= 2:
+        k_idx = np.linspace(0, len(X_in95) - 1, min(len(X_in95), 120), dtype=int)
+        Xs = X_in95[k_idx]
+        v_span95 = 0.0
+        for k in range(len(Xs)):
+            d = float(np.linalg.norm(Xs[k][None, :, :] - Xs, axis=-1).max())
+            if d > v_span95:
+                v_span95 = d
+    else:
+        v_span95 = 0.0
+    c_center = np.mean(pts, axis=0)
+    r_max = float(np.linalg.norm(pts - c_center[None, :], axis=1).max())
+    return {
+        "vert_med_m": float(np.median(frame_max)),
+        "vert_p95_m": v_p95,
+        "vert_p99_m": float(np.quantile(frame_max, 0.99)),
+        "vert_max_m": float(np.max(frame_max)),
+        "vert_span_in95_m": v_span95,
+        "child_max_radius_m": r_max,
+    }
 
 
 def discover_rigid_attachments(
@@ -572,6 +595,9 @@ def discover_rigid_attachments(
     claimed_parents: Sequence[str] = (),
     physics_cfg: Mapping[str, Any] | None = None,
     config: RigidAttachmentConfig | None = None,
+    object_valid: np.ndarray | None = None,
+    observability_audit: Mapping[str, Any] | None = None,
+    observability_config: TrackObservabilityConfig | None = None,
 ) -> dict[str, Any]:
     """Discover statically attached rigid sub-parts via physical gravity/friction-cone impossibility proofs.
 
@@ -580,6 +606,7 @@ def discover_rigid_attachments(
     ``fold_articulated_mocap_objects`` with ``joint_type="rigid_attached"``.
     """
     cfg = config if config is not None else RigidAttachmentConfig()
+    obs_cfg = observability_config if observability_config is not None else TrackObservabilityConfig()
     oids = [str(o) for o in object_ids]
     n_obj = len(oids)
     poses_all = np.asarray(object_poses, dtype=np.float64)
@@ -596,14 +623,17 @@ def discover_rigid_attachments(
             "attachment_specs": [],
         }
 
-    # Subsample timeline deterministically while preserving endpoints.
-    stride = max(1, n_frames // max(1, int(cfg.target_eval_frames)))
-    sample_idx = sorted(set(list(range(0, n_frames, stride)) + [0, n_frames - 1]))
-    s_idx = np.asarray(sample_idx, dtype=int)
-    s_poses = poses_all[s_idx]
-    _ = timestamps  # kept in signature for caller parity
-    s_contact = contact[s_idx] if contact is not None else None
-    s_kps = hand_keypoints_21[s_idx] if hand_keypoints_21 is not None else None
+    poses_by_obj = {oid: poses_all[:, oi] for oi, oid in enumerate(oids)}
+    if observability_audit is None:
+        obs_audit = audit_track_observability(
+            oids,
+            poses_all,
+            object_valid=object_valid,
+            timestamps=timestamps,
+            config=obs_cfg,
+        )
+    else:
+        obs_audit = observability_audit
 
     claimed_set = set(str(x) for x in claimed_children)
     claimed_parents_set = set(str(x) for x in claimed_parents)
@@ -620,7 +650,7 @@ def discover_rigid_attachments(
         v, f = _normalize_mesh_entry(meshes_by_obj[oid])
         parsed[oid] = (v, f)
         samples[oid] = _sample_surface_points(v, f, n_points=cfg.surface_sample_points, seed=cfg.surface_sample_seed)
-        coms_local[oid] = _mesh_com_local(v, f)
+        coms_local[oid] = mesh_com_local(v, f)
         if len(f) >= 4:
             sv = abs(float(np.sum(np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]]))) / 6.0))
         else:
@@ -630,27 +660,33 @@ def discover_rigid_attachments(
             sv = float(np.prod(np.maximum(ext, 1e-4)))
         volumes[oid] = sv
 
-    # Precompute per-object min_z(t) in world coordinates and unhanded masks.
-    min_z_by_obj: dict[str, np.ndarray] = {}
-    unhanded_by_obj: dict[str, np.ndarray] = {}
+    # Compute per-object median min_z on strided base-observable finite frames for parent/child ordering.
+    masks_by_obj = obs_audit.get("_masks_by_obj") or {}
+    z_med_by_obj: dict[str, float] = {}
     for oi, oid in enumerate(oids):
         if oid not in parsed:
             continue
-        pts_l = samples[oid]
-        z_arr = np.empty(len(s_idx), dtype=np.float64)
-        for ti in range(len(s_idx)):
-            R = s_poses[ti, oi, :3, :3]
-            p = s_poses[ti, oi, :3, 3]
-            z_arr[ti] = float(np.min(pts_l @ R[2, :] + p[2]))
-        min_z_by_obj[oid] = z_arr
-        unhanded_by_obj[oid] = _unhanded_mask_for_child(
-            child_idx=oi,
-            child_poses=s_poses[:, oi],
-            child_pts_local=pts_l,
-            contact=s_contact,
-            hand_keypoints_21=s_kps,
-            clear_dist_m=cfg.hand_clear_distance_m,
+        obj_m = masks_by_obj.get(oid)
+        fin_oi = np.all(np.isfinite(poses_all[:, oi]), axis=(1, 2))
+        obs_oi = (
+            np.flatnonzero(np.asarray(obj_m["base_observable"][:n_frames], dtype=bool) & fin_oi)
+            if obj_m is not None
+            else np.flatnonzero(fin_oi)
         )
+        if len(obs_oi) == 0:
+            z_med_by_obj[oid] = float("inf")
+            continue
+        stride_oi = max(1, len(obs_oi) // max(1, int(cfg.target_eval_frames)))
+        g_idx = obs_oi[::stride_oi]
+        if g_idx[-1] != obs_oi[-1]:
+            g_idx = np.append(g_idx, obs_oi[-1])
+        pts_l = samples[oid]
+        z_arr = np.empty(len(g_idx), dtype=np.float64)
+        for ti, fi in enumerate(g_idx):
+            R = poses_all[fi, oi, :3, :3]
+            p = poses_all[fi, oi, :3, 3]
+            z_arr[ti] = float(np.min(pts_l @ R[2, :] + p[2]))
+        z_med_by_obj[oid] = float(np.median(z_arr))
 
     evaluated: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
@@ -660,17 +696,16 @@ def discover_rigid_attachments(
     if isinstance(physics_cfg, Mapping) and isinstance(physics_cfg.get("friction"), Sequence) and len(physics_cfg["friction"]) >= 1:
         mu = float(physics_cfg["friction"][0])
     friction_cone_rad = math.atan(max(mu, 1e-6)) + float(cfg.tilt_margin_rad)
+    has_forcing_channels = has_effective_forcing_channels(contact, hand_keypoints_21)
 
     for i in range(n_obj):
         for j in range(i + 1, n_obj):
             oi_id, oj_id = oids[i], oids[j]
             if oi_id not in parsed or oj_id not in parsed:
                 continue
-            # Determine candidate parent (larger volume / closer to table) vs child.
-            # Test larger-or-grounded as parent, smaller/elevated as child; if both could be child, test both orders.
             vi_vol, vj_vol = volumes[oi_id], volumes[oj_id]
-            z_i_med = float(np.median(min_z_by_obj[oi_id]))
-            z_j_med = float(np.median(min_z_by_obj[oj_id]))
+            z_i_med = z_med_by_obj[oi_id]
+            z_j_med = z_med_by_obj[oj_id]
             if (z_i_med <= z_table_m + cfg.worktop_clearance_m) and (z_j_med > z_table_m + cfg.worktop_clearance_m):
                 order = [(i, j)]
             elif (z_j_med <= z_table_m + cfg.worktop_clearance_m) and (z_i_med > z_table_m + cfg.worktop_clearance_m):
@@ -682,19 +717,49 @@ def discover_rigid_attachments(
 
             for pi, ci in order:
                 pid, cid = oids[pi], oids[ci]
-                # Never re-attach an existing 1-DoF child, and never attach an existing 1-DoF parent
-                # as a child of another body (prevents multi-level articulated chains).
-                # Note: `pid in claimed_parents_set` IS allowed so one parent (e.g. microwave) can host
-                # both a hinge door and a rigidly attached front-panel button.
                 if cid in claimed_set or pid in claimed_set or cid in claimed_parents_set:
                     continue
+
+                pair_obs_info = audit_pair_causal_observability(
+                    parent_id=pid,
+                    child_id=cid,
+                    object_ids=oids,
+                    poses_by_obj=poses_by_obj,
+                    observability_audit=obs_audit,
+                    child_com_local=coms_local[cid],
+                    surface_pts_by_obj=samples,
+                    contact=contact,
+                    hand_keypoints_21=hand_keypoints_21,
+                    timestamps=timestamps,
+                    config=obs_cfg,
+                )
+                pair_obs_mask = pair_obs_info["_pair_observable_mask"]
+                obs_all = np.flatnonzero(pair_obs_mask)
+                if len(obs_all) < 3:
+                    rec_low = {
+                        "parent_id": pid,
+                        "child_id": cid,
+                        "observability": {k: v for k, v in pair_obs_info.items() if not str(k).startswith("_")},
+                        "verdict": "REJECT",
+                        "reject_reasons": [f"insufficient_observable_frames(n={len(obs_all)})"],
+                    }
+                    evaluated.append(rec_low)
+                    rejected.append(rec_low)
+                    continue
+
+                # Subsample deterministically strictly within observable frames while preserving endpoints.
+                pair_stride = max(1, len(obs_all) // max(1, int(cfg.target_eval_frames)))
+                s_idx = obs_all[::pair_stride]
+                if s_idx[-1] != obs_all[-1]:
+                    s_idx = np.append(s_idx, obs_all[-1])
+
+                s_poses = poses_all[s_idx]
+                s_contact = contact[s_idx] if contact is not None else None
+                s_kps = hand_keypoints_21[s_idx] if hand_keypoints_21 is not None else None
+
                 p_tr = s_poses[:, pi]
                 c_tr = s_poses[:, ci]
                 rel = compute_relative_trajectory(p_tr, c_tr)
-                # Compute intrinsic SE(3) canonical pose (SO(3) Fréchet mean + median child CoM in
-                # parent frame) and enforce BOTH center-referenced radius bounds AND pairwise inlier
-                # diameter/span bounds (preventing centering from doubling peak-to-peak tolerance on
-                # genuine small hinges 3.5-6.0 deg or small slides 8-11.8 mm).
                 T_canon, R_mean, c_com_med = compute_canonical_rigid_relative_pose(rel, coms_local[cid])
                 R_rel = rel[:, :3, :3]
                 c_com_in_p = np.einsum("tij,j->ti", R_rel, coms_local[cid]) + rel[:, :3, 3]
@@ -705,17 +770,22 @@ def discover_rigid_attachments(
                 )
                 pos_p99 = float(np.quantile(pos_drift, 0.99))
                 pos_max = float(np.max(pos_drift))
+                rot_med = float(np.median(rot_drift))
+                rot_p95 = float(np.quantile(rot_drift, 0.95))
                 rot_p99 = float(np.quantile(rot_drift, 0.99))
                 rot_max = float(np.max(rot_drift))
 
                 in95_p = pos_drift <= float(np.quantile(pos_drift, 0.95)) + 1e-12
                 in99_p = pos_drift <= pos_p99 + 1e-12
-                in95_r = rot_drift <= float(np.quantile(rot_drift, 0.95)) + 1e-12
+                in95_r = rot_drift <= rot_p95 + 1e-12
                 in99_r = rot_drift <= rot_p99 + 1e-12
                 pos_span_in95 = _pairwise_euclidean_span_m(c_com_in_p[in95_p])
                 pos_span_in99 = _pairwise_euclidean_span_m(c_com_in_p[in99_p])
                 rot_span_in95 = _pairwise_geodesic_span_rad(R_rel[in95_r])
                 rot_span_in99 = _pairwise_geodesic_span_rad(R_rel[in99_r])
+
+                # Physical 3D surface-vertex displacement metrics (m) in parent frame
+                vert_metrics = _surface_vertex_displacement_metrics(rel, T_canon, samples[cid])
 
                 vp, fp = parsed[pid]
                 vc, fc = parsed[cid]
@@ -725,67 +795,297 @@ def discover_rigid_attachments(
                     seed=cfg.surface_sample_seed,
                 )
 
+                # Compute unhanded masks on s_idx via SSOT
+                unhanded_child = compute_unhanded_mask(
+                    child_idx=ci,
+                    child_poses=c_tr,
+                    child_pts_local=samples[cid],
+                    contact=s_contact,
+                    hand_keypoints_21=s_kps,
+                    clear_dist_m=cfg.hand_clear_distance_m,
+                )
+
                 reject_reasons: list[str] = []
-                # Gate 1: Tight surface contact
+                if not pair_obs_info["meets_min_observable_fraction"]:
+                    reject_reasons.append(
+                        f"gate0_insufficient_observable_coverage({pair_obs_info['pair_observable_fraction']:.3f}<{obs_cfg.min_observable_fraction:.2f})"
+                    )
+                # Gate 1: Tight surface contact on observable frames
                 if surf["d_surf_p99_m"] > cfg.max_surface_gap_p99_m or surf["d_surf_max_m"] > cfg.max_surface_gap_hard_m:
                     reject_reasons.append(
                         f"gate1_surface_gap(p99={surf['d_surf_p99_m']:.4f}m,max={surf['d_surf_max_m']:.4f}m)"
                     )
-                # Gate 2: Near-zero relative drift (both center-radius AND pairwise inlier span)
-                if (
-                    pos_p99 > cfg.max_rel_pos_p99_m
-                    or pos_span_in95 > cfg.max_rel_pos_p99_m
-                    or pos_max > cfg.max_rel_pos_max_m
-                    or pos_span_in99 > cfg.max_rel_pos_max_m
-                    or rot_p99 > cfg.max_rel_rot_p99_rad
-                    or rot_span_in95 > cfg.max_rel_rot_p99_rad
-                    or rot_max > cfg.max_rel_rot_max_rad
-                    or rot_span_in99 > cfg.max_rel_rot_max_rad
+
+                # Gate 2: Near-zero relative drift — Path A (strict SE(3)) or Path B (small-part
+                # measurement-noise-bounded 3D surface-vertex proof with unhanded-static witness).
+                pos_strict_ok = (
+                    pos_p99 <= cfg.max_rel_pos_p99_m
+                    and pos_span_in95 <= cfg.max_rel_pos_p99_m
+                    and pos_max <= cfg.max_rel_pos_max_m
+                    and pos_span_in99 <= cfg.max_rel_pos_max_m
+                )
+                rot_strict_ok = (
+                    rot_p99 <= cfg.max_rel_rot_p99_rad
+                    and rot_span_in95 <= cfg.max_rel_rot_p99_rad
+                    and rot_max <= cfg.max_rel_rot_max_rad
+                    and rot_span_in99 <= cfg.max_rel_rot_max_rad
+                )
+                gate2_mode = "strict_se3"
+                noise_proof_doc: dict[str, Any] | None = None
+
+                if pos_strict_ok and rot_strict_ok:
+                    gate2_ok = True
+                elif (
+                    pos_strict_ok
+                    and has_forcing_channels
+                    and float(vert_metrics["child_max_radius_m"]) >= float(cfg.max_rel_pos_p99_m)
                 ):
+                    # Check Path B: strictly small-radius measurable noisy-sensor rigid part.
+                    # Requires measurable lever arm (r_max >= 6 mm) so degenerate tiny meshes cannot
+                    # gain unbounded angle budgets, and caps small_part_rot_bound at max_small_part_rot_bound_rad.
+                    r_max = float(vert_metrics["child_max_radius_m"])
+                    small_part_rot_bound = min(
+                        float(cfg.max_rel_pos_p99_m) / r_max,
+                        float(cfg.max_small_part_rot_bound_rad),
+                    )
+                    half_rot_tol = 0.5 * float(cfg.max_rel_rot_p99_rad)
+                    # Triangle-inequality hard vertex displacement bound: max_com_disp + r_max * max_rot_bound
+                    hard_vert_max_bound = float(cfg.max_rel_pos_max_m) + r_max * small_part_rot_bound
+
+                    # Strict unhanded mask (also checking parent contact & surface proximity)
+                    unh_strict_c = compute_unhanded_mask(
+                        child_idx=ci,
+                        child_poses=c_tr,
+                        child_pts_local=samples[cid],
+                        contact=s_contact,
+                        hand_keypoints_21=s_kps,
+                        clear_dist_m=float(obs_cfg.hand_contact_reach_m),
+                        use_surface_proximity_when_contact_present=True,
+                    )
+                    unh_strict_p = compute_unhanded_mask(
+                        child_idx=pi,
+                        child_poses=p_tr,
+                        child_pts_local=samples[pid],
+                        contact=s_contact,
+                        hand_keypoints_21=s_kps,
+                        clear_dist_m=float(obs_cfg.hand_contact_reach_m),
+                        use_surface_proximity_when_contact_present=True,
+                    )
+                    p_static = compute_stationary_body_mask(
+                        p_tr,
+                        max_step_pos_m=float(cfg.static_parent_step_pos_m),
+                        max_step_rot_rad=float(cfg.static_parent_step_rot_rad),
+                    )
+                    unh_static_mask = unh_strict_c & unh_strict_p & p_static
+                    handed_mask = (~unh_strict_c) | (~unh_strict_p)
+                    unh_st_idx = np.flatnonzero(unh_static_mask)
+
+                    vert_ok = (
+                        vert_metrics["vert_p99_m"] <= float(cfg.max_rel_pos_p99_m)
+                        and vert_metrics["vert_med_m"] <= float(cfg.small_part_vert_med_ratio) * float(cfg.max_rel_pos_p99_m)
+                        and vert_metrics["vert_span_in95_m"] <= float(cfg.max_rel_pos_max_m)
+                        and vert_metrics["vert_max_m"] <= hard_vert_max_bound
+                    )
+                    dim_ok = (
+                        small_part_rot_bound > float(cfg.max_rel_rot_p99_rad)
+                        and rot_p99 <= small_part_rot_bound
+                        and rot_med <= half_rot_tol
+                    )
+
+                    witness_ok = False
+                    rot_p95_unh = 0.0
+                    rot_p99_unh = 0.0
+                    rot_p99_hand = 0.0
+                    max_unh_seg_shift = float("inf")
+                    max_unh_slide_shift = float("inf")
+                    max_handed_ep_mean_shift = 0.0
+                    max_handed_subwin_shift = 0.0
+                    pre_post_shift: float | None = None
+                    min_win = max(2, int(cfg.min_shift_window_frames))
+                    sub_win = max(min_win, int(cfg.min_unhanded_static_noise_frames))
+                    if len(unh_st_idx) >= int(cfg.min_unhanded_static_noise_frames):
+                        rot_p95_unh = float(np.quantile(rot_drift[unh_st_idx], 0.95))
+                        rot_p99_unh = float(np.quantile(rot_drift[unh_st_idx], 0.99))
+                        # Prove genuine non-zero optical sensor jitter (rejects noiseless synthetic
+                        # clips while supporting low-noise real optical tracks with ~1 deg jitter).
+                        has_real_unh_noise = rot_p95_unh > float(cfg.min_unhanded_noise_ratio) * float(cfg.max_rel_rot_p99_rad)
+                        no_excess_all = rot_p95 <= (rot_p95_unh + half_rot_tol)
+                        if bool(np.any(handed_mask)):
+                            rot_p99_hand = float(np.quantile(rot_drift[handed_mask], 0.99))
+                            no_excess_handed = rot_p99_hand <= (rot_p99_unh + half_rot_tol)
+                        else:
+                            no_excess_handed = True
+
+                        # 1) Multi-window unhanded static stationarity:
+                        #    (a) Outer halves, outer quintiles, and contiguous unhanded segments <= half_rot_tol (1.5 deg);
+                        #    (b) Full-coverage sliding quintiles across unh_st_idx <= max_rel_rot_p99_rad (3.0 deg)
+                        #        so a multi-second mid-clip sustained offset cannot hide between outer windows.
+                        R_unh_mean = Rotation.from_matrix(R_rel[unh_st_idx]).mean().as_matrix()
+
+                        def _robust_rot_center(R_seg: np.ndarray) -> np.ndarray:
+                            d_rv = Rotation.from_matrix(np.einsum("tij,kj->tik", R_seg, R_unh_mean)).as_rotvec()
+                            med_rv = np.median(d_rv, axis=0)
+                            return Rotation.from_rotvec(med_rv).as_matrix() @ R_unh_mean
+
+                        mid = len(unh_st_idx) // 2
+                        q_len = max(min_win, len(unh_st_idx) // 5)
+                        seg_means: list[np.ndarray] = [
+                            _robust_rot_center(R_rel[unh_st_idx[:mid]]),
+                            _robust_rot_center(R_rel[unh_st_idx[mid:]]),
+                            _robust_rot_center(R_rel[unh_st_idx[:q_len]]),
+                            _robust_rot_center(R_rel[unh_st_idx[-q_len:]]),
+                        ]
+                        for us, ue in _contiguous_true_runs(unh_static_mask):
+                            if (ue - us + 1) >= min_win:
+                                seg_means.append(_robust_rot_center(R_rel[us : ue + 1]))
+                        max_unh_seg_shift = 0.0
+                        for ia in range(len(seg_means)):
+                            for ib in range(ia + 1, len(seg_means)):
+                                d_seg = float(np.linalg.norm(Rotation.from_matrix(seg_means[ib] @ seg_means[ia].T).as_rotvec()))
+                                if d_seg > max_unh_seg_shift:
+                                    max_unh_seg_shift = d_seg
+
+                        q_step = max(1, q_len // 2)
+                        q_starts = list(range(0, max(1, len(unh_st_idx) - q_len + 1), q_step))
+                        last_q_start = max(0, len(unh_st_idx) - q_len)
+                        if q_starts[-1] != last_q_start:
+                            q_starts.append(last_q_start)
+                        slide_centers = [_robust_rot_center(R_rel[unh_st_idx[qs : qs + q_len]]) for qs in q_starts]
+                        max_unh_slide_shift = 0.0
+                        for ia in range(len(slide_centers)):
+                            for ib in range(ia + 1, len(slide_centers)):
+                                d_sl = float(np.linalg.norm(Rotation.from_matrix(slide_centers[ib] @ slide_centers[ia].T).as_rotvec()))
+                                if d_sl > max_unh_slide_shift:
+                                    max_unh_slide_shift = d_sl
+
+                        # 2) Handed actuation shift checks:
+                        #    (a) Check BOTH child-only (~unh_strict_c) AND parent|child union episodes against
+                        #        half_rot_tol (1.5 deg) so holding parent while flipping child is never diluted;
+                        #    (b) Slide sub-windows of width sub_win (incl. terminal window) inside long handed
+                        #        episodes against max_rel_rot_p99_rad (3.0 deg) so brief/terminal flips during
+                        #        a long parent+child grip cannot be averaged away;
+                        #    (c) Local pre-vs-post unhanded shift across each handed episode <= half_rot_tol.
+                        handed_ep_ok = True
+                        handed_subwin_ok = True
+                        pre_post_ok = True
+                        child_handed_mask = ~unh_strict_c
+                        for h_mask in (child_handed_mask, handed_mask):
+                            if not bool(np.any(h_mask)):
+                                continue
+                            for hs, he in _contiguous_true_runs(h_mask):
+                                ep_len = he - hs + 1
+                                if ep_len >= min_win:
+                                    R_h_ep = Rotation.from_matrix(R_rel[hs : he + 1]).mean().as_matrix()
+                                    h_shift = float(np.linalg.norm(Rotation.from_matrix(R_h_ep @ R_unh_mean.T).as_rotvec()))
+                                    if h_shift > max_handed_ep_mean_shift:
+                                        max_handed_ep_mean_shift = h_shift
+                                    if h_shift > half_rot_tol:
+                                        handed_ep_ok = False
+                                if ep_len >= sub_win:
+                                    w_step = max(1, sub_win // 2)
+                                    w_starts = list(range(hs, he - sub_win + 2, w_step))
+                                    if w_starts[-1] != he - sub_win + 1:
+                                        w_starts.append(he - sub_win + 1)
+                                    for ws in w_starts:
+                                        R_hw = Rotation.from_matrix(R_rel[ws : ws + sub_win]).mean().as_matrix()
+                                        w_shift = float(np.linalg.norm(Rotation.from_matrix(R_hw @ R_unh_mean.T).as_rotvec()))
+                                        if w_shift > max_handed_subwin_shift:
+                                            max_handed_subwin_shift = w_shift
+                                        if w_shift > float(cfg.max_rel_rot_p99_rad):
+                                            handed_subwin_ok = False
+                        if bool(np.any(handed_mask)):
+                            for hs, he in _contiguous_true_runs(handed_mask):
+                                pre_idx = unh_st_idx[unh_st_idx < hs]
+                                post_idx = unh_st_idx[unh_st_idx > he]
+                                if len(pre_idx) >= min_win and len(post_idx) >= min_win:
+                                    R_pre = Rotation.from_matrix(R_rel[pre_idx]).mean().as_matrix()
+                                    R_post = Rotation.from_matrix(R_rel[post_idx]).mean().as_matrix()
+                                    pp_val = float(np.linalg.norm(Rotation.from_matrix(R_post @ R_pre.T).as_rotvec()))
+                                    if pre_post_shift is None or pp_val > pre_post_shift:
+                                        pre_post_shift = pp_val
+                                    if pp_val > half_rot_tol:
+                                        pre_post_ok = False
+
+                        witness_ok = bool(
+                            has_real_unh_noise
+                            and no_excess_all
+                            and no_excess_handed
+                            and max_unh_seg_shift <= half_rot_tol
+                            and max_unh_slide_shift <= float(cfg.max_rel_rot_p99_rad)
+                            and handed_ep_ok
+                            and handed_subwin_ok
+                            and pre_post_ok
+                        )
+
+                    gate2_ok = bool(vert_ok and dim_ok and witness_ok)
+                    if gate2_ok:
+                        gate2_mode = "surface_vertex_noise_bounded"
+                    noise_proof_doc = {
+                        "evaluated": True,
+                        "passed": gate2_ok,
+                        "vert_ok": bool(vert_ok),
+                        "dim_ok": bool(dim_ok),
+                        "witness_ok": bool(witness_ok),
+                        "small_part_rot_bound_deg": round(math.degrees(small_part_rot_bound), 2),
+                        "hard_vert_max_bound_m": round(hard_vert_max_bound, 5),
+                        "n_unhanded_static_frames": int(len(unh_st_idx)),
+                        "rot_p95_unhanded_static_deg": round(math.degrees(rot_p95_unh), 2),
+                        "rot_p99_unhanded_static_deg": round(math.degrees(rot_p99_unh), 2),
+                        "rot_p99_handed_deg": round(math.degrees(rot_p99_hand), 2),
+                        "max_unhanded_segment_shift_deg": None if not math.isfinite(max_unh_seg_shift) else round(math.degrees(max_unh_seg_shift), 3),
+                        "max_unhanded_sliding_quintile_shift_deg": None if not math.isfinite(max_unh_slide_shift) else round(math.degrees(max_unh_slide_shift), 3),
+                        "max_handed_episode_mean_shift_deg": round(math.degrees(max_handed_ep_mean_shift), 3),
+                        "max_handed_subwindow_shift_deg": round(math.degrees(max_handed_subwin_shift), 3),
+                        "pre_post_handed_shift_deg": None if pre_post_shift is None else round(math.degrees(pre_post_shift), 3),
+                    }
+                else:
+                    gate2_ok = False
+
+                if not gate2_ok:
                     reject_reasons.append(
                         f"gate2_relative_drift(pos_p99={pos_p99:.4f}m,pos_span95={pos_span_in95:.4f}m,"
                         f"pos_max={pos_max:.4f}m,pos_span99={pos_span_in99:.4f}m,"
                         f"rot_p99={math.degrees(rot_p99):.2f}deg,rot_span95={math.degrees(rot_span_in95):.2f}deg,"
-                        f"rot_max={math.degrees(rot_max):.2f}deg,rot_span99={math.degrees(rot_span_in99):.2f}deg)"
+                        f"rot_max={math.degrees(rot_max):.2f}deg,rot_span99={math.degrees(rot_span_in99):.2f}deg,"
+                        f"vert_p99={vert_metrics['vert_p99_m']:.4f}m,vert_span95={vert_metrics['vert_span_in95_m']:.4f}m)"
                     )
 
                 p1_proof: dict[str, Any] = {"satisfied": False}
                 p2_proof: dict[str, Any] = {"satisfied": False}
 
                 if not reject_reasons:
-                    # Adaptive upward-support query band covers the pair's actual Gate-1 surface gap
-                    # (+ noise margin), preventing 4-15 mm mocap pose noise from defeating P1/P2 support checks.
+                    p_min_z = np.array(
+                        [float(np.min(samples[pid] @ p_tr[ti, 2, :3] + p_tr[ti, 2, 3])) for ti in range(len(s_idx))],
+                        dtype=np.float64,
+                    )
+                    c_min_z = np.array(
+                        [float(np.min(samples[cid] @ c_tr[ti, 2, :3] + c_tr[ti, 2, 3])) for ti in range(len(s_idx))],
+                        dtype=np.float64,
+                    )
+
                     eff_support_band = min(
                         float(cfg.max_surface_gap_hard_m),
                         max(float(cfg.upward_support_band_m), float(surf["d_surf_p99_m"]) + float(cfg.upward_support_noise_margin_m)),
                     )
-                    # Frame-invariant world-up tracking for parent: u_t = R_t @ R_0^T @ [0, 0, 1].
-                    # Pure world-Z yaw yields tilt == 0.0 deg regardless of mesh local axis convention (Z-up vs Y-up)!
                     p_disp = float(np.max(np.linalg.norm(p_tr[:, :3, 3] - p_tr[0, :3, 3], axis=1)))
-                    p_z_range = float(np.max(min_z_by_obj[pid]) - np.min(min_z_by_obj[pid]))
-                    u_local_up = p_tr[0, 2, :3].copy()  # R_0^T @ [0, 0, 1]
+                    p_z_range = float(np.max(p_min_z) - np.min(p_min_z))
+                    u_local_up = p_tr[0, 2, :3].copy()
                     u_world_up = np.einsum("tij,j->ti", p_tr[:, :3, :3], u_local_up)
                     tilt_all = np.arccos(np.clip(u_world_up[:, 2], -1.0, 1.0))
 
-                    unh_idx = np.flatnonzero(unhanded_by_obj[cid])
+                    unh_idx = np.flatnonzero(unhanded_child)
                     if len(unh_idx) == 0:
                         reject_reasons.append("no_unhanded_child_frames_for_physical_proof")
                     else:
-                        # Proof P1: Static/elevated gravity unsupportability on unhanded frames.
                         p1_frames = 0
                         p1_checked = 0
                         p1_examples: list[dict[str, Any]] = []
                         check_sub = unh_idx[:: max(1, len(unh_idx) // 24)]
                         for ti in check_sub:
-                            z_min = float(min_z_by_obj[cid][ti])
-                            p_z_min = float(min_z_by_obj[pid][ti])
+                            z_min = float(c_min_z[ti])
+                            p_z_min = float(p_min_z[ti])
                             if z_min <= float(z_table_m) + float(cfg.worktop_clearance_m):
                                 continue
-                            # First-principles static elevated-shelf guard: skip ONLY when parent itself
-                            # sits elevated & stationary across the clip, shares the same bottom plane
-                            # (|z_min - p_z_min| <= parent_bottom_clearance_m), AND child CoM sits ABOVE
-                            # parent's bottom plane (c_com_w[2] >= p_z_min, i.e. resting on the same shelf,
-                            # NOT hanging underneath the parent's bottom like an ultra-thin underside part!).
                             c_T = s_poses[ti, ci]
                             c_pts_w = samples[cid] @ c_T[:3, :3].T + c_T[:3, 3][None, :]
                             c_com_w = c_T[:3, :3] @ coms_local[cid] + c_T[:3, 3]
@@ -800,8 +1100,6 @@ def discover_rigid_attachments(
                                 and float(c_com_w[2]) >= p_z_min
                             ):
                                 continue
-                            # Verify no THIRD object truly supports child CoM from below (XY convex-hull check
-                            # prevents a door/handle 5 mm horizontally beside a button from blocking P1).
                             other_under = False
                             for ok_i, ok_id in enumerate(oids):
                                 if ok_i in (pi, ci) or ok_id not in parsed:
@@ -828,8 +1126,6 @@ def discover_rigid_attachments(
                             )
                             outside, margin_m = _point_outside_2d_hull_margin(c_com_w[:2], sup_pts[:, :2] if len(sup_pts) else np.empty((0, 2)))
                             is_unsup = len(sup_pts) == 0 or (outside and margin_m > cfg.cantilever_hull_margin_m)
-                            # If parent HAS upward floor beneath child and a concave rim/wall cradles child
-                            # (e.g. sphere inside a 40 deg tilted shallow tray), child is NOT gravity-unsupportable!
                             if is_unsup and len(sup_pts) > 0:
                                 if _child_cradled_in_tilted_parent(
                                     vp, fp, s_poses[ti, pi], c_pts_w, c_com_w,
@@ -851,7 +1147,6 @@ def discover_rigid_attachments(
                                         "com_hull_signed_margin_m": None if not math.isfinite(margin_m) else round(margin_m, 5),
                                     })
 
-                        # Require strong majority (>= 80% of elevated unhanded frames, at least 3 frames) to prove P1.
                         p1_ok = p1_checked >= 3 and (p1_frames / max(p1_checked, 1)) >= 0.80
                         p1_proof = {
                             "satisfied": bool(p1_ok),
@@ -861,10 +1156,8 @@ def discover_rigid_attachments(
                             "examples": p1_examples,
                         }
 
-                        # Proof P2: Frame-invariant friction-cone / inversion impossibility on unhanded co-motion frames.
                         tilt_unh = tilt_all[unh_idx]
                         over_cone_frames = int(np.sum(tilt_unh > friction_cone_rad))
-                        # Confirm neither friction-cone support nor concave container walls cradle the child.
                         p2_ok = False
                         if p_disp >= cfg.min_comotion_displacement_m and over_cone_frames >= 3:
                             tilted_sel = unh_idx[tilt_unh > friction_cone_rad]
@@ -896,17 +1189,23 @@ def discover_rigid_attachments(
                 rec = {
                     "parent_id": pid,
                     "child_id": cid,
+                    "observability": {k: v for k, v in pair_obs_info.items() if not str(k).startswith("_")},
                     "surface_proximity": surf,
                     "canonical_T_object_part": T_canon.tolist(),
                     "relative_drift": {
+                        "gate2_mode": gate2_mode,
                         "pos_p99_m": pos_p99,
                         "pos_span_in95_m": pos_span_in95,
                         "pos_span_in99_m": pos_span_in99,
                         "pos_max_m": pos_max,
+                        "rot_med_deg": math.degrees(rot_med),
+                        "rot_p95_deg": math.degrees(rot_p95),
                         "rot_p99_deg": math.degrees(rot_p99),
                         "rot_span_in95_deg": math.degrees(rot_span_in95),
                         "rot_span_in99_deg": math.degrees(rot_span_in99),
                         "rot_max_deg": math.degrees(rot_max),
+                        **vert_metrics,
+                        **({"surface_vertex_noise_proof": noise_proof_doc} if noise_proof_doc is not None else {}),
                     },
                     "proof_p1_gravity_unsupportable": p1_proof,
                     "proof_p2_friction_cone_exceeded": p2_proof,

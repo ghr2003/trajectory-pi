@@ -32,6 +32,7 @@ from ._kin_articulated_core import (
     resolve_body_id,
     resolve_mechanism_record,
 )
+from ._kin_hand_geom import get_static_meta_fast
 from .kinematics_math import quat_normalize_wxyz
 from .candidate import RolloutResult
 
@@ -291,7 +292,7 @@ def body_local_surface_frame(
         mech_rec = resolve_mechanism_record(ctx, body_or_part)
         bid = int(mech_rec['body_id'])
     except (KeyError, ValueError, TypeError):
-        bid = resolve_body_id(m, ctx.meta, body_or_part)
+        bid = resolve_body_id(m, get_static_meta_fast(ctx), body_or_part)
         # Check if this body is itself driven by a passive mechanism
         from ._kin_articulated_core import discover_passive_mechanisms
         for mr in discover_passive_mechanisms(ctx):
@@ -324,7 +325,7 @@ def body_local_surface_frame(
             )
             if has_free_root:
                 target_oid: str | None = None
-                for o in (ctx.meta.get('objects') or ()):
+                for o in (get_static_meta_fast(ctx).get('objects') or ()):
                     if isinstance(o, Mapping) and o.get('body_id') is not None and int(o['body_id']) == target_root_bid:
                         cand_id = str(o.get('id') or '').strip()
                         if cand_id:
@@ -531,7 +532,7 @@ def audit_mechanism_rollout(
     if rt.size < 2:
         raise ValueError('Observed rollout has fewer than 2 samples')
 
-    dt_tol = float(ctx.meta.get('dt_s') or 0.01) + 1e-6
+    dt_tol = float(get_static_meta_fast(ctx).get('dt_s') or 0.01) + 1e-6
     if t_span is None:
         t0, t1 = float(rt[0]), float(rt[-1])
     else:
@@ -560,7 +561,7 @@ def audit_mechanism_rollout(
     root_bid = int(rec['root_body_id'])
 
     hand_body_by_side: dict[str, set[int]] = {}
-    for h in (ctx.meta.get('hands') or ()):
+    for h in (get_static_meta_fast(ctx).get('hands') or ()):
         if isinstance(h, Mapping) and h.get('side'):
             hand_body_by_side[str(h['side'])] = {int(b) for b in (h.get('body_ids') or ())}
 

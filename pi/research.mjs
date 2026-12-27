@@ -19,6 +19,12 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { invokeLlmBridge } from './llm_bridge.mjs';
 import {
+  isCodexSubscriptionProvider,
+  parseOptionalNonNegNumber,
+  redactSecretText,
+  resolveCallProviderCost,
+} from './provider_auth.mjs';
+import {
   DEFAULT_ARCHIVE_COOLDOWN_TURNS,
   DEFAULT_IMAGE_HIGH_WATERMARK,
   DEFAULT_IMAGE_LOW_WATERMARK,
@@ -58,9 +64,10 @@ import {
 } from './research_solve_visual_check.mjs';
 import {
   RESEARCH_SOLVER_SANDBOX_REUSE_GUIDE,
-  WORKBENCH_KIN_REFERENCE,
   WORKBENCH_META_AND_CONVENTIONS,
   WORKBENCH_PITFALLS,
+  buildWorkbenchKinReference,
+  resolveWorkbenchPromptRouting,
 } from './workbench_prompt_reference.mjs';
 
 export const RESEARCH_SYSTEM_PROMPT = `Your long-term mission is to enable this system, at acceptable cost, to convert human dexterous manipulation demonstrations into robot data that passes independent unassisted MuJoCo replay AND remains faithful to the original human demonstration (natural wrist posture/elevation, accurate functional contacts, and faithful finger postures—never treat force-patching a distorted base as positive progress). Prioritize the bottlenecks most blocking reliable data delivery. Even when the Solver has not produced new progress, you can start from existing real failures, successes, scripts, and physics logs.
@@ -90,25 +97,38 @@ Prefer calling one native tool per turn (\`python\`, \`materialize_case\`, \`sou
   1. \`method_workbench\` (primary deliverable for cold-start Solvers/Researchers): pass explicit \`include=[...]\` and/or \`include_workbench=True\` (omitted \`include_workbench\` defaults to \`False\` so stale worktree diffs are never silently bundled; withdraw explicitly via \`track="method_workbench", deliver=False\`).
   2. \`negative_finding\`: pass \`track="negative_finding"\` (or \`deliver=False\`) with evidenced \`summary\` and \`findings\`.
   3. \`dev_candidate\` (optional local verification evidence): pass a \`Candidate\`/\`RolloutResult\`/dense controls dict as \`ref\` + \`case_id\` (never leaks into \`frozen_A1\`/\`WORKBENCH.patch\` and never clears \`method_workbench\`).
-- Optional \`desk/A1_CARD.json\` (\`<= 4096\` B, NEVER prescriptive—omit to auto-generate signatures): if included in \`method_workbench\`, MUST conform strictly to \`trajectory.machine_card.v1\`: allowed top-level keys ONLY \`["assets", "methods", "notes", "schema", "summary"]\` with \`"schema": "trajectory.machine_card.v1"\`; allowed \`methods[i]\` keys ONLY \`["eval_cost", "expected_return_keys", "read_only", "returns", "signature", "smoke_args", "smoke_kwargs", "symbol", "when"]\` (\`symbol\` format \`"ctx.ext.<mod>.<fn>"\`). Pure non-code experience/prior bundles (\`"methods": []\` with compact \`summary\`/\`notes\`/\`assets\` + \`.npz\`/\`.json\`/\`.md\` files in \`desk/\`) are FIRST-CLASS deliverables and auto-surface at Arm B Turn 0. Unsupported keys fail \`ext_l0_smoke\`.
+- Optional \`desk/A1_CARD.json\` (\`<= 4096\` B, NEVER prescriptive—omit to auto-generate signatures): if included in \`method_workbench\`, MUST conform strictly to \`trajectory.machine_card.v1\`: allowed top-level keys ONLY \`["assets", "methods", "notes", "schema", "summary", "visibility_tier"]\` with \`"schema": "trajectory.machine_card.v1"\` and optional \`"visibility_tier": "L1" | "L2" | "L3"\` (\`"L1"\` core primitive <= 1 new public \`ctx.kin\`/\`ctx.ext\` method; \`"L2"\` conditional helper catalog; \`"L3"\` embedded diagnostic with 0 new public methods); allowed \`methods[i]\` keys ONLY \`["eval_cost", "expected_return_keys", "read_only", "returns", "signature", "smoke_args", "smoke_kwargs", "symbol", "when"]\` (\`symbol\` format \`"ctx.ext.<mod>.<fn>"\`). Pure non-code experience/prior bundles (\`"methods": []\` with compact \`summary\`/\`notes\`/\`assets\` + \`.npz\`/\`.json\`/\`.md\` files in \`desk/\`) are FIRST-CLASS deliverables and auto-surface at Arm B Turn 0. Unsupported keys fail \`ext_l0_smoke\`.
 - Editable workbench paths: \`worktree/workbench/{kin_api.py,_kin_comotion.py,_kin_contact_ik.py,_kin_contact_bridge.py,_kin_axial_gait.py,_kin_polish.py,_kin_ilc.py,kinematics_math.py,_stability_diag.py,_meta_cards.py,contact_diff.py,_research_*.py}\` (metering/core/context/sandbox/telemetry/renderer files stay read-only; deliver solver-facing notes/priors via \`desk/\` + \`lab.submit(include=[...])\`).
 - Red-Line #1 (hard-enforced on \`worktree/workbench/\`, delivered \`desk/*.py\`, AND delivered non-code \`A1_CARD.json\`/\`*.md\`/\`*.json\`/\`*.txt\`): zero hardware/anatomy/joint-name hardcoding, zero case/clip/entity ID memorization, and zero prompt-injection directives; discover chains, geoms, and contacts dynamically from \`ctx.kin.chains\`, \`ctx.contact_frame\`, and \`ctx.meta\`.
 - Full turn-by-turn workbench logs are available on demand under \`feedback/observations/<run>/TURN_LOG.md\` (and \`TURN_TRACE.jsonl\`) plus dev-only cold-start Solver timelines under \`feedback/loop_feedback/<eval>/turns/\`—inspect them via \`files.read_lines\` / \`files.search\` to see exactly where cold-start models waste turns or hit errors.
-- Pure-kinematics and analysis modules under \`worktree/workbench/\` must stay white-box (no hidden \`mj_step\`/\`eval_native\`, no in-place \`ctx.data\` mutation, no OS/network/pickle).`;
+- Pure-kinematics and analysis modules under \`worktree/workbench/\` must stay white-box (no hidden \`mj_step\`/\`eval_native\`, no in-place \`ctx.data\` mutation, no OS/network/pickle).
+- Layer-1 small pure physical primitives (code-first): keep new \`worktree/workbench/\` and \`desk/<mod>.py\` primitives small, narrow-parameter, and white-box, returning concrete physical counterexamples (e.g., slip/clearance/wrench/limit witnesses) rather than sprawling monoliths; never hide \`eval_native\`/\`mj_step*\` inside a \`read_only=True\` primitive or without explicitly declaring \`"eval_cost": "sim_rollout"\` in \`A1_CARD.json\`.
+- Layer-2 optional semantic-free physical-fingerprint skills (\`desk/skills/<id>.md\`, flat directory, strict YAML frontmatter keys \`id\`, \`fingerprint\`, \`primitives\` bound to real \`ctx.kin.*\`/\`ctx.ext.*\` symbols): strictly \`<= 25\` non-empty lines, \`<= 1800\` B each, \`<= 10\` total cards, ASCII-only, 0 concrete task/object/hardware/anatomy nouns, and 0 bare magic numeric thresholds. Solvers see ONLY a 1-line catalog at Turn 0 and load full bodies on demand via \`ctx.skills.read('<id>')\`. Actively delete or merge unused skills flagged in \`unused_delivered_skills\` / \`skill_retirement_candidates\`.`;
 
-export const SOLVER_SYSTEM_PROMPT = `Repair the assigned trajectory segment from its exact verified starting state so that it passes BOTH independent unassisted MuJoCo physics evaluation over the full window AND independent blind Real RGB visual demonstration-fidelity review (natural wrist pose/elevation, accurate functional contact placement & timing, and faithful non-contact idle chains).
+export function buildSolverSystemPrompt(routingOrSummary = null) {
+  const routing = routingOrSummary === null || routingOrSummary === undefined
+    ? { hand3dGtAvailable: true, hasPassiveMechanisms: true }
+    : resolveWorkbenchPromptRouting(routingOrSummary);
+  const kinReference = buildWorkbenchKinReference({
+    hand3dGtAvailable: routing.hand3dGtAvailable,
+    hasPassiveMechanisms: routing.hasPassiveMechanisms,
+  });
+  return `Repair the assigned trajectory segment from its exact verified starting state so that it passes BOTH independent unassisted MuJoCo physics evaluation over the full window AND independent blind Real RGB visual demonstration-fidelity review (natural wrist pose/elevation, accurate functional contact placement & timing, and faithful non-contact idle chains).
 Prefer calling one native tool per turn (\`python\` or \`stop\`). If native tools are unavailable, return STRICT JSON only:
 - Execute Python: \`{"action": "python", "code": "..."}\`
 - Finish after calling \`lab.submit(best_row)\`: \`{"action": "stop", "summary": "..."}\`
 Globals: \`lab\` (\`list_cases\`, \`open\`, \`fork\`, \`submit\`, \`attach_image\`), \`files\` (\`list\`, \`read\`, \`read_lines\`, \`write\`, \`search\`, \`read_npz\`, \`write_npz\`, \`write_image\`), \`np\`, \`mujoco\`, \`math\`, \`json\`, \`Rotation\`, \`Pose\`.
-Start by checking \`source/PROJECT.md\` if needed, \`files.list('desk')\` if inherited artifacts exist (decide autonomously whether to inspect, use, adapt, or ignore them), \`info = lab.open(case_id)\` (includes \`acceptance_contract\`), and \`ctx = lab.fork(case_id)\` (sets \`ctx.meta['opening_summary']\` with \`hand_chains\`, \`chain_geoms\`, \`physics_card['contact_physics']\`, and \`acceptance_contract\`; use \`print(ctx.help('kin/'))\` or \`print(ctx.help('kin/<name>'))\` for additional live lookup).
+Start by checking \`source/PROJECT.md\` if needed, \`files.list('desk')\` if inherited artifacts exist (decide autonomously whether to inspect, use, adapt, or ignore them), \`info = lab.open(case_id)\` (includes \`acceptance_contract\`), and \`ctx = lab.fork(case_id)\` (sets \`ctx.meta['opening_summary']\` with \`source_trust\`, \`opening_checkup_lines\`, \`hand_chains\`, \`chain_geoms\`, \`physics_card['contact_physics']\`, and \`acceptance_contract\`; use \`print(ctx.help('kin/'))\` or \`print(ctx.help('kin/<name>'))\` for additional live lookup; if optional physical-fingerprint skills are cataloged at Turn 0, call \`ctx.skills.read('<id>')\` ONLY when the matching physical symptom appears).
 ${WORKBENCH_META_AND_CONVENTIONS}
 ${RESEARCH_SOLVER_SANDBOX_REUSE_GUIDE}
-${WORKBENCH_KIN_REFERENCE}
+${kinReference}
 ${WORKBENCH_PITFALLS}
 - Verify candidates in parallel batches via \`ctx.eval_native\` (check \`wrist_max_torque_nm\` and \`final_review_preflight_failures\` in the \`[eval]\` summary; continuous parameter refinement can run inside a single Python script when helpful).
 - Once a candidate passes full-window physics, ALWAYS inspect whole-hand posture against Real RGB using \`ctx.kin.review_rollout(best_row, side, t_range)\` and \`ctx.show(best_row, times_s=[onset, peak, release], compare=('rgb', 'staged', 'sim'), scale='contact_closeup')\` (auto-delivered to your turn), polish any visible wrist elevation, contact timing, or idle-chain mismatch (e.g. \`ctx.kin.polish_trajectory\`, \`ctx.kin.retime_hand_window\`, \`ctx.kin.synthesize_contact_span\`), re-verify physics, and call \`lab.submit(best_row)\` IMMEDIATELY (passing the \`RolloutResult\` also returns a white-box \`posture_review\` summary and, when enabled, triggers an immediate blind visual self-check while you still have turns to refine).
 - **Early completion matters**: do NOT wait until the final turn to submit or spend remaining turns on unnecessary micro-polishing. As soon as your submitted candidate passes full-window physics AND Real RGB visual inspection (or receives \`VISUAL_SELF_CHECK_PASSED\`), call \`stop\` immediately to finish in as few turns as possible.`;
+}
+
+export const SOLVER_SYSTEM_PROMPT = buildSolverSystemPrompt();
 
 export const DEFAULT_PILOT_BUDGET = Object.freeze({
   research: {
@@ -766,7 +786,7 @@ export function isPreResponseTransportError(err) {
   }
   const combined = `${parts.join(' ')} ${codes.join(' ')}`;
   if (
-    /\b(?:4\d\d|5\d\d)\b|timeout|timed out|etimedout|abort|stream|overloaded|service.?unavailable|other side closed|terminated|socket hang up|und_err_(?:socket|headers|body|closed|destroyed|aborted)/i.test(combined)
+    /(?<!:)\b(?:4\d\d|5\d\d)\b|timeout|timed out|etimedout|abort|stream|overloaded|service.?unavailable|other side closed|terminated|socket hang up|und_err_(?:socket|headers|body|closed|destroyed|aborted)/i.test(combined)
   ) {
     return false;
   }
@@ -816,7 +836,12 @@ export function runComputeCli(computeCfg, cliArgs, stdinObj = null) {
     }
   } else {
     let spawnEnv = process.env;
-    if (subcmd === 'render-ext-card' || subcmd === 'l0-ext-smoke') {
+    if (
+      subcmd === 'render-ext-card'
+      || subcmd === 'l0-ext-smoke'
+      || subcmd === 'gatekeeper-probe'
+      || subcmd === 'gatekeeper-inspect'
+    ) {
       spawnEnv = {};
       for (const [k, v] of Object.entries(process.env)) {
         if (/(?:TOKEN|SECRET|API_KEY|PASSWORD|CREDENTIAL|COOKIE)/i.test(k)) continue;
@@ -865,6 +890,8 @@ export async function runMultiTurnSession({
   mode,
   systemPrompt,
   openingPrompt,
+  openingSummary = null,
+  openingImages = [],
   turnBudget,
   computeCfg,
   execTurnTemplate,
@@ -922,18 +949,49 @@ export async function runMultiTurnSession({
     mode,
     enableSource: mode === 'research' && typeof sourceFn === 'function',
   });
-  const promptFixedOverheadTokens = estimatePromptFixedOverheadTokens(systemPrompt, nativeTools);
+  let effectiveSystemPrompt = systemPrompt;
+  if (mode === 'solve' && systemPrompt === SOLVER_SYSTEM_PROMPT) {
+    if (openingSummary && typeof openingSummary === 'object') {
+      effectiveSystemPrompt = buildSolverSystemPrompt(openingSummary);
+    } else {
+      const routed = resolveWorkbenchPromptRouting(openingPrompt);
+      if (routed.detected) {
+        effectiveSystemPrompt = buildSolverSystemPrompt(routed);
+      }
+    }
+  }
+  const promptFixedOverheadTokens = estimatePromptFixedOverheadTokens(effectiveSystemPrompt, nativeTools);
 
   const cleanInitNotes = Array.isArray(priorAuditNotes) ? priorAuditNotes.map(x => String(x || '').trim()).filter(Boolean) : [];
   const initialOpeningText = cleanInitNotes.length > 0
     ? `${openingPrompt}\n\n### Independent Review & Loop Evidence\n${cleanInitNotes.map(n => `- ${n}`).join('\n')}`
     : openingPrompt;
-  let messages = [{ role: 'user', content: [{ type: 'text', text: initialOpeningText }], timestamp: Date.now() }];
+  const cleanOpeningImages = (budget.max_total_images > 0 && Array.isArray(openingImages))
+    ? openingImages
+      .filter(im => im && typeof im === 'object' && typeof im.data === 'string' && im.data.length > 0)
+      .map((im, oi) => ({
+        type: 'image',
+        mimeType: im.mimeType || im.mime_type || 'image/jpeg',
+        data: im.data,
+        role: String(im.role || 'overview_only'),
+        is_opening_image: true,
+        artifact_id: String(im.artifact_id || `opening_image_${oi}`),
+        ...(im.source_path || im.path ? { source_path: String(im.source_path || im.path) } : {}),
+        ...(im.caption ? { caption: String(im.caption) } : {}),
+        ...(Array.isArray(im.times_s) ? { times_s: im.times_s } : {}),
+      }))
+    : [];
+  const initialUserContent = [{ type: 'text', text: initialOpeningText }, ...cleanOpeningImages];
+  let messages = [{ role: 'user', content: initialUserContent, timestamp: Date.now() }];
+  let openingImagesDelivered = cleanOpeningImages.length;
   let totalTokens = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let usageComplete = true;
   let waveUsageComplete = true;
+  let totalProviderCostUsd = 0;
+  let providerCostComplete = true;
+  let waveProviderCostComplete = true;
   let modelCalls = 0;
   let totalWallS = 0;
   let totalCpuS = 0;
@@ -1016,6 +1074,11 @@ export async function runMultiTurnSession({
     totalInputTokens = Number(pc.input_tokens || 0);
     totalOutputTokens = Number(pc.output_tokens || 0);
     usageComplete = pc.usage_complete !== false;
+    totalProviderCostUsd =
+      parseOptionalNonNegNumber(pc.provider_cost_usd)
+      ?? parseOptionalNonNegNumber(pc.observed_provider_cost_usd)
+      ?? 0;
+    providerCostComplete = pc.provider_cost_complete !== false;
     totalWallS = Number(pc.wall_s || 0);
     totalCpuS = Number(pc.cpu_s || 0);
     cpuComplete = pc.cpu_complete !== false;
@@ -1023,6 +1086,7 @@ export async function runMultiTurnSession({
     totalSteps = Number(pc.controlled_steps || 0);
     totalMaterializeSteps = Number(pc.materialize_steps || 0);
     totalImagesDelivered = Number(pc.images_delivered || 0);
+    openingImagesDelivered = Number(pc.opening_images_delivered || openingImagesDelivered || 0);
     totalSourceCalls = Number(pc.source_calls || 0);
     const hasPrevTiming = Boolean(pc.timing_breakdown && typeof pc.timing_breakdown === 'object');
     const ptb = hasPrevTiming ? pc.timing_breakdown : {};
@@ -1141,12 +1205,14 @@ export async function runMultiTurnSession({
     totalTokens,
     totalInputTokens,
     totalOutputTokens,
+    totalProviderCostUsd,
     totalWallS,
     totalCpuS,
     totalCands,
     totalSteps,
     totalMaterializeSteps,
     totalImagesDelivered,
+    openingImagesDelivered,
     totalSourceCalls,
     llmWaitS,
     llmRetryBackoffS,
@@ -1231,6 +1297,9 @@ export async function runMultiTurnSession({
       input_tokens: usageComplete ? totalInputTokens : null,
       output_tokens: usageComplete ? totalOutputTokens : null,
       usage_complete: usageComplete,
+      provider_cost_usd: providerCostComplete ? Number(totalProviderCostUsd.toFixed(8)) : null,
+      observed_provider_cost_usd: Number(totalProviderCostUsd.toFixed(8)),
+      provider_cost_complete: providerCostComplete,
       wall_s: Math.round(totalWallS * 1000) / 1000,
       cpu_s: cpuComplete ? Math.round(totalCpuS * 1000) / 1000 : null,
       cpu_complete: cpuComplete,
@@ -1238,6 +1307,7 @@ export async function runMultiTurnSession({
       controlled_steps: totalSteps,
       materialize_steps: totalMaterializeSteps,
       images_delivered: totalImagesDelivered,
+      opening_images_delivered: openingImagesDelivered,
       source_calls: totalSourceCalls,
       timing_breakdown: buildTimingBreakdown(false),
     };
@@ -1251,6 +1321,9 @@ export async function runMultiTurnSession({
       input_tokens: waveUsageComplete ? Math.max(0, totalInputTokens - entryCounters.totalInputTokens) : null,
       output_tokens: waveUsageComplete ? Math.max(0, totalOutputTokens - entryCounters.totalOutputTokens) : null,
       usage_complete: waveUsageComplete,
+      provider_cost_usd: waveProviderCostComplete ? Number(Math.max(0, totalProviderCostUsd - entryCounters.totalProviderCostUsd).toFixed(8)) : null,
+      observed_provider_cost_usd: Number(Math.max(0, totalProviderCostUsd - entryCounters.totalProviderCostUsd).toFixed(8)),
+      provider_cost_complete: waveProviderCostComplete,
       wall_s: Math.round(Math.max(0, totalWallS - entryCounters.totalWallS) * 1000) / 1000,
       cpu_s: waveCpuComplete ? Math.round(Math.max(0, totalCpuS - entryCounters.totalCpuS) * 1000) / 1000 : null,
       cpu_complete: waveCpuComplete,
@@ -1258,6 +1331,7 @@ export async function runMultiTurnSession({
       controlled_steps: Math.max(0, totalSteps - entryCounters.totalSteps),
       materialize_steps: Math.max(0, totalMaterializeSteps - entryCounters.totalMaterializeSteps),
       images_delivered: Math.max(0, totalImagesDelivered - entryCounters.totalImagesDelivered),
+      opening_images_delivered: openingImagesDelivered,
       source_calls: Math.max(0, totalSourceCalls - entryCounters.totalSourceCalls),
       timing_breakdown: buildTimingBreakdown(true),
     };
@@ -1522,8 +1596,12 @@ export async function runMultiTurnSession({
           model: llmConfig.model,
           thinking: llmConfig.thinking,
           transport: llmConfig.transport ?? (llmConfig.provider === 'openai-codex' ? 'sse' : undefined),
+          ...(llmConfig.auth_path ? { auth_path: llmConfig.auth_path } : {}),
+          ...(llmConfig.models_path ? { models_path: llmConfig.models_path } : {}),
+          ...(llmConfig.base_url ? { base_url: llmConfig.base_url } : {}),
+          ...(llmConfig.api ? { api: llmConfig.api } : {}),
           session_id: cacheSessionId,
-          system_prompt: systemPrompt,
+          system_prompt: effectiveSystemPrompt,
           tools: nativeTools,
           messages,
           max_tokens: budget.max_output_tokens,
@@ -1559,12 +1637,16 @@ export async function runMultiTurnSession({
         if (!canRetry || !isPreResponseTransportError(err)) {
           usageComplete = false;
           waveUsageComplete = false;
+          if (!isCodexSubscriptionProvider(llmConfig.provider)) {
+            providerCostComplete = false;
+            waveProviderCostComplete = false;
+          }
         }
         if (!canRetry) {
           throwFatalLlmError(err, transientErr, wallAlreadyExhausted || backoffWouldExhaustWall);
         }
         llmRetryCount += 1;
-        writeTranscript({ turn, role: 'llm_retry', attempt, max_attempts: llmRetryPolicy.max_attempts, llm_wait_s: round3(aDtS), error: String(err?.message || err) });
+        writeTranscript({ turn, role: 'llm_retry', attempt, max_attempts: llmRetryPolicy.max_attempts, llm_wait_s: round3(aDtS), error: redactSecretText(String(err?.message || err)) });
         const backoffMs = computeRetryDelayMs(llmRetryPolicy, attempt, remAfterErrMs);
         if (backoffMs > 0) {
           const bT0 = performance.now();
@@ -1589,12 +1671,24 @@ export async function runMultiTurnSession({
     if (llmRes.usage_complete === false) {
       usageComplete = false;
       waveUsageComplete = false;
+      if (!isCodexSubscriptionProvider(llmConfig.provider)) {
+        providerCostComplete = false;
+        waveProviderCostComplete = false;
+      }
     } else if (llmRes.usage && Number.isFinite(llmRes.usage.totalTokens)) {
       totalTokens += Number(llmRes.usage.totalTokens);
       if (Number.isFinite(llmRes.usage.input)) totalInputTokens += Number(llmRes.usage.input);
       if (Number.isFinite(llmRes.usage.cacheRead)) totalInputTokens += Number(llmRes.usage.cacheRead);
       if (Number.isFinite(llmRes.usage.cacheWrite)) totalInputTokens += Number(llmRes.usage.cacheWrite);
       if (Number.isFinite(llmRes.usage.output)) totalOutputTokens += Number(llmRes.usage.output);
+      const turnCost = resolveCallProviderCost(llmRes, llmConfig.provider);
+      if (turnCost.usd !== null) {
+        totalProviderCostUsd += turnCost.usd;
+      }
+      if (!turnCost.complete) {
+        providerCostComplete = false;
+        waveProviderCostComplete = false;
+      }
       const promptTok =
         (Number.isFinite(llmRes.usage.input) ? Number(llmRes.usage.input) : 0)
         + (Number.isFinite(llmRes.usage.cacheRead) ? Number(llmRes.usage.cacheRead) : 0)
@@ -1613,6 +1707,10 @@ export async function runMultiTurnSession({
     } else {
       usageComplete = false;
       waveUsageComplete = false;
+      if (!isCodexSubscriptionProvider(llmConfig.provider)) {
+        providerCostComplete = false;
+        waveProviderCostComplete = false;
+      }
     }
 
     const assistantText = String(llmRes.text || '');
@@ -1819,6 +1917,14 @@ export async function runMultiTurnSession({
       if (cd.usage_complete === false) {
         usageComplete = false;
         waveUsageComplete = false;
+      }
+      if (cd.provider_cost_complete === false) {
+        providerCostComplete = false;
+        waveProviderCostComplete = false;
+      }
+      const vcUsd = parseOptionalNonNegNumber(cd.provider_cost_usd);
+      if (vcUsd !== null) {
+        totalProviderCostUsd += vcUsd;
       }
       if (Number.isFinite(Number(cd.total_tokens))) totalTokens += Number(cd.total_tokens);
       if (Number.isFinite(Number(cd.input_tokens))) totalInputTokens += Number(cd.input_tokens);
@@ -2622,6 +2728,10 @@ export async function runResearchOrchestrator(
       model: config.llm?.model || 'gpt-6.3-astra',
       thinking: config.llm?.thinking || 'high',
       ...(config.llm?.transport !== undefined ? { transport: config.llm.transport } : {}),
+      ...(config.llm?.auth_path !== undefined ? { auth_path: config.llm.auth_path } : {}),
+      ...(config.llm?.models_path !== undefined ? { models_path: config.llm.models_path } : {}),
+      ...(config.llm?.base_url !== undefined ? { base_url: config.llm.base_url } : {}),
+      ...(config.llm?.api !== undefined ? { api: config.llm.api } : {}),
       ...(config.llm?.retry_delays_ms !== undefined ? { retry_delays_ms: config.llm.retry_delays_ms } : {}),
       ...(config.llm?.retry_max_attempts !== undefined ? { retry_max_attempts: config.llm.retry_max_attempts } : {}),
     };
@@ -2700,6 +2810,7 @@ export async function runResearchOrchestrator(
       skipVisual: Boolean(config.skip_visual),
       mechanismOnly: isOffline,
       solveVisualCheck: config.solve_visual_check ?? null,
+      earlyStopOnRegression: Boolean(config.early_stop_on_regression) && effScope === 'blind_val_loop',
       pauseOnIncompleteUsage: resolvePauseOnIncompleteUsage('eval-snapshot', config, { scope: effScope, offline: isOffline }),
       requireFreshEvalRoot: true,
       llmFn: evalLlm,
@@ -2748,6 +2859,10 @@ export async function runResearchOrchestrator(
     model: config.llm?.model || 'gpt-6.3-astra',
     thinking: config.llm?.thinking || 'high',
     ...(config.llm?.transport !== undefined ? { transport: config.llm.transport } : {}),
+    ...(config.llm?.auth_path !== undefined ? { auth_path: config.llm.auth_path } : {}),
+    ...(config.llm?.models_path !== undefined ? { models_path: config.llm.models_path } : {}),
+    ...(config.llm?.base_url !== undefined ? { base_url: config.llm.base_url } : {}),
+    ...(config.llm?.api !== undefined ? { api: config.llm.api } : {}),
     ...(config.llm?.retry_delays_ms !== undefined ? { retry_delays_ms: config.llm.retry_delays_ms } : {}),
     ...(config.llm?.retry_max_attempts !== undefined ? { retry_max_attempts: config.llm.retry_max_attempts } : {}),
   };
@@ -2792,7 +2907,7 @@ export async function runResearchOrchestrator(
       runSsh(
         computeCfg.ssh_host,
         [
-          `rm -rf -- ${shQuote(researchWorktree)} ${shQuote(researchHistoryDir)}`,
+          `rm -rf -- ${shQuote(researchWorktree)} ${shQuote(researchDesk)} ${shQuote(researchScratch)} ${shQuote(researchHistoryDir)}`,
           `mkdir -p -- ${shQuote(dirname(researchWorktree))} ${shQuote(researchDesk)} ${shQuote(researchScratch)} ${shQuote(researchHistoryDir)}`,
           `cp -a -- ${shQuote(`${labRoot}/w0_base`)} ${shQuote(researchWorktree)}`,
           `if [ -d ${shQuote(sharedPublicHistoryDir)} ]; then cp -a -- ${shQuote(`${sharedPublicHistoryDir}/.`)} ${shQuote(researchHistoryDir)}; fi`,
@@ -2800,9 +2915,9 @@ export async function runResearchOrchestrator(
       );
     }
   } else {
-    mkdirSync(researchDesk, { recursive: true });
-    mkdirSync(researchScratch, { recursive: true });
     if (doResume) {
+      mkdirSync(researchDesk, { recursive: true });
+      mkdirSync(researchScratch, { recursive: true });
       if (!existsSync(researchWorktree)) {
         copyDirCleanLocal(`${labRoot}/w0_base`, researchWorktree);
       }
@@ -2817,6 +2932,10 @@ export async function runResearchOrchestrator(
         spawnSync('cp', ['-Rn', '--', `${sharedPublicHistoryDir}/.`, researchHistoryDir], { encoding: 'utf8' });
       }
     } else {
+      rmSync(researchDesk, { recursive: true, force: true });
+      rmSync(researchScratch, { recursive: true, force: true });
+      mkdirSync(researchDesk, { recursive: true });
+      mkdirSync(researchScratch, { recursive: true });
       copyDirCleanLocal(`${labRoot}/w0_base`, researchWorktree);
       if (existsSync(sharedPublicHistoryDir)) {
         copyDirCleanLocal(sharedPublicHistoryDir, researchHistoryDir);
@@ -2895,6 +3014,7 @@ export async function runResearchOrchestrator(
     devIds,
     corpusPanoramaLine: corpusSummaries.panoramaLine,
     corpusIndexLine: corpusSummaries.indexLine,
+    devFailurePanoramaLine: corpusSummaries.devFailurePanoramaLine,
     sourceLine,
     researchBudget,
     openResearchGoal: config.open_research_goal || '',

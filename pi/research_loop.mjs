@@ -39,10 +39,30 @@ import {
   DEFAULT_EVAL_CONSECUTIVE_OUTAGE_THRESHOLD,
   formatEvalAttemptId,
   isEvalOutageAbortError,
+  isGatekeeperBudgetError,
+  isGatekeeperInfraError,
+  isGatekeeperOutageError,
   isTransientLlmOutageError,
   resolveResearchLlmRetryPolicy,
 } from './research_retry_policy.mjs';
 import { DEFAULT_SOLVE_VISUAL_CHECK_POLICY, normalizeSolveVisualCheckPolicy } from './research_solve_visual_check.mjs';
+import {
+  GATEKEEPER_CHECKLIST_GATES,
+  GATEKEEPER_OUTAGE_ABORT_SCHEMA,
+  GATEKEEPER_VERDICT_SCHEMA,
+  evaluateProbeCoverageGaps,
+  extractGatekeeperCost,
+  normalizeGatekeeperPolicy,
+  runResearchGatekeeper,
+} from './research_gatekeeper.mjs';
+import { localModelRuntime } from './model_runtime.mjs';
+import {
+  assertModelCapabilities,
+  assertProviderAuthConfigured,
+  normalizeProvider,
+  parseOptionalNonNegNumber,
+  sanitizeCredentialPathForProvider,
+} from './provider_auth.mjs';
 
 function canonicalSha256(obj) {
   const sortObj = v => {
@@ -104,6 +124,8 @@ function defaultLedger() {
     schema: 'trajectory.research_loop_ledger.v1',
     total_tokens: 0,
     usage_complete: true,
+    total_provider_cost_usd: 0,
+    provider_cost_complete: true,
     incomplete_task_ids: [],
     model_calls: 0,
     controlled_candidates: 0,
@@ -111,6 +133,7 @@ function defaultLedger() {
     wall_s: 0,
     research_runs: 0,
     eval_runs: 0,
+    gatekeeper_runs: 0,
     settled_task_ids: {},
   };
 }
@@ -121,7 +144,10 @@ function defaultLoopState() {
     consumed_event_ids: [],
     active_research_session_id: null,
     research_run_seq: 0,
+    session_epoch: 0,
     consecutive_gate_rejections: 0,
+    consecutive_gatekeeper_rejections: 0,
+    pending_gatekeeper: null,
     aborted_outage_eval_ids: {},
     in_flight: null,
     last_status: 'init',
@@ -137,6 +163,85 @@ function normalizeMaxConsecutiveGateRetries(raw) {
   return raw;
 }
 
+function defaultGatekeeperVerdictPath(labRoot, snapshotId) {
+  const safeSid = String(snapshotId || 'snap').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[_.-]+|[_.-]+$/g, '') || 'snap';
+  return `${String(labRoot).replace(/\/+$/, '')}/loop/gatekeeper/${safeSid}/GATEKEEPER_VERDICT.json`;
+}
+
+function defaultGatekeeperAbortPath(labRoot, snapshotId, attemptSeq = 1) {
+  const safeSid = String(snapshotId || 'snap').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[_.-]+|[_.-]+$/g, '') || 'snap';
+  const seq = Number.isInteger(Number(attemptSeq)) && Number(attemptSeq) >= 1 ? Number(attemptSeq) : 1;
+  return `${String(labRoot).replace(/\/+$/, '')}/loop/gatekeeper/${safeSid}/GATEKEEPER_OUTAGE_ABORT_a${seq}.json`;
+}
+
+const EVAL_HARD_RESET_VERDICTS = new Set([
+  'REGRESSION_REJECTED',
+  'GATE_REJECTED',
+  'INVALID_PAIRING',
+  'NO_DELIVERABLE',
+]);
+
+function hasEstimatedEfficiencyGain(eff) {
+  if (!eff || typeof eff !== 'object' || String(eff.status || '').trim().toLowerCase() !== 'estimated') {
+    return false;
+  }
+  const rows = Array.isArray(eff.cases) ? eff.cases : [];
+  if (rows.length === 0) return false;
+  for (const field of ['model_calls_delta', 'wall_delta_s', 'total_tokens_delta']) {
+    const vals = rows
+      .map(r => r?.[field])
+      .filter(v => typeof v === 'number' && Number.isFinite(v));
+    if (vals.length > 0) {
+      const meanDelta = vals.reduce((a, b) => a + b, 0) / vals.length;
+      if (meanDelta < 0) return true;
+    }
+  }
+  return false;
+}
+
+function isEvalNoGainReport(pairRep) {
+  if (!pairRep || typeof pairRep !== 'object') return false;
+  const v = String(pairRep.verdict || '').trim().toUpperCase();
+  if (Array.isArray(pairRep.regressions) && pairRep.regressions.length > 0) return true;
+  if (EVAL_HARD_RESET_VERDICTS.has(v)) return true;
+  if (v === 'COLLECT_MORE') {
+    const pending = Array.isArray(pairRep.pending_cases) ? pairRep.pending_cases.length : 0;
+    const onlyB = Array.isArray(pairRep.transitions?.only_B_passed) ? pairRep.transitions.only_B_passed.length : 0;
+    // Reset only when evidence is complete (0 pending) with ZERO pass gain and ZERO estimated efficiency gain!
+    if (pending === 0 && onlyB === 0 && !hasEstimatedEfficiencyGain(pairRep.efficiency_comparison)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function maybeResetWorkspaceOnEvalNoGain({
+  computeCfg,
+  labRoot,
+  evalId,
+  snapshotId,
+  pairRep,
+  loopState,
+  gkPolicy,
+}) {
+  if (!gkPolicy?.enabled || !gkPolicy?.reset_on_eval_no_gain) return false;
+  if (!isEvalNoGainReport(pairRep)) return false;
+  const repVerdict = String(pairRep?.verdict || 'NO_GAIN').trim().toUpperCase();
+  const nextEpoch = Math.max(0, Number(loopState.session_epoch || 0)) + 1;
+  loopState.session_epoch = nextEpoch;
+  loopState.consecutive_gatekeeper_rejections = 0;
+  loopState.active_research_session_id = null;
+  runComputeCli(computeCfg, [
+    'loop-reset-workspace',
+    '--root', labRoot,
+    '--session-epoch', String(nextEpoch),
+    '--reason', `eval_no_gain_${repVerdict.toLowerCase()}`,
+    '--summary', `Eval ${evalId} on ${snapshotId} returned ${repVerdict} (regressions=${pairRep?.regressions?.length || 0}).`,
+    '--snapshot-id', String(snapshotId || ''),
+  ]);
+  return true;
+}
+
 function settleResearchSnapshotGateOutcome({
   computeCfg,
   labRoot,
@@ -148,12 +253,39 @@ function settleResearchSnapshotGateOutcome({
   loopState,
   maxGateRetries = 1,
   checkExistingRegistry = false,
+  gatekeeperEnabled = false,
 }) {
   if (executedModelCalls <= 0 || !snap || typeof snap !== 'object') {
-    return { registeredSnapshotId: null, gateFeedbackEmitted: false };
+    return { registeredSnapshotId: null, gateFeedbackEmitted: false, pendingGatekeeperSnapshotId: null };
   }
   if (snap.gate_passed && snap.freeze_wave_dir && snap.has_method_deliverable) {
     const sid = formatSnapshotId(sessionId, snap.freeze_wave_tag || `w${runSeq || 1}`);
+    if (gatekeeperEnabled) {
+      let alreadyRegistered = false;
+      if (checkExistingRegistry) {
+        const curNow = runComputeCli(computeCfg, ['loop-cursor', '--root', labRoot]);
+        if (curNow?.snapshot_registry?.[sid]) alreadyRegistered = true;
+      }
+      loopState.consecutive_gate_rejections = 0;
+      if (!alreadyRegistered) {
+        loopState.pending_gatekeeper = {
+          snapshot_id: sid,
+          freeze_dir: String(snap.freeze_wave_dir),
+          verdict_path: defaultGatekeeperVerdictPath(labRoot, sid),
+          w0_tree_sha256: String(snap.w0_tree_sha256 || ''),
+          w1_tree_sha256: String(snap.w1_tree_sha256 || ''),
+          a1_tree_sha256: String(snap.a1_tree_sha256 || ''),
+          summary: String(summary || ''),
+          session_id: String(sessionId || ''),
+          run_seq: Number(runSeq || 1),
+        };
+      }
+      return {
+        registeredSnapshotId: alreadyRegistered ? sid : null,
+        gateFeedbackEmitted: false,
+        pendingGatekeeperSnapshotId: alreadyRegistered ? null : sid,
+      };
+    }
     let shouldRegister = true;
     if (checkExistingRegistry) {
       const curNow = runComputeCli(computeCfg, ['loop-cursor', '--root', labRoot]);
@@ -169,7 +301,7 @@ function settleResearchSnapshotGateOutcome({
       ]);
     }
     loopState.consecutive_gate_rejections = 0;
-    return { registeredSnapshotId: sid, gateFeedbackEmitted: false };
+    return { registeredSnapshotId: sid, gateFeedbackEmitted: false, pendingGatekeeperSnapshotId: null };
   }
   const viols = Array.isArray(snap.gate_violations) ? snap.gate_violations.filter(v => String(v || '').trim()) : [];
   if (snap.gate_passed === false && snap.freeze_wave_dir && viols.length > 0) {
@@ -183,12 +315,77 @@ function settleResearchSnapshotGateOutcome({
         '--freeze-dir', String(snap.freeze_wave_dir),
       ]);
       loopState.consecutive_gate_rejections = priorRejects + 1;
-      return { registeredSnapshotId: null, gateFeedbackEmitted: true };
+      return { registeredSnapshotId: null, gateFeedbackEmitted: true, pendingGatekeeperSnapshotId: null };
     }
-    return { registeredSnapshotId: null, gateFeedbackEmitted: false };
+    return { registeredSnapshotId: null, gateFeedbackEmitted: false, pendingGatekeeperSnapshotId: null };
   }
   loopState.consecutive_gate_rejections = 0;
-  return { registeredSnapshotId: null, gateFeedbackEmitted: false };
+  return { registeredSnapshotId: null, gateFeedbackEmitted: false, pendingGatekeeperSnapshotId: null };
+}
+
+function applyGatekeeperVerdict({
+  computeCfg,
+  labRoot,
+  snapshotId,
+  freezeDir,
+  verdictPath,
+  verdictDoc,
+  summary = '',
+  loopState,
+  gkPolicy,
+  checkExistingRegistry = false,
+}) {
+  const verdict = String(verdictDoc?.verdict || 'REJECT').trim().toUpperCase();
+  if (verdict === 'APPROVE') {
+    let shouldRegister = true;
+    if (checkExistingRegistry) {
+      const curNow = runComputeCli(computeCfg, ['loop-cursor', '--root', labRoot]);
+      if (curNow?.snapshot_registry?.[snapshotId]) shouldRegister = false;
+    }
+    if (shouldRegister) {
+      runComputeCli(computeCfg, [
+        'loop-register-snapshot',
+        '--root', labRoot,
+        '--snapshot-id', String(snapshotId),
+        '--freeze-dir', String(freezeDir),
+        '--summary', String(summary || verdictDoc?.summary || ''),
+      ]);
+    }
+    loopState.consecutive_gatekeeper_rejections = 0;
+    return { action: 'approved', registered_snapshot_id: String(snapshotId), workspace_reset: false };
+  }
+
+  const nextRej = Math.max(0, Number(loopState.consecutive_gatekeeper_rejections || 0)) + 1;
+  if (nextRej <= Number(gkPolicy.max_reworks ?? 1)) {
+    loopState.consecutive_gatekeeper_rejections = nextRej;
+    runComputeCli(computeCfg, [
+      'loop-gatekeeper-feedback',
+      '--root', labRoot,
+      '--snapshot-id', String(snapshotId),
+      '--verdict-path', String(verdictPath),
+    ]);
+    return { action: 'rework_feedback', registered_snapshot_id: null, workspace_reset: false };
+  }
+
+  const nextEpoch = Math.max(0, Number(loopState.session_epoch || 0)) + 1;
+  loopState.session_epoch = nextEpoch;
+  loopState.consecutive_gatekeeper_rejections = 0;
+  loopState.active_research_session_id = null;
+  runComputeCli(computeCfg, [
+    'loop-reset-workspace',
+    '--root', labRoot,
+    '--session-epoch', String(nextEpoch),
+    '--reason', 'gatekeeper_reworks_exhausted',
+    '--summary', String(verdictDoc?.summary || summary || ''),
+    '--snapshot-id', String(snapshotId),
+    '--verdict-path', String(verdictPath),
+  ]);
+  return {
+    action: 'workspace_reset',
+    registered_snapshot_id: null,
+    workspace_reset: true,
+    session_epoch: nextEpoch,
+  };
 }
 
 function recordAbortedOutageEval(loopState, pairKey, evalId) {
@@ -197,6 +394,9 @@ function recordAbortedOutageEval(loopState, pairKey, evalId) {
   if (!pk || !eid) return;
   if (!loopState.aborted_outage_eval_ids || typeof loopState.aborted_outage_eval_ids !== 'object') {
     loopState.aborted_outage_eval_ids = {};
+  }
+  if (!loopState.gatekeeper_outage_attempts || typeof loopState.gatekeeper_outage_attempts !== 'object') {
+    loopState.gatekeeper_outage_attempts = {};
   }
   const existing = Array.isArray(loopState.aborted_outage_eval_ids[pk])
     ? loopState.aborted_outage_eval_ids[pk].map(String)
@@ -211,6 +411,8 @@ export function sumEvalSummaryCost(evalSummary) {
   const out = {
     total_tokens: 0,
     usage_complete: true,
+    provider_cost_usd: 0,
+    provider_cost_complete: true,
     model_calls: 0,
     controlled_candidates: 0,
     controlled_steps: 0,
@@ -292,6 +494,13 @@ export function sumEvalSummaryCost(evalSummary) {
     } else {
       out.total_tokens += Number(c.total_tokens);
     }
+    if (c.provider_cost_complete === false) {
+      out.provider_cost_complete = false;
+    }
+    const cellCost = parseOptionalNonNegNumber(c.provider_cost_usd) ?? parseOptionalNonNegNumber(c.observed_provider_cost_usd);
+    if (cellCost !== null && cellCost > 0) {
+      out.provider_cost_usd += cellCost;
+    }
     out.model_calls += Number(c.model_calls || 0);
     out.controlled_candidates += Number(c.controlled_candidates || 0);
     out.controlled_steps += Number(c.controlled_steps || 0);
@@ -344,8 +553,16 @@ export function sumEvalSummaryCost(evalSummary) {
       if (Number.isFinite(Number(vc.latency_ms)) && Number(vc.latency_ms) > 0) {
         out.visual_wall_s += Number(vc.latency_ms) / 1000;
       }
+      if (vc.provider_cost_complete === false) {
+        out.provider_cost_complete = false;
+      }
+      const visUsd = parseOptionalNonNegNumber(vc.provider_cost_usd) ?? parseOptionalNonNegNumber(vc.observed_provider_cost_usd);
+      if (visUsd !== null && visUsd > 0) {
+        out.provider_cost_usd += visUsd;
+      }
     }
   }
+  out.provider_cost_usd = Number(out.provider_cost_usd.toFixed(8));
   out.solve_wall_s = Number(out.solve_wall_s.toFixed(4));
   out.judge_wall_s = Number(out.judge_wall_s.toFixed(4));
   out.visual_wall_s = Number(out.visual_wall_s.toFixed(4));
@@ -357,9 +574,13 @@ function extractResearchCostDelta(pilotSummary, prevCost = null) {
   const wc = pilotSummary?.research_wave_cost;
   if (wc && typeof wc === 'object') {
     const complete = wc.usage_complete !== false && wc.total_tokens !== null && wc.total_tokens !== undefined && Number.isFinite(Number(wc.total_tokens));
+    const costComplete = wc.provider_cost_complete !== false;
+    const usd = parseOptionalNonNegNumber(wc.provider_cost_usd) ?? parseOptionalNonNegNumber(wc.observed_provider_cost_usd) ?? 0;
     return {
       total_tokens: complete ? Number(wc.total_tokens) : 0,
       usage_complete: complete,
+      provider_cost_usd: Number(usd.toFixed(8)),
+      provider_cost_complete: costComplete,
       model_calls: Math.max(0, Number(wc.model_calls || 0)),
       controlled_candidates: Math.max(0, Number(wc.controlled_candidates || 0)),
       controlled_steps: Math.max(0, Number(wc.controlled_steps || 0)),
@@ -369,10 +590,15 @@ function extractResearchCostDelta(pilotSummary, prevCost = null) {
   const rc = pilotSummary?.research_cost || {};
   const pc = prevCost && typeof prevCost === 'object' ? prevCost : {};
   const complete = rc.usage_complete !== false && rc.total_tokens !== null && rc.total_tokens !== undefined && Number.isFinite(Number(rc.total_tokens));
+  const costComplete = rc.provider_cost_complete !== false;
   const prevTok = Number.isFinite(Number(pc.total_tokens)) ? Number(pc.total_tokens) : 0;
+  const curUsd = parseOptionalNonNegNumber(rc.provider_cost_usd) ?? parseOptionalNonNegNumber(rc.observed_provider_cost_usd) ?? 0;
+  const prevUsd = parseOptionalNonNegNumber(pc.provider_cost_usd) ?? parseOptionalNonNegNumber(pc.observed_provider_cost_usd) ?? 0;
   return {
     total_tokens: complete ? Math.max(0, Number(rc.total_tokens) - prevTok) : 0,
     usage_complete: complete,
+    provider_cost_usd: Number(Math.max(0, curUsd - prevUsd).toFixed(8)),
+    provider_cost_complete: costComplete,
     model_calls: Math.max(0, Number(rc.model_calls || 0) - Number(pc.model_calls || 0)),
     controlled_candidates: Math.max(0, Number(rc.controlled_candidates || 0) - Number(pc.controlled_candidates || 0)),
     controlled_steps: Math.max(0, Number(rc.controlled_steps || 0) - Number(pc.controlled_steps || 0)),
@@ -392,6 +618,15 @@ function settleLedgerOnce(ledger, taskId, kind, costDelta) {
       ledger.incomplete_task_ids.push(taskId);
     }
   }
+  if (costDelta.provider_cost_complete === false) {
+    ledger.provider_cost_complete = false;
+  }
+  const deltaUsd = parseOptionalNonNegNumber(costDelta.provider_cost_usd);
+  if (deltaUsd !== null && deltaUsd > 0) {
+    ledger.total_provider_cost_usd = Number(
+      (Number(ledger.total_provider_cost_usd || 0) + deltaUsd).toFixed(8),
+    );
+  }
   if (Number.isFinite(Number(costDelta.total_tokens))) {
     ledger.total_tokens += Number(costDelta.total_tokens);
   }
@@ -401,6 +636,7 @@ function settleLedgerOnce(ledger, taskId, kind, costDelta) {
   ledger.wall_s = Number((ledger.wall_s + Number(costDelta.wall_s || 0)).toFixed(4));
   if (kind === 'research') ledger.research_runs += 1;
   if (kind === 'eval') ledger.eval_runs += 1;
+  if (kind === 'gatekeeper') ledger.gatekeeper_runs = Number(ledger.gatekeeper_runs || 0) + 1;
   ledger.settled_task_ids[taskId] = {
     kind,
     settled_at: new Date().toISOString(),
@@ -412,6 +648,7 @@ function settleLedgerOnce(ledger, taskId, kind, costDelta) {
 const TOTAL_BUDGET_FIELDS = [
   'deadline_unix_s',
   'max_total_tokens',
+  'max_provider_cost_usd',
   'max_model_calls',
   'max_controlled_candidates',
   'max_controlled_steps',
@@ -441,6 +678,14 @@ export function checkGlobalResourceBudget(ledger, limits = {}) {
   }
   if (lim.max_total_tokens !== undefined && ledger.total_tokens >= lim.max_total_tokens) {
     return 'total_tokens_budget_exhausted';
+  }
+  if (lim.max_provider_cost_usd !== undefined) {
+    if (ledger.provider_cost_complete === false) {
+      return 'provider_cost_incomplete_under_cap';
+    }
+    if (Number(ledger.total_provider_cost_usd || 0) >= lim.max_provider_cost_usd) {
+      return 'total_provider_cost_budget_exhausted';
+    }
   }
   if (lim.max_model_calls !== undefined && ledger.model_calls >= lim.max_model_calls) {
     return 'total_model_calls_budget_exhausted';
@@ -544,6 +789,7 @@ function computePairKey({
   llmConfig = null,
   protocolDigest = '',
   solveVisualCheck = null,
+  earlyStopOnRegression = false,
 }) {
   return computeNormalizedPlanDigest({
     snapshotId,
@@ -556,6 +802,7 @@ function computePairKey({
     llmConfig,
     protocolDigest,
     solveVisualCheck,
+    earlyStopOnRegression,
   });
 }
 
@@ -605,15 +852,19 @@ function resolveSnapshotResearchCost(ledger, snapshotId) {
   const settled = ledger?.settled_task_ids && typeof ledger.settled_task_ids === 'object'
     ? Object.values(ledger.settled_task_ids)
     : [];
-  const researchEntries = settled.filter(e => e && e.kind === 'research');
+  const researchEntries = settled.filter(
+    e => e && (e.kind === 'research' || e.kind === 'gatekeeper' || e.kind === 'gatekeeper_aborted_outage'),
+  );
   if (researchEntries.length === 0) return null;
   const matched = researchEntries.filter(e => e.snapshot_id && String(e.snapshot_id) === String(snapshotId));
   // P1-5: NEVER double-count research entries attributed to a DIFFERENT snapshot_id!
-  const unattributed = matched.length === 0 ? researchEntries.filter(e => !e.snapshot_id) : [];
+  const unattributed = matched.length === 0 ? researchEntries.filter(e => e.kind === 'research' && !e.snapshot_id) : [];
   const target = matched.length > 0 ? matched : unattributed;
   if (target.length === 0) return null;
   let totalTokens = 0;
   let usageComplete = true;
+  let totalProviderCostUsd = 0;
+  let providerCostComplete = true;
   let modelCalls = 0;
   let wallS = 0;
   let cands = 0;
@@ -623,6 +874,13 @@ function resolveSnapshotResearchCost(ledger, snapshotId) {
       usageComplete = false;
     } else {
       totalTokens += Number(e.total_tokens);
+    }
+    if (e.provider_cost_complete === false) {
+      providerCostComplete = false;
+    }
+    const eUsd = parseOptionalNonNegNumber(e.provider_cost_usd) ?? parseOptionalNonNegNumber(e.observed_provider_cost_usd);
+    if (eUsd !== null && eUsd > 0) {
+      totalProviderCostUsd += eUsd;
     }
     modelCalls += Number(e.model_calls || 0);
     wallS += Number(e.wall_s || 0);
@@ -635,6 +893,9 @@ function resolveSnapshotResearchCost(ledger, snapshotId) {
     research_runs_included: target.length,
     total_tokens: usageComplete ? totalTokens : null,
     usage_complete: usageComplete,
+    provider_cost_usd: providerCostComplete ? Number(totalProviderCostUsd.toFixed(8)) : null,
+    observed_provider_cost_usd: Number(totalProviderCostUsd.toFixed(8)),
+    provider_cost_complete: providerCostComplete,
     model_calls: modelCalls,
     wall_s: Number(wallS.toFixed(4)),
     controlled_candidates: cands,
@@ -649,6 +910,8 @@ export async function stepResearchLoopOnce(
     llmFn = null,
     evalLlmFn = null,
     visualLlmFn = null,
+    gatekeeperLlmFn = null,
+    sleepFn = null,
     sourceFn = null,
     crashHook = null,
   } = {},
@@ -674,8 +937,12 @@ export async function stepResearchLoopOnce(
 
   const loopState = { ...defaultLoopState(), ...readJsonOr(statePath, {}) };
   const maxGateRetries = normalizeMaxConsecutiveGateRetries(config.max_consecutive_gate_retries);
+  const gkPolicy = normalizeGatekeeperPolicy(config.gatekeeper);
   if (!loopState.aborted_outage_eval_ids || typeof loopState.aborted_outage_eval_ids !== 'object') {
     loopState.aborted_outage_eval_ids = {};
+  }
+  if (!loopState.gatekeeper_outage_attempts || typeof loopState.gatekeeper_outage_attempts !== 'object') {
+    loopState.gatekeeper_outage_attempts = {};
   }
   const ledger = { ...defaultLedger(), ...readJsonOr(ledgerPath, {}) };
   if (!ledger.settled_task_ids || typeof ledger.settled_task_ids !== 'object') {
@@ -718,12 +985,28 @@ export async function stepResearchLoopOnce(
           emit: true,
         });
         settleLedgerOnce(ledger, inf.task_id, 'eval', sumEvalSummaryCost(evalSum));
+        const recReset = maybeResetWorkspaceOnEvalNoGain({
+          computeCfg,
+          labRoot,
+          evalId: String(inf.eval_id),
+          snapshotId: String(inf.snapshot_id),
+          pairRep,
+          loopState,
+          gkPolicy,
+        });
         loopState.in_flight = null;
-        loopState.last_status = 'reconciled_eval';
+        loopState.last_status = recReset ? 'reconciled_eval_reset_workspace' : 'reconciled_eval';
         loopState.last_updated_at = new Date().toISOString();
         writeJsonAtomic(ledgerPath, ledger);
         writeJsonAtomic(statePath, loopState);
-        return { status: 'reconciled', reconciled_task: inf.task_id, dispatched: null, ledger, loop_state: loopState };
+        return {
+          status: 'reconciled',
+          reconciled_task: inf.task_id,
+          dispatched: null,
+          workspace_reset: recReset,
+          ledger,
+          loop_state: loopState,
+        };
       }
       const abortPath = `${inf.eval_root}/EVAL_OUTAGE_ABORT.json`;
       const abortDoc = remoteOrLocalReadJson(computeCfg, abortPath);
@@ -781,7 +1064,11 @@ export async function stepResearchLoopOnce(
       ) {
         const deltaCost = extractResearchCostDelta(resSum, inf.prev_session_cost || null);
         const snap = resSum.freeze_snapshot;
-        const { registeredSnapshotId: regSid, gateFeedbackEmitted: recGateFb } = settleResearchSnapshotGateOutcome({
+        const {
+          registeredSnapshotId: regSid,
+          gateFeedbackEmitted: recGateFb,
+          pendingGatekeeperSnapshotId: recPendingGkSid,
+        } = settleResearchSnapshotGateOutcome({
           computeCfg,
           labRoot,
           sessionId: inf.session_id,
@@ -792,14 +1079,16 @@ export async function stepResearchLoopOnce(
           loopState,
           maxGateRetries,
           checkExistingRegistry: true,
+          gatekeeperEnabled: gkPolicy.enabled,
         });
         const didWorkRec = Number(deltaCost.model_calls || 0) > 0
           || Number(deltaCost.total_tokens || 0) > 0
           || Number(deltaCost.controlled_steps || 0) > 0;
+        const attrRecSid = regSid || recPendingGkSid;
         if (didWorkRec) {
           settleLedgerOnce(ledger, inf.task_id, 'research', {
             ...deltaCost,
-            ...(regSid ? { snapshot_id: regSid } : {}),
+            ...(attrRecSid ? { snapshot_id: attrRecSid } : {}),
           });
         }
         if (Number(deltaCost.model_calls || 0) > 0) {
@@ -819,10 +1108,130 @@ export async function stepResearchLoopOnce(
           reconciled_task: inf.task_id,
           dispatched: null,
           registered_snapshot_id: regSid,
+          pending_gatekeeper_snapshot_id: recPendingGkSid,
           gate_feedback_emitted: recGateFb,
           ledger,
           loop_state: loopState,
         };
+      }
+    } else if (inf.kind === 'gatekeeper' && inf.verdict_path) {
+      const vdoc = remoteOrLocalReadJson(computeCfg, inf.verdict_path);
+      const vCustomOk = vdoc?.custom_probe_result?.ok;
+      const vProbe = vdoc?.probe_result;
+      const vCoverageGaps = evaluateProbeCoverageGaps(
+        {
+          probe_mode: vdoc?.probe_mode,
+          a1_py_files: vdoc?.inspect_summary?.a1_py_files || [],
+          delivered_workbench_files: vdoc?.inspect_summary?.delivered_workbench_files || [],
+        },
+        vProbe,
+      );
+      const probeIntegrityOk = (
+        String(vdoc?.probe_mode || '') === 'N/A_NON_CODE'
+        || (
+          vProbe?.probe_executed === true
+          && vProbe?.ok === true
+          && vProbe?.se2_equivariant !== false
+          && vProbe?.hetero_hand_passed !== false
+          && vProbe?.opening_hinge_asymmetry !== true
+          && vCustomOk !== false
+          && !vCoverageGaps.includes('builtin_probe_skipped_on_primary_result')
+          && (vCoverageGaps.length === 0 || vCustomOk === true)
+        )
+      );
+      const approveIntegrityOk = (
+        String(vdoc?.verdict || '').toUpperCase() !== 'APPROVE'
+        || (
+          Array.isArray(vdoc?.deterministic_hard_blocks)
+          && vdoc.deterministic_hard_blocks.length === 0
+          && GATEKEEPER_CHECKLIST_GATES.every(g => vdoc?.checklist?.[g]?.status === 'PASS')
+          && probeIntegrityOk
+        )
+      );
+      const validVerdict = Boolean(
+        vdoc
+        && vdoc.schema === GATEKEEPER_VERDICT_SCHEMA
+        && (!inf.task_id || String(vdoc.task_id || '') === String(inf.task_id))
+        && String(vdoc.snapshot_id || '') === String(inf.snapshot_id || '')
+        && String(vdoc.freeze_dir || '') === String(inf.freeze_dir || '')
+        && (!inf.w0_tree_sha256 || String(vdoc.w0_tree_sha256 || '') === String(inf.w0_tree_sha256))
+        && (!inf.w1_tree_sha256 || String(vdoc.w1_tree_sha256 || '') === String(inf.w1_tree_sha256))
+        && (!inf.a1_tree_sha256 || String(vdoc.a1_tree_sha256 || '') === String(inf.a1_tree_sha256))
+        && approveIntegrityOk,
+      );
+      if (validVerdict) {
+        settleLedgerOnce(ledger, inf.task_id, 'gatekeeper', extractGatekeeperCost(vdoc));
+        const gkOutcome = applyGatekeeperVerdict({
+          computeCfg,
+          labRoot,
+          snapshotId: inf.snapshot_id,
+          freezeDir: inf.freeze_dir,
+          verdictPath: inf.verdict_path,
+          verdictDoc: vdoc,
+          summary: String(inf.summary || ''),
+          loopState,
+          gkPolicy,
+          checkExistingRegistry: true,
+        });
+        loopState.in_flight = null;
+        loopState.pending_gatekeeper = null;
+        loopState.last_status = 'reconciled_gatekeeper';
+        loopState.last_updated_at = new Date().toISOString();
+        writeJsonAtomic(ledgerPath, ledger);
+        writeJsonAtomic(statePath, loopState);
+        return {
+          status: 'reconciled',
+          reconciled_task: inf.task_id,
+          dispatched: null,
+          gatekeeper_verdict: vdoc.verdict,
+          gatekeeper_outcome: gkOutcome,
+          registered_snapshot_id: gkOutcome.registered_snapshot_id,
+          ledger,
+          loop_state: loopState,
+        };
+      }
+      if (inf.abort_path) {
+        const adoc = remoteOrLocalReadJson(computeCfg, inf.abort_path);
+        const expAttemptSeq = Number(inf.outage_attempt_seq || 0);
+        const validAbort = Boolean(
+          adoc
+          && adoc.schema === GATEKEEPER_OUTAGE_ABORT_SCHEMA
+          && (!inf.task_id || String(adoc.task_id || '') === String(inf.task_id))
+          && String(adoc.snapshot_id || '') === String(inf.snapshot_id || '')
+          && String(adoc.freeze_dir || '') === String(inf.freeze_dir || '')
+          && Number.isInteger(expAttemptSeq) && expAttemptSeq >= 1
+          && Number(adoc.outage_attempt_seq) === expAttemptSeq
+          && (adoc.kind === 'transient_outage' || adoc.kind === 'infra_error')
+          && adoc.cost && typeof adoc.cost === 'object' && !Array.isArray(adoc.cost),
+        );
+        if (validAbort) {
+          const sidRec = String(inf.snapshot_id || '');
+          const seqRec = expAttemptSeq;
+          settleLedgerOnce(
+            ledger,
+            `${inf.task_id}__outage_${seqRec}`,
+            'gatekeeper_aborted_outage',
+            extractGatekeeperCost(adoc),
+          );
+          loopState.gatekeeper_outage_attempts[sidRec] = Math.max(
+            Number(loopState.gatekeeper_outage_attempts?.[sidRec] || 0),
+            seqRec,
+          );
+          loopState.in_flight = null;
+          const isTransientAbort = adoc.kind === 'transient_outage';
+          loopState.last_status = isTransientAbort ? 'paused_infra_outage' : 'paused_infra_error';
+          loopState.last_updated_at = new Date().toISOString();
+          writeJsonAtomic(ledgerPath, ledger);
+          writeJsonAtomic(statePath, loopState);
+          return {
+            status: loopState.last_status,
+            reconciled_task: inf.task_id,
+            reason: String(adoc.reason || loopState.last_status),
+            dispatched: null,
+            ledger,
+            loop_state: loopState,
+          };
+        }
       }
     }
     // Ambiguous in-flight without verifiable receipt -> pause cleanly, NEVER double-bill!
@@ -843,6 +1252,27 @@ export async function stepResearchLoopOnce(
   const isBlindValScope = rawLoopScope === 'blind_val_loop';
   const evalScope = validatePairReportScope(rawLoopScope, { allowedRoles: isBlindValScope ? ['blind_val'] : ['dev'] });
   resolveResearchLlmRetryPolicy(config.llm);
+  if (!isOffline && !llmFn && !evalLlmFn && !gatekeeperLlmFn && config.llm && typeof config.llm === 'object') {
+    const preProvider = normalizeProvider(config.llm.provider, 'openai-codex');
+    const preModelId = String(config.llm.model || 'gpt-6.3-astra');
+    const preThinking = String(config.llm.thinking || 'high');
+    const deps = config.llm_deps && typeof config.llm_deps === 'object' ? config.llm_deps : {};
+    const preRt = await localModelRuntime({
+      provider: preProvider,
+      credentialPath: sanitizeCredentialPathForProvider(preProvider, deps.credentialPath ?? deps.credential_path),
+      authPath: config.llm.auth_path ?? deps.authPath ?? deps.auth_path,
+      modelsPath: config.llm.models_path ?? deps.modelsPath ?? deps.models_path,
+      requiredModelId: preModelId,
+      baseUrl: config.llm.base_url ?? deps.baseUrl ?? deps.base_url ?? null,
+      api: config.llm.api ?? deps.api ?? null,
+    });
+    const preModel = preRt.getModel(preProvider, preModelId);
+    if (!preModel) {
+      throw new Error(`Research loop LLM preflight failed: model unavailable ${preProvider}/${preModelId}`);
+    }
+    assertModelCapabilities(preModel, { thinking: preThinking, requireImage: true });
+    assertProviderAuthConfigured(preRt, preProvider);
+  }
 
   // 3) Sync new Pass 2 observations (idempotent: duplicate identical observations never re-emit!)
   const runDirs = Array.isArray(config.pass2_run_dirs) ? config.pass2_run_dirs : [];
@@ -886,6 +1316,187 @@ export async function stepResearchLoopOnce(
   const snapReg = cursor.snapshot_registry || {};
   let blockedKindReason = null;
 
+  // 5.5) Priority 0: Dispatch independent Gate-1 Red-Team Gatekeeper for any pending post-static-gate snapshot
+  if (gkPolicy.enabled && loopState.pending_gatekeeper && typeof loopState.pending_gatekeeper === 'object') {
+    const pg = loopState.pending_gatekeeper;
+    const sid = String(pg.snapshot_id || '');
+    const fdir = String(pg.freeze_dir || '');
+    const vpath = String(pg.verdict_path || defaultGatekeeperVerdictPath(labRoot, sid));
+    const taskId = `task_gatekeeper_${sid}_${canonicalSha256({ sid, fdir }).slice(0, 8)}`;
+    const gkOutageAttemptSeq = Math.max(0, Number(loopState.gatekeeper_outage_attempts?.[sid] || 0)) + 1;
+    // Per-attempt isolated abort path prevents cross-attempt stale receipt replay on crash recovery (P0-1).
+    const apath = defaultGatekeeperAbortPath(labRoot, sid, gkOutageAttemptSeq);
+
+    // Clamp Gatekeeper turns, shared retry call ceiling & wall timeout against remaining global total_budget (P1-2 & A-P0-3)
+    const limGk = validateTotalBudget(config.total_budget || {});
+    let effMaxTurns = gkPolicy.max_llm_turns;
+    let effTimeoutMs = gkPolicy.timeout_ms;
+    let remCallsCap = null;
+    let remTotalWallMs = null;
+    if (limGk.max_model_calls !== undefined) {
+      const remCalls = Math.max(0, Math.floor(limGk.max_model_calls - Number(ledger.model_calls || 0)));
+      effMaxTurns = Math.min(effMaxTurns, remCalls);
+      remCallsCap = remCalls;
+    }
+    if (limGk.max_wall_s !== undefined) {
+      const remWallMs = Math.max(0, Math.floor((limGk.max_wall_s - Number(ledger.wall_s || 0)) * 1000));
+      effTimeoutMs = Math.min(effTimeoutMs, remWallMs);
+      remTotalWallMs = remTotalWallMs === null ? remWallMs : Math.min(remTotalWallMs, remWallMs);
+    }
+    if (limGk.deadline_unix_s !== undefined) {
+      const remDeadMs = Math.max(0, Math.floor((limGk.deadline_unix_s - Date.now() / 1000) * 1000));
+      effTimeoutMs = Math.min(effTimeoutMs, remDeadMs);
+      remTotalWallMs = remTotalWallMs === null ? remDeadMs : Math.min(remTotalWallMs, remDeadMs);
+    }
+    if (effMaxTurns <= 0 || effTimeoutMs < 1000) {
+      loopState.last_status = 'budget_insufficient_for_gatekeeper';
+      loopState.last_updated_at = new Date().toISOString();
+      writeJsonAtomic(statePath, loopState);
+      return {
+        status: 'budget_exhausted',
+        reason: 'budget_insufficient_for_gatekeeper',
+        dispatched: null,
+        ledger,
+        loop_state: loopState,
+      };
+    }
+    const clampedGkPolicy = {
+      ...gkPolicy,
+      max_llm_turns: effMaxTurns,
+      timeout_ms: effTimeoutMs,
+    };
+
+    // Resolve expected frozen digests from RESEARCH_SNAPSHOT.json if not already captured on pending_gatekeeper
+    let expW0 = String(pg.w0_tree_sha256 || '');
+    let expW1 = String(pg.w1_tree_sha256 || '');
+    let expA1 = String(pg.a1_tree_sha256 || '');
+    if (!expW0 || !expW1 || !expA1) {
+      const snapDoc = remoteOrLocalReadJson(computeCfg, `${fdir}/RESEARCH_SNAPSHOT.json`);
+      if (snapDoc && typeof snapDoc === 'object') {
+        expW0 = expW0 || String(snapDoc.w0_tree_sha256 || '');
+        expW1 = expW1 || String(snapDoc.w1_tree_sha256 || '');
+        expA1 = expA1 || String(snapDoc.a1_tree_sha256 || '');
+      }
+    }
+
+    loopState.in_flight = {
+      task_id: taskId,
+      kind: 'gatekeeper',
+      snapshot_id: sid,
+      freeze_dir: fdir,
+      verdict_path: vpath,
+      abort_path: apath,
+      outage_attempt_seq: gkOutageAttemptSeq,
+      w0_tree_sha256: expW0,
+      w1_tree_sha256: expW1,
+      a1_tree_sha256: expA1,
+      summary: String(pg.summary || ''),
+      started_at: new Date().toISOString(),
+    };
+    writeJsonAtomic(statePath, loopState);
+
+    let verdictDoc;
+    try {
+      verdictDoc = await runResearchGatekeeper({
+        computeCfg,
+        labRoot,
+        snapshotId: sid,
+        freezeDir: fdir,
+        verdictPath: vpath,
+        abortPath: apath,
+        outageAttemptSeq: gkOutageAttemptSeq,
+        taskId,
+        llmConfig: config.llm || {},
+        llmDeps: config.llm_deps || {},
+        gatekeeperPolicy: clampedGkPolicy,
+        gatekeeperLlmFn,
+        offline: isOffline,
+        maxTotalModelCalls: remCallsCap,
+        totalWallMs: remTotalWallMs,
+        sleepFn,
+      });
+    } catch (gkErr) {
+      if (isGatekeeperBudgetError(gkErr)) {
+        loopState.in_flight = null;
+        loopState.last_status = String(gkErr.reason || 'budget_insufficient_for_gatekeeper_custom_probe');
+        loopState.last_updated_at = new Date().toISOString();
+        writeJsonAtomic(statePath, loopState);
+        return {
+          status: 'budget_exhausted',
+          reason: loopState.last_status,
+          dispatched: null,
+          ledger,
+          loop_state: loopState,
+        };
+      }
+      if (isGatekeeperOutageError(gkErr) || isGatekeeperInfraError(gkErr)) {
+        settleLedgerOnce(
+          ledger,
+          `${taskId}__outage_${gkOutageAttemptSeq}`,
+          'gatekeeper_aborted_outage',
+          extractGatekeeperCost({ snapshot_id: sid, cost: gkErr.cost }),
+        );
+        loopState.gatekeeper_outage_attempts[sid] = gkOutageAttemptSeq;
+        loopState.in_flight = null;
+        // CRITICAL: keep loopState.pending_gatekeeper intact, NEVER increment consecutive_gatekeeper_rejections,
+        // and NEVER reset the Research Agent workspace on an infrastructure outage or auth error!
+        const pauseStatus = isGatekeeperOutageError(gkErr) ? 'paused_infra_outage' : 'paused_infra_error';
+        loopState.last_status = pauseStatus;
+        loopState.last_updated_at = new Date().toISOString();
+        writeJsonAtomic(ledgerPath, ledger);
+        writeJsonAtomic(statePath, loopState);
+        return {
+          status: pauseStatus,
+          reason: String(gkErr.outage_reason || gkErr.infra_reason || gkErr.message || pauseStatus),
+          snapshot_id: sid,
+          dispatched: null,
+          ledger,
+          loop_state: loopState,
+        };
+      }
+      throw gkErr;
+    }
+
+    if (crashHook === 'after_gatekeeper_verdict') {
+      throw new Error(`Simulated crash at hook=after_gatekeeper_verdict for ${taskId}`);
+    }
+
+    settleLedgerOnce(ledger, taskId, 'gatekeeper', extractGatekeeperCost(verdictDoc));
+    const gkOutcome = applyGatekeeperVerdict({
+      computeCfg,
+      labRoot,
+      snapshotId: sid,
+      freezeDir: fdir,
+      verdictPath: vpath,
+      verdictDoc,
+      summary: String(pg.summary || ''),
+      loopState,
+      gkPolicy,
+      checkExistingRegistry: false,
+    });
+    loopState.in_flight = null;
+    loopState.pending_gatekeeper = null;
+    loopState.last_status = verdictDoc.verdict === 'APPROVE'
+      ? 'gatekeeper_approved'
+      : (gkOutcome.workspace_reset ? 'gatekeeper_reset_workspace' : 'gatekeeper_rejected');
+    loopState.last_updated_at = new Date().toISOString();
+    writeJsonAtomic(ledgerPath, ledger);
+    writeJsonAtomic(statePath, loopState);
+
+    return {
+      status: 'dispatched',
+      dispatched: 'gatekeeper',
+      task_id: taskId,
+      snapshot_id: sid,
+      gatekeeper_verdict: verdictDoc.verdict,
+      gatekeeper_outcome: gkOutcome,
+      registered_snapshot_id: gkOutcome.registered_snapshot_id,
+      verdict_doc: verdictDoc,
+      ledger,
+      loop_state: loopState,
+    };
+  }
+
   // 6) Priority 1: Dispatch isolated eval-snapshot for any unevaluated substantive registered offer
   if (evalCaseIds.length > 0) {
     let resolvedPreCasesCache = null;
@@ -922,6 +1533,7 @@ export async function stepResearchLoopOnce(
       const normSvcForKey = normalizeSolveVisualCheckPolicy(
         (isOffline || Boolean(config.skip_visual)) ? false : config.solve_visual_check,
       );
+      const effEarlyStop = Boolean(config.early_stop_on_regression) && evalScope === 'blind_val_loop';
       const pairKey = computePairKey({
         snapshotId: sid,
         caseSpecs: expandedSpecs,
@@ -932,6 +1544,7 @@ export async function stepResearchLoopOnce(
         llmConfig: config.llm || null,
         protocolDigest: cursor.protocol_digest || '',
         solveVisualCheck: normSvcForKey,
+        earlyStopOnRegression: effEarlyStop,
       });
       if (evaluatedPairs[pairKey]) {
         continue;
@@ -982,6 +1595,7 @@ export async function stepResearchLoopOnce(
         eval_id: evalId,
         eval_root: evalRoot,
         scope: evalScope,
+        early_stop_on_regression: effEarlyStop,
         pair_key: pairKey,
         reserved_budget: { per_arm: clampedSolveBudget, n_arms: nEvalArms },
         session_transcripts: expectedTx,
@@ -1003,6 +1617,7 @@ export async function stepResearchLoopOnce(
             pair_key: pairKey,
             eval_case_ids: evalCaseIds,
             scope: evalScope,
+            early_stop_on_regression: effEarlyStop,
             research_cost: linkedResearchCost,
             emit_feedback: !shouldDeferFeedback,
             offline: isOffline,
@@ -1047,8 +1662,17 @@ export async function stepResearchLoopOnce(
       }
 
       settleLedgerOnce(ledger, taskId, 'eval', sumEvalSummaryCost(evalOut.eval_summary));
+      const evalTriggeredReset = maybeResetWorkspaceOnEvalNoGain({
+        computeCfg,
+        labRoot,
+        evalId,
+        snapshotId: sid,
+        pairRep: evalOut?.report || {},
+        loopState,
+        gkPolicy,
+      });
       loopState.in_flight = null;
-      loopState.last_status = 'evaluated_offer';
+      loopState.last_status = evalTriggeredReset ? 'evaluated_offer_reset_workspace' : 'evaluated_offer';
       loopState.last_updated_at = new Date().toISOString();
       writeJsonAtomic(ledgerPath, ledger);
       writeJsonAtomic(statePath, loopState);
@@ -1058,6 +1682,7 @@ export async function stepResearchLoopOnce(
         task_id: taskId,
         snapshot_id: sid,
         eval_id: evalId,
+        workspace_reset: evalTriggeredReset,
         result: evalOut,
         ledger,
         loop_state: loopState,
@@ -1079,11 +1704,13 @@ export async function stepResearchLoopOnce(
     if (resKindStop) {
       blockedKindReason = blockedKindReason || resKindStop;
     } else {
-      const reqSessionId = config.session_id ? String(config.session_id) : null;
+      const curEpoch = Math.max(0, Number(loopState.session_epoch || 0));
+      const epochSuffix = curEpoch > 0 ? `_e${curEpoch}` : '';
+      const reqSessionId = config.session_id ? `${String(config.session_id)}${epochSuffix}` : null;
       const prevSessionId = loopState.active_research_session_id;
       const sessionReplaced = Boolean(reqSessionId && prevSessionId && reqSessionId !== prevSessionId);
       const nextSeq = Number(loopState.research_run_seq || 0) + 1;
-      const effSessionId = reqSessionId || prevSessionId || `research_loop_${nextSeq}`;
+      const effSessionId = reqSessionId || prevSessionId || `research_loop_${nextSeq}${epochSuffix}`;
       const shouldResume = Boolean(!sessionReplaced && prevSessionId && effSessionId === prevSessionId);
       const shouldWaveHandoff = shouldResume;
 
@@ -1208,7 +1835,11 @@ export async function stepResearchLoopOnce(
       const executedModelCalls = Number(deltaCost.model_calls || 0);
 
       const snap = resOut?.pilot_summary?.freeze_snapshot;
-      const { registeredSnapshotId: registeredSnapId, gateFeedbackEmitted } = settleResearchSnapshotGateOutcome({
+      const {
+        registeredSnapshotId: registeredSnapId,
+        gateFeedbackEmitted,
+        pendingGatekeeperSnapshotId,
+      } = settleResearchSnapshotGateOutcome({
         computeCfg,
         labRoot,
         sessionId: effSessionId,
@@ -1219,13 +1850,15 @@ export async function stepResearchLoopOnce(
         loopState,
         maxGateRetries,
         checkExistingRegistry: false,
+        gatekeeperEnabled: gkPolicy.enabled,
       });
 
       const didWork = executedModelCalls > 0 || Number(deltaCost.total_tokens || 0) > 0 || Number(deltaCost.controlled_steps || 0) > 0;
+      const attrSnapId = registeredSnapId || pendingGatekeeperSnapshotId;
       if (didWork) {
         settleLedgerOnce(ledger, taskId, 'research', {
           ...deltaCost,
-          ...(registeredSnapId ? { snapshot_id: registeredSnapId } : {}),
+          ...(attrSnapId ? { snapshot_id: attrSnapId } : {}),
         });
       }
       // P0-3: NEVER swallow pending observation/feedback events (or poison settled_task_ids) when 0 model calls executed!
@@ -1234,7 +1867,7 @@ export async function stepResearchLoopOnce(
         loopState.consumed_event_ids = [...consumed].sort();
         loopState.active_research_session_id = effSessionId;
         loopState.research_run_seq = nextSeq;
-        loopState.last_status = 'completed_research';
+        loopState.last_status = pendingGatekeeperSnapshotId ? 'completed_research_pending_gatekeeper' : 'completed_research';
       } else {
         loopState.last_status = 'research_zero_turns';
       }
@@ -1251,6 +1884,7 @@ export async function stepResearchLoopOnce(
         session_id: effSessionId,
         session_replaced: sessionReplaced,
         registered_snapshot_id: registeredSnapId,
+        pending_gatekeeper_snapshot_id: pendingGatekeeperSnapshotId,
         gate_feedback_emitted: gateFeedbackEmitted,
         consumed_event_ids: executedModelCalls > 0 ? inputIds : [],
         audit_notes_passed: auditNotes,
@@ -1299,6 +1933,7 @@ async function main() {
       'max-ticks': { type: 'string', default: '6' },
       'solve-visual-check': { type: 'boolean' },
       'solve-visual-max-checks': { type: 'string' },
+      'max-provider-cost-usd': { type: 'string' },
       offline: { type: 'boolean', default: false },
     },
     strict: true,
@@ -1306,10 +1941,18 @@ async function main() {
   });
   if (!values.config) {
     throw new Error(
-      'Usage: node pi/research_loop.mjs --config <LOOP_CONFIG.json> [--max-ticks <N>] [--solve-visual-check] [--solve-visual-max-checks <N>] [--offline]',
+      'Usage: node pi/research_loop.mjs --config <LOOP_CONFIG.json> [--max-ticks <N>] [--solve-visual-check] [--solve-visual-max-checks <N>] [--max-provider-cost-usd <USD>] [--offline]',
     );
   }
   const cfg = JSON.parse(readFileSync(resolve(String(values.config)), 'utf8'));
+  if (values['max-provider-cost-usd'] !== undefined) {
+    const rawUsd = String(values['max-provider-cost-usd']).trim();
+    const parsedUsd = Number(rawUsd);
+    if (!rawUsd || !Number.isFinite(parsedUsd) || parsedUsd < 0) {
+      throw new Error(`Invalid --max-provider-cost-usd: expected non-negative finite number, got ${JSON.stringify(values['max-provider-cost-usd'])}`);
+    }
+    cfg.total_budget = { ...(cfg.total_budget || {}), max_provider_cost_usd: parsedUsd };
+  }
   if (values['solve-visual-check'] !== undefined || values['solve-visual-max-checks'] !== undefined) {
     const basePol = normalizeSolveVisualCheckPolicy(cfg.solve_visual_check);
     const hasExplicitMax = values['solve-visual-max-checks'] !== undefined;

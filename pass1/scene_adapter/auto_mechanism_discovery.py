@@ -34,13 +34,22 @@ from scipy.optimize import minimize_scalar
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 from scipy.spatial.transform import Rotation
 
-from pass1.scene_adapter.mechanism_fit import (
+from .mechanism_fit import (
     DEFAULT_SE3_POS_SCALE_M,
     DEFAULT_SE3_ROT_SCALE_RAD,
     classify_and_fit_mechanism,
     compute_relative_trajectory,
 )
-from pass1.scene_adapter.mobility_check import audit_passive_joint_mobility
+from .mobility_check import audit_passive_joint_mobility
+from .track_observability import (
+    TrackObservabilityConfig,
+    audit_1dof_causal_excitation,
+    audit_pair_causal_observability,
+    audit_track_observability,
+    inclusive_ranges_to_mask,
+    mask_to_inclusive_ranges,
+    serialize_observability_audit,
+)
 
 AUTO_MECHANISM_REPORT_SCHEMA = "pass1.auto_mechanism_report.v1"
 ARTICULATED_MECHANISMS_SCHEMA = "pass1.articulated_mechanisms.v1"
@@ -621,8 +630,15 @@ def _worst_full_res_frame_indices(
 
 
 def _world_motion_amplitude(poses: np.ndarray) -> tuple[float, float]:
-    dpos = float(np.max(np.linalg.norm(poses[:, :3, 3] - poses[0, :3, 3], axis=1)))
-    r_rel = np.einsum("tij,jk->tik", poses[:, :3, :3], poses[0, :3, :3].T)
+    arr = np.asarray(poses, dtype=np.float64)
+    if len(arr) < 2:
+        return 0.0, 0.0
+    fin = np.all(np.isfinite(arr), axis=(1, 2))
+    if int(np.sum(fin)) < 2:
+        return 0.0, 0.0
+    arr = arr[fin]
+    dpos = float(np.max(np.linalg.norm(arr[:, :3, 3] - arr[0, :3, 3], axis=1)))
+    r_rel = np.einsum("tij,jk->tik", arr[:, :3, :3], arr[0, :3, :3].T)
     drot = float(np.max(np.linalg.norm(Rotation.from_matrix(r_rel).as_rotvec(), axis=1)))
     return dpos, drot
 
@@ -637,8 +653,15 @@ def discover_articulated_mechanisms(
     fallback_mass_kg: float | None = None,
     config: AutoMechanismDiscoveryConfig | None = None,
     sample_stride: int | None = None,
+    timestamps: np.ndarray | None = None,
+    contact: np.ndarray | None = None,
+    hand_keypoints_21: np.ndarray | None = None,
+    object_valid: np.ndarray | None = None,
+    object_order: Sequence[str] | None = None,
+    observability_audit: Mapping[str, Any] | None = None,
+    observability_config: TrackObservabilityConfig | None = None,
 ) -> dict[str, Any]:
-    """Deterministically discover 1-DoF articulated parent-child pairs with 4-gate white-box audit.
+    """Deterministically discover 1-DoF articulated parent-child pairs with white-box audit.
 
     Returns an ``AUTO_MECHANISM_REPORT.json``-compliant dictionary containing:
     - ``evaluated_pairs``: full quantitative evidence & verdict for every pair;
@@ -648,12 +671,35 @@ def discover_articulated_mechanisms(
     - ``mechanism_spec``: blind-safe ``pass1.articulated_mechanisms.v1`` contract ready for Pass-1.
     """
     cfg = config if config is not None else AutoMechanismDiscoveryConfig()
+    obs_cfg = observability_config if observability_config is not None else TrackObservabilityConfig()
     oids = sorted(str(k) for k in poses_by_obj.keys())
     if len(oids) < 2:
+        col_order_single = [str(x) for x in object_order] if object_order is not None else list(oids)
+        n_single = min(int(np.asarray(poses_by_obj[oid]).shape[0]) for oid in oids) if oids else 0
+        if observability_audit is None:
+            obs_single = audit_track_observability(
+                col_order_single,
+                {oid: np.asarray(poses_by_obj[oid], dtype=np.float64)[:n_single] for oid in col_order_single if oid in poses_by_obj},
+                object_valid=object_valid[:n_single] if object_valid is not None else None,
+                timestamps=timestamps[:n_single] if timestamps is not None else None,
+                config=obs_cfg,
+            )
+        else:
+            obs_single = observability_audit
         return {
             "schema": AUTO_MECHANISM_REPORT_SCHEMA,
             "config": cfg.to_dict(),
             "object_ids": oids,
+            "sample_stride": 1,
+            "n_frames_total": int(n_single),
+            "n_frames_sampled": int(n_single),
+            "track_observability": serialize_observability_audit(obs_single),
+            "counts": {
+                "evaluated": 0,
+                "high_conf": 0,
+                "ambiguous": 0,
+                "rejected": 0,
+            },
             "evaluated_pairs": [],
             "accepted_high_conf": [],
             "ambiguous_pairs": [],
@@ -674,6 +720,19 @@ def discover_articulated_mechanisms(
     else:
         stride = max(1, int(sample_stride))
 
+    # Preserve caller's object column order when mapping explicit contact array columns
+    col_order = [str(x) for x in object_order] if object_order is not None else list(oids)
+    if observability_audit is None:
+        obs_audit = audit_track_observability(
+            col_order,
+            {oid: full_poses[oid][:n_frames] for oid in col_order if oid in full_poses},
+            object_valid=object_valid[:n_frames] if object_valid is not None else None,
+            timestamps=timestamps[:n_frames] if timestamps is not None else None,
+            config=obs_cfg,
+        )
+    else:
+        obs_audit = observability_audit
+
     # Build deterministic sample index set that ALWAYS includes first and last frame
     sample_idx = np.arange(0, n_frames, stride, dtype=int)
     if sample_idx[-1] != n_frames - 1:
@@ -681,14 +740,37 @@ def discover_articulated_mechanisms(
 
     parsed_meshes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     mesh_geom_info: dict[str, dict[str, Any]] = {}
+    surface_samples_by_obj: dict[str, np.ndarray] = {}
     if meshes_by_obj is not None:
         for oid in oids:
             if oid in meshes_by_obj and meshes_by_obj[oid] is not None:
                 v, f = _normalize_mesh_entry(meshes_by_obj[oid])
                 parsed_meshes[oid] = (v, f)
                 mesh_geom_info[oid] = inspect_mesh_watertight_volume(v, f)
+                surface_samples_by_obj[oid] = _sample_surface_points(
+                    v, f, n_points=cfg.surface_sample_points, seed=cfg.surface_sample_seed
+                )
 
-    motion_mag = {oid: _world_motion_amplitude(full_poses[oid][sample_idx]) for oid in oids}
+    def _obs_sample_indices(obs_mask: np.ndarray) -> np.ndarray:
+        obs_all = np.flatnonzero(obs_mask)
+        if len(obs_all) == 0:
+            return np.zeros(0, dtype=int)
+        st = max(1, int(math.ceil(len(obs_all) / float(max(16, cfg.target_eval_frames))))) if sample_stride is None else stride
+        picked = obs_all[::st]
+        if picked[-1] != obs_all[-1]:
+            picked = np.append(picked, obs_all[-1])
+        return picked
+
+    masks_map = obs_audit.get("_masks_by_obj") or {}
+    motion_mag: dict[str, tuple[float, float]] = {}
+    for oid in oids:
+        om = masks_map.get(oid, {}).get("base_observable")
+        oid_idx = _obs_sample_indices(np.asarray(om[:n_frames], dtype=bool)) if om is not None else sample_idx
+        if len(oid_idx) < 2:
+            # Never fall back to unfiltered raw poses (which may contain NaN/Inf)
+            motion_mag[oid] = (0.0, 0.0)
+        else:
+            motion_mag[oid] = _world_motion_amplitude(full_poses[oid][oid_idx])
 
     evaluated_pairs: list[dict[str, Any]] = []
     high_conf_candidates: list[dict[str, Any]] = []
@@ -702,9 +784,24 @@ def discover_articulated_mechanisms(
             score_b = motion_mag[b][0] / float(cfg.pos_scale_m) + motion_mag[b][1] / float(cfg.rot_scale_rad)
             parent_id, child_id = (a, b) if score_a <= score_b else (b, a)
 
-            p_sub = full_poses[parent_id][sample_idx]
-            c_sub = full_poses[child_id][sample_idx]
-            rel_sub = compute_relative_trajectory(p_sub, c_sub)
+            child_com = (
+                np.mean(parsed_meshes[child_id][0], axis=0) if child_id in parsed_meshes else None
+            )
+            pair_obs_info = audit_pair_causal_observability(
+                parent_id=parent_id,
+                child_id=child_id,
+                object_ids=col_order,
+                poses_by_obj=full_poses,
+                observability_audit=obs_audit,
+                child_com_local=child_com,
+                surface_pts_by_obj=surface_samples_by_obj or None,
+                contact=contact[:n_frames] if contact is not None else None,
+                hand_keypoints_21=hand_keypoints_21[:n_frames] if hand_keypoints_21 is not None else None,
+                timestamps=timestamps[:n_frames] if timestamps is not None else None,
+                config=obs_cfg,
+            )
+            pair_obs_mask = pair_obs_info["_pair_observable_mask"]
+            pair_sample_idx = _obs_sample_indices(pair_obs_mask)
 
             pair_rec: dict[str, Any] = {
                 "parent_id": parent_id,
@@ -717,12 +814,32 @@ def discover_articulated_mechanisms(
                     "max_pos_m": round(motion_mag[child_id][0], 6),
                     "max_rot_rad": round(motion_mag[child_id][1], 6),
                 },
-                "gates": {},
+                "gates": {
+                    "observability": {k: v for k, v in pair_obs_info.items() if not str(k).startswith("_")},
+                },
                 "reject_reasons": [],
                 "ambiguous_reasons": [],
             }
 
-            # Run 1-DoF classifier down to ambiguous excitation floor so gray-zone motions are audited.
+            if len(pair_sample_idx) < 3:
+                pair_rec["verdict"] = "REJECT"
+                pair_rec["reject_reasons"].append(
+                    f"insufficient_observable_frames(n={len(pair_sample_idx)})"
+                )
+                evaluated_pairs.append(pair_rec)
+                rejected_pairs.append(pair_rec)
+                continue
+
+            if not pair_obs_info["meets_min_observable_fraction"]:
+                pair_rec["ambiguous_reasons"].append(
+                    f"gate4_insufficient_observable_coverage({pair_obs_info['pair_observable_fraction']:.3f}<{obs_cfg.min_observable_fraction:.2f})"
+                )
+
+            p_sub = full_poses[parent_id][pair_sample_idx]
+            c_sub = full_poses[child_id][pair_sample_idx]
+            rel_sub = compute_relative_trajectory(p_sub, c_sub)
+
+            # Run 1-DoF classifier strictly on observable frames down to ambiguous excitation floor.
             fit_res = classify_and_fit_mechanism(
                 p_sub,
                 c_sub,
@@ -746,6 +863,7 @@ def discover_articulated_mechanisms(
             travel = float(rep["travel_span"])
             pair_rec["joint_type"] = kind
             pair_rec["fit_report_strided"] = dict(rep)
+            pair_rec["_pair_obs_mask"] = pair_obs_mask
 
             # Gate 1: Full-timeline mesh surface proximity
             has_meshes = (parent_id in parsed_meshes) and (child_id in parsed_meshes)
@@ -959,44 +1077,38 @@ def discover_articulated_mechanisms(
                 evaluated_pairs.append(pair_rec)
                 ambiguous_pairs.append(pair_rec)
 
-    # Tree uniqueness resolution: each child can have at most one parent, and no parent-child chains.
-    best_by_child: dict[str, dict[str, Any]] = {}
-    for cand in sorted(high_conf_candidates, key=lambda r: r["_rank_key"]):
-        cid = cand["child_id"]
-        if cid not in best_by_child:
-            best_by_child[cid] = cand
-        else:
-            cand["verdict"] = "REJECT"
-            cand["reject_reasons"].append(
-                f"tree_uniqueness_superseded_by_parent({best_by_child[cid]['parent_id']})"
-            )
-            rejected_pairs.append(cand)
-
-    # Prevent single-level chain conflicts (parent also listed as a child): keep stronger pair, demote weaker to AMBIGUOUS.
-    selected_sorted = sorted(best_by_child.values(), key=lambda r: r["_rank_key"])
+    # Certify candidates strictly in rank order: ONLY a candidate that passes full-resolution refit,
+    # full-resolution Gate 1/2, AND Gate-4 causal excitation may claim a child/parent tree slot.
+    # Failed candidates demote themselves without ever blocking or superseding a valid lower-ranked pair.
+    accepted_by_child: dict[str, dict[str, Any]] = {}
     accepted_high_conf: list[dict[str, Any]] = []
     chosen_parents: set[str] = set()
     chosen_children: set[str] = set()
-    for cand in selected_sorted:
+    mechanism_spec_items: list[dict[str, Any]] = []
+
+    for cand in sorted(high_conf_candidates, key=lambda r: r["_rank_key"]):
         pid, cid = cand["parent_id"], cand["child_id"]
+        kind = cand["joint_type"]
+        if cid in accepted_by_child:
+            cand["verdict"] = "REJECT"
+            cand["reject_reasons"].append(
+                f"tree_uniqueness_superseded_by_parent({accepted_by_child[cid]['parent_id']})"
+            )
+            rejected_pairs.append(cand)
+            continue
         if pid in chosen_children or cid in chosen_parents:
             cand["verdict"] = "AMBIGUOUS"
             cand["ambiguous_reasons"].append(f"multi_level_chain_conflict({pid}->{cid})")
             ambiguous_pairs.append(cand)
             continue
-        chosen_parents.add(pid)
-        chosen_children.add(cid)
-        accepted_high_conf.append(cand)
 
-    # Refit accepted HIGH_CONF pairs on full resolution (stride=1) and build blind-safe MECHANISM_SPEC.json.
-    mechanism_spec_items: list[dict[str, Any]] = []
-    for cand in accepted_high_conf:
-        pid, cid = cand["parent_id"], cand["child_id"]
-        kind = cand["joint_type"]
-        if stride > 1:
+        cand_obs_mask = np.asarray(cand.get("_pair_obs_mask"), dtype=bool)
+        obs_idx = np.flatnonzero(cand_obs_mask)
+        need_full_refit = (stride > 1) or (len(obs_idx) < n_frames)
+        if need_full_refit:
             full_fit_res = classify_and_fit_mechanism(
-                full_poses[pid],
-                full_poses[cid],
+                full_poses[pid][obs_idx],
+                full_poses[cid][obs_idx],
                 min_hinge_rad=cfg.ambiguous_min_hinge_rad,
                 min_slide_m=cfg.ambiguous_min_slide_m,
                 consensus_angle_rad=cfg.consensus_angle_rad,
@@ -1020,7 +1132,7 @@ def discover_articulated_mechanisms(
             full_amb: list[str] = [f"full_res_{a}" for a in f_g2_amb]
 
             if (pid in parsed_meshes) and (cid in parsed_meshes):
-                rel_full = compute_relative_trajectory(full_poses[pid], full_poses[cid])
+                rel_full = compute_relative_trajectory(full_poses[pid][obs_idx], full_poses[cid][obs_idx])
                 worst_idx = _worst_full_res_frame_indices(rel_full, fit_full, top_k=16)
                 vp, fp = parsed_meshes[pid]
                 vc, fc = parsed_meshes[cid]
@@ -1063,6 +1175,43 @@ def discover_articulated_mechanisms(
         else:
             fit_full = cand["_fit_strided"]
 
+        # Gate 4 (Causal Excitation): verify at full frame rate that observable 1-DoF motion
+        # reaching min_excitation is backed by an event-level Newtonian forcing witness.
+        q_obs_full = np.asarray(fit_full["q_ref"], dtype=np.float64).reshape(-1)
+        q_full_aligned = np.full(n_frames, np.nan, dtype=np.float64)
+        q_full_aligned[obs_idx] = q_obs_full
+        min_exc_val = float(cfg.min_hinge_rad) if kind == "hinge" else float(cfg.min_slide_m)
+        causal_audit = audit_1dof_causal_excitation(
+            q_all=q_full_aligned,
+            joint_type=kind,
+            min_excitation=min_exc_val,
+            parent_id=pid,
+            child_id=cid,
+            object_ids=col_order,
+            poses_by_obj=full_poses,
+            pair_observable_mask=cand_obs_mask,
+            surface_pts_by_obj=surface_samples_by_obj or None,
+            contact=contact[:n_frames] if contact is not None else None,
+            hand_keypoints_21=hand_keypoints_21[:n_frames] if hand_keypoints_21 is not None else None,
+            timestamps=timestamps[:n_frames] if timestamps is not None else None,
+            config=obs_cfg,
+        )
+        cand["gates"]["causal_excitation"] = causal_audit
+        if not causal_audit.get("passed_high_conf", False):
+            cand["verdict"] = "AMBIGUOUS"
+            cand["fit_report_full"] = dict(fit_full["fit_report"])
+            cand["ambiguous_reasons"].append(
+                f"gate4_no_causal_excitation({causal_audit.get('reason') or 'unforced'})"
+            )
+            ambiguous_pairs.append(cand)
+            continue
+
+        # All gates passed! Now claim the tree slot and emit SSOT spec entry.
+        accepted_by_child[cid] = cand
+        chosen_parents.add(pid)
+        chosen_children.add(cid)
+        accepted_high_conf.append(cand)
+
         cand["fit_report_full"] = dict(fit_full["fit_report"])
         cand["observed_range"] = [float(fit_full["observed_range"][0]), float(fit_full["observed_range"][1])]
         cand["axis_child"] = np.asarray(fit_full["axis_child"], dtype=np.float64).tolist()
@@ -1087,15 +1236,17 @@ def discover_articulated_mechanisms(
                 "watertight": mass_info["watertight"],
             },
         }
+        if len(obs_idx) < n_frames:
+            spec_entry["fit_observable_frame_ranges"] = mask_to_inclusive_ranges(cand_obs_mask)
         if mass_info.get("mass_kg") is not None:
             spec_entry["mass_kg"] = float(mass_info["mass_kg"])
         mechanism_spec_items.append(spec_entry)
 
-    # Filter accepted_high_conf to those still HIGH_CONF after full-res refit, and strip private keys.
-    accepted_final = [c for c in accepted_high_conf if c["verdict"] == "HIGH_CONF"]
+    accepted_final = list(accepted_high_conf)
     for rec in evaluated_pairs:
         rec.pop("_rank_key", None)
         rec.pop("_fit_strided", None)
+        rec.pop("_pair_obs_mask", None)
 
     return {
         "schema": AUTO_MECHANISM_REPORT_SCHEMA,
@@ -1104,6 +1255,7 @@ def discover_articulated_mechanisms(
         "sample_stride": int(stride),
         "n_frames_total": int(n_frames),
         "n_frames_sampled": int(len(sample_idx)),
+        "track_observability": serialize_observability_audit(obs_audit),
         "counts": {
             "evaluated": int(len(evaluated_pairs)),
             "high_conf": int(len(accepted_final)),
@@ -1252,7 +1404,11 @@ def verify_compiled_articulated_mechanisms(
         max_analytic_rot_err = 0.0
         max_source_pos_err: float | None = None
         max_source_rot_err: float | None = None
+        n_source_checked = 0
         src_rel = None if T_parent_child_source_by_joint is None else T_parent_child_source_by_joint.get(jname)
+        src_obs_mask: np.ndarray | None = None
+        if rec.get("fit_observable_frame_ranges") is not None:
+            src_obs_mask = inclusive_ranges_to_mask(rec["fit_observable_frame_ranges"], n_q)
         if src_rel is not None:
             max_source_pos_err = 0.0
             max_source_rot_err = 0.0
@@ -1282,16 +1438,18 @@ def verify_compiled_articulated_mechanisms(
                 float(Rotation.from_matrix(r_exp.T @ r_act).magnitude()),
             )
 
-            if src_rel is not None:
+            if src_rel is not None and (src_obs_mask is None or bool(src_obs_mask[ti])):
                 tgt = src_rel[ti]
-                max_source_pos_err = max(
-                    float(max_source_pos_err),
-                    float(np.linalg.norm(p_act - tgt[:3, 3])),
-                )
-                max_source_rot_err = max(
-                    float(max_source_rot_err),
-                    float(Rotation.from_matrix(tgt[:3, :3].T @ r_act).magnitude()),
-                )
+                if bool(np.all(np.isfinite(tgt))):
+                    n_source_checked += 1
+                    max_source_pos_err = max(
+                        float(max_source_pos_err),
+                        float(np.linalg.norm(p_act - tgt[:3, 3])),
+                    )
+                    max_source_rot_err = max(
+                        float(max_source_rot_err),
+                        float(Rotation.from_matrix(tgt[:3, :3].T @ r_act).magnitude()),
+                    )
 
         if max_analytic_pos_err > float(max_compile_pos_mismatch_m) or max_analytic_rot_err > float(max_compile_rot_mismatch_rad):
             entry_failures.append(
@@ -1299,15 +1457,18 @@ def verify_compiled_articulated_mechanisms(
             )
         fit_rep = rec.get("fit_report") if isinstance(rec.get("fit_report"), Mapping) else None
         if src_rel is not None:
-            base_pos_tol = float(fit_rep.get("max_pos_err_m", 0.0)) if fit_rep is not None else 0.0
-            base_rot_tol = float(fit_rep.get("max_rot_err_rad", 0.0)) if fit_rep is not None else 0.0
-            exp_src_pos = base_pos_tol + float(max_compile_pos_mismatch_m)
-            exp_src_rot = base_rot_tol + float(max_compile_rot_mismatch_rad)
-            if float(max_source_pos_err) > exp_src_pos or float(max_source_rot_err) > exp_src_rot:
-                entry_failures.append(
-                    f"compiled_fk_source_mismatch(pos={float(max_source_pos_err):.6f}m vs {exp_src_pos:.6f}m,"
-                    f"rot={float(max_source_rot_err):.6f}rad vs {exp_src_rot:.6f}rad)"
-                )
+            if n_source_checked == 0:
+                entry_failures.append("compiled_fk_source_zero_observable_frames")
+            else:
+                base_pos_tol = float(fit_rep.get("max_pos_err_m", 0.0)) if fit_rep is not None else 0.0
+                base_rot_tol = float(fit_rep.get("max_rot_err_rad", 0.0)) if fit_rep is not None else 0.0
+                exp_src_pos = base_pos_tol + float(max_compile_pos_mismatch_m)
+                exp_src_rot = base_rot_tol + float(max_compile_rot_mismatch_rad)
+                if float(max_source_pos_err) > exp_src_pos or float(max_source_rot_err) > exp_src_rot:
+                    entry_failures.append(
+                        f"compiled_fk_source_mismatch(pos={float(max_source_pos_err):.6f}m vs {exp_src_pos:.6f}m,"
+                        f"rot={float(max_source_rot_err):.6f}rad vs {exp_src_rot:.6f}rad)"
+                    )
 
         mobility_report: dict[str, Any] | None = None
         if run_mobility_check and not entry_failures:

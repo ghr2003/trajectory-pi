@@ -18,74 +18,26 @@ from harness.verifier import (
     VerifierVerdict,
     validate_blind_bundle,
 )
-from verifier.prompts import VERIFIER_SYSTEM_PROMPT, build_verifier_user_prompt
+from verifier.llm_bridge_client import (
+    default_repo_root as _default_repo_root,
+    extract_json_object as _extract_json_object,
+    invoke_node_llm_bridge,
+    resolve_node_executable as _resolve_node_executable,
+)
+from verifier.prompts import (
+    VERIFIER_SYSTEM_PROMPT,
+    _bundle_includes_staged_panel,
+    build_verifier_system_prompt,
+    build_verifier_user_prompt,
+)
+from verifier.provider_auth import redact_secret_text, resolve_codex_credential_path
 
 _VALID_SEVERITIES = frozenset({"BLOCKING", "ADVISORY", "UNKNOWN"})
 _VALID_STATUSES = frozenset({"PASS", "NEEDS_REVISION", "UNKNOWN"})
-_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 
-def _default_repo_root() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
-def _resolve_node_executable(explicit_node: str | Path | None = None) -> str:
-    if explicit_node:
-        p = Path(explicit_node).expanduser().resolve()
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-        raise FileNotFoundError(f"Configured node binary is not executable: {p}")
-    for key in ("NODE_BIN", "TRAJECTORY_NODE_BIN"):
-        raw = os.environ.get(key, "").strip()
-        if raw:
-            p = Path(raw).expanduser().resolve()
-            if p.is_file() and os.access(p, os.X_OK):
-                return str(p)
-            raise FileNotFoundError(f"{key} is not executable: {p}")
-    found = shutil.which("node")
-    if found and os.path.isfile(found) and os.access(found, os.X_OK):
-        return os.path.abspath(found)
-    raise FileNotFoundError("Could not locate an executable node binary via NODE_BIN or PATH")
-
-
-def _resolve_credential_path(explicit: str | Path | None = None) -> str | None:
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        return str(p) if p.is_file() else None
-    env_p = os.environ.get("CODEX_AUTH_PATH", "").strip()
-    if env_p:
-        p = Path(env_p).expanduser().resolve()
-        return str(p) if p.is_file() else None
-    home_codex = Path.home() / ".codex" / "auth.json"
-    if home_codex.is_file():
-        return str(home_codex)
-    return None
-
-
-def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    text = str(raw_text or "").strip()
-    if not text:
-        raise ValueError("Empty verifier response text")
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-
-    m = _FENCE_RE.search(text)
-    if m:
-        parsed = json.loads(m.group(1))
-        if isinstance(parsed, dict):
-            return parsed
-
-    start = text.find("{")
-    end = text.rfind("}")
-    if start >= 0 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
-    raise ValueError(f"Verifier response did not contain a valid JSON object: {text[:200]!r}")
+def _resolve_credential_path(explicit: str | Path | None = None, *, provider: str = "openai-codex") -> str | None:
+    return resolve_codex_credential_path(provider, explicit)
 
 
 def parse_verifier_response(
@@ -178,6 +130,8 @@ class IndependentVisualVerifierAdapter:
         credential_path: str | Path | None = None,
         auth_path: str | Path | None = None,
         models_path: str | Path | None = None,
+        base_url: str | None = None,
+        api: str | None = None,
         timeout_s: float = 240.0,
         env_overrides: Mapping[str, str] | None = None,
         bridge_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -188,9 +142,11 @@ class IndependentVisualVerifierAdapter:
         self.thinking = str(thinking)
         self.bridge_path = Path(bridge_path).resolve() if bridge_path else (_default_repo_root() / "pi" / "llm_bridge.mjs")
         self.node_bin = str(node_bin) if node_bin else None
-        self.credential_path = _resolve_credential_path(credential_path)
-        self.auth_path = str(Path(auth_path).resolve()) if auth_path else None
-        self.models_path = str(Path(models_path).resolve()) if models_path else None
+        self.credential_path = _resolve_credential_path(credential_path, provider=self.provider)
+        self.auth_path = str(Path(auth_path).expanduser().resolve()) if auth_path else None
+        self.models_path = str(Path(models_path).expanduser().resolve()) if models_path else None
+        self.base_url = str(base_url).strip() if isinstance(base_url, str) and base_url.strip() else None
+        self.api = str(api).strip() if isinstance(api, str) and api.strip() else None
         self.timeout_s = float(timeout_s)
         self.env_overrides = dict(env_overrides or {})
         self.bridge_runner = bridge_runner
@@ -198,29 +154,13 @@ class IndependentVisualVerifierAdapter:
         self.last_review_record: dict[str, Any] | None = None
 
     def _invoke_bridge_subprocess(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if not self.bridge_path.is_file():
-            raise FileNotFoundError(f"LLM bridge script missing: {self.bridge_path}")
-        node_exe = _resolve_node_executable(self.node_bin)
-        env = os.environ.copy()
-        env.update(self.env_overrides)
-        if any(env.get(k) for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")):
-            env.setdefault("NODE_USE_ENV_PROXY", "1")
-        proc = subprocess.run(
-            [node_exe, str(self.bridge_path)],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=self.timeout_s,
-            check=False,
+        return invoke_node_llm_bridge(
+            payload,
+            bridge_path=self.bridge_path,
+            node_bin=self.node_bin,
+            timeout_s=self.timeout_s,
+            env_overrides=self.env_overrides,
         )
-        if proc.returncode != 0:
-            err_msg = proc.stderr.strip() or proc.stdout.strip() or f"exit_code={proc.returncode}"
-            raise RuntimeError(f"llm_bridge failed ({proc.returncode}): {err_msg}")
-        stdout = proc.stdout.strip()
-        if not stdout:
-            raise RuntimeError("llm_bridge produced empty stdout")
-        return json.loads(stdout.splitlines()[-1])
 
     def review_candidate_with_metadata(self, bundle: VerificationBundle) -> tuple[VerifierVerdict, dict[str, Any]]:
         """Run an isolated review and return `(VerifierVerdict, raw_audit_metadata)`."""
@@ -239,11 +179,12 @@ class IndependentVisualVerifierAdapter:
                     raise FileNotFoundError(f"Triptych image missing on disk: {p}")
                 images_payload.append({"path": str(p.resolve())})
 
+            include_staged = _bundle_includes_staged_panel(bundle)
             request: dict[str, Any] = {
                 "provider": self.provider,
                 "model": self.model,
                 "thinking": self.thinking,
-                "system_prompt": VERIFIER_SYSTEM_PROMPT,
+                "system_prompt": build_verifier_system_prompt(include_staged_panel=include_staged),
                 "user_text": user_text,
                 "images": images_payload,
             }
@@ -253,6 +194,10 @@ class IndependentVisualVerifierAdapter:
                 request["auth_path"] = self.auth_path
             if self.models_path:
                 request["models_path"] = self.models_path
+            if self.base_url:
+                request["base_url"] = self.base_url
+            if self.api:
+                request["api"] = self.api
 
             raw_res = (
                 self.bridge_runner(request)

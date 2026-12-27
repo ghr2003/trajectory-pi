@@ -3181,11 +3181,9 @@ def prompt_images(video, frames, release, workspace, runtime, crop=None):
 
     missing = [f for f in frames if not (cache_dir / f'frame_{f}.json').is_file()]
     if missing or not source_meta_path.is_file():
+        from pass1.geometry.video_frames import inspect as inspect_video_frames
         target = Path(tempfile.mkdtemp(prefix='inspect_extract.', dir=workspace)) / 'result'
-        subprocess.run([runtime, '-B', str(release / 'pipeline/reconstruct.py'), 'inspect',
-                        '--video', str(video), '--output', str(target), '--frames', *map(str, missing or frames)],
-                       check=True, stdout=sys.stderr)
-        doc = read(target / 'RESULT.json')
+        doc = inspect_video_frames(video, target, frames=missing or frames)
         _atomic_replace(source_meta_path, doc['source'])
         for row in doc['frames']:
             fid = int(row['frame'])
@@ -3286,83 +3284,6 @@ def evidence_paths(value, roots):
         raise ValueError('Relative evidence traversal is forbidden')
 
 
-def mesh_anchor_review(video, workspace, deployment, document=None):
-    """Review mesh views against immutable, same-video perception inputs."""
-    from frontend.components import from_frontend
-    from frontend.run import frontend_deployment, require_mesh_anchor_coverage, validate_contract
-    from frontend.steps import entity_requests
-
-    sources = read(workspace / 'ANCHOR_SOURCE.json')
-    if set(sources) != {'video', 'hints', 'frontend'} or checked(sources['video']) != video:
-        raise ValueError('Mesh anchor review is not bound to this RGB source')
-    baseline = read(checked(sources['hints']))
-    frontend = checked(sources['frontend'])
-    if read(frontend).get('uses_egodex_labels') is not False:
-        raise ValueError('Mesh anchor review requires a label-free frontend')
-    components = from_frontend(frontend, sources['video']['sha256'])
-    cached = components['objects']
-    motion_frames = {}
-    if components.get('motion'):
-        from motion.consume import connected_pose_frames
-        from motion.contracts import arrays, validate_prior_arrays
-        from motion.dependencies import validate_selection
-
-        selection = components['motion']
-        scene = dict(schema='rgb_scene_components_v1', source=sources['video'], components=components)
-        prior = validate_selection(selection, scene, sources['video']['sha256'])
-        motion_frames = {name: connected_pose_frames(
-            validate_prior_arrays(arrays(window['arrays'])) for window in prior['entities'][name]['windows'])
-            for name in selection['entities']}
-    requests = []
-    for name, row in cached.items():
-        if baseline['scene_entities'][name]['kind'] == 'static':
-            continue
-        mask = row['mask']
-        frame = mask['prompt_frame']
-        motion = motion_frames.get(name)
-        if frame not in {entry['frame'] for entry in mask['frames']}:
-            raise ValueError(f'{name}: the direct RGB segmentation prompt has no bound mask')
-        if motion is not None and frame not in motion:
-            raise ValueError(f'{name}: the direct RGB segmentation prompt has no measured cached pose; '
-                             'refresh the RGB motion evidence before reconstructing a new mesh')
-        requests.append(dict(entity=name, baseline_frame=row['mesh']['frame'],
-            baseline_visible_extent=row['mesh']['visible_extent'], current_rgb_prompt=mask['prompt'],
-            available_source_frames=[frame], motion_source_frames=motion))
-    if document is None:
-        return dict(source=baseline['reconstruction']['source'], objects=requests)
-    evidence_paths(document, ())
-    if set(document) != {'mesh_anchors'} or not isinstance(document['mesh_anchors'], dict):
-        raise ValueError('Submit an object containing just mesh_anchors')
-    anchors = document['mesh_anchors']
-    if set(anchors) != {row['entity'] for row in requests}:
-        raise ValueError('Mesh anchor review must cover the listed movable entities')
-    baseline['registration']['mesh_anchors'] = anchors
-    import copy
-    _, normalized = validate_contract(frontend_deployment(deployment), copy.deepcopy(baseline), video)
-    entity_requests(normalized)
-    inspected = set()
-    for result in workspace.glob('inspect.*/result/RESULT.json'):
-        inspected.update(row['frame'] for row in read(result)['frames'])
-    from PIL import Image
-    for row in requests:
-        name = row['entity']
-        frame = anchors[name]['frame']
-        mask_entry = cached[name]['mask']
-        direct_prompt = dict(frame=mask_entry['prompt_frame'], visible_extent=mask_entry['visible_extent'])
-        require_mesh_anchor_coverage(name, direct_prompt, anchors[name], cached_mesh=cached[name]['mesh'])
-        if frame not in inspected or frame not in row['available_source_frames']:
-            raise ValueError(f'{name}: inspect the original RGB prompt frame before confirming its bound mask')
-        mask = next(value for value in mask_entry['frames'] if value['frame'] == frame)
-        with Image.open(checked(mask)) as image:
-            if image.convert('L').getbbox() is None:
-                raise ValueError(f'{name}: the cached mask is empty in the selected frame')
-    hints = atomic(workspace / 'hints.json', baseline)
-    review = atomic(workspace / 'HINTS_ANCHOR_RECEIPT.json', dict(sources=sources, hints=hints,
-        anchors=anchors, bound_motion_nodes={row['entity']: row['motion_source_frames'] for row in requests},
-        uses_egodex_labels=False))
-    return dict(status='published', hints=hints, anchor_review=review, uses_egodex_labels=False)
-
-
 def revalidate_initial_draft(config, source_path, source_sha256):
     """Reapply only the pinned hand edits in a fresh release. Recompute all local evidence."""
     import numpy as np
@@ -3414,16 +3335,24 @@ def tool(config, op, params):
     release = Path(config['release']).resolve(strict=True)
     document = read(release / 'DEPLOYMENT.json')
     installed = read(release / 'RELEASE_MANIFEST.json')
+    self_sha = binding(Path(__file__))['sha256']
+    manifest_files = installed['files']
+    expected_self_sha = manifest_files.get('pass1/pass1_remote.py') or manifest_files.get('pi/pass1_remote.py')
     if (installed['remote_root'] != str(release)
-            or installed['files']['DEPLOYMENT.json'] != binding(release / 'DEPLOYMENT.json')['sha256']
-            or installed['files']['pi/pass1_remote.py'] != binding(Path(__file__))['sha256']):
+            or manifest_files['DEPLOYMENT.json'] != binding(release / 'DEPLOYMENT.json')['sha256']
+            or expected_self_sha != self_sha):
         raise ValueError('Remote release/deployment identity differs')
     mode = config['mode']
     run = Path(config['target']).resolve()
     workspace = Path(config['workspace']).resolve()
     workspace.mkdir(parents=True, exist_ok=True)
-    paths = [str(release / 'pipeline'), str(release / 'operation_library_v1'),
-             str(release / 'harness/src'), document['frontend_code']]
+    paths = [str(release), str(release / 'pass1')]
+    if document.get('frontend_code'):
+        paths.append(str(document['frontend_code']))
+    for legacy_sub in ('pipeline', 'operation_library_v1', 'harness/src'):
+        cand = release / legacy_sub
+        if cand.is_dir():
+            paths.append(str(cand))
     for p in reversed(paths):
         if p not in sys.path:
             sys.path.insert(0, p)
@@ -3439,47 +3368,10 @@ def tool(config, op, params):
         raise ValueError('An explicit RGB video is required')
     if op == 'source':
         return source_images(video, params, release, workspace, document)
-    if mode == 'hints' and config.get('refresh_mesh_anchors'):
-        if op == 'mesh_anchor_request':
-            return mesh_anchor_review(video, workspace, document)
-        if op == 'submit':
-            return mesh_anchor_review(video, workspace, document, params['document'])
-    if mode == 'hints' and op == 'submit':
-        hints = params['document']
-        evidence_paths(hints, ())
-        from frontend.run import frontend_deployment, validate_contract, participating_hands
-        from frontend.steps import entity_requests
-        inspected = sorted(workspace.glob('inspect.*/result/RESULT.json'))
-        if not inspected:
-            raise ValueError('Inspect original image pixels before proposing RGB hints')
-        source = read(inspected[0])['source']
-        declared = hints['reconstruction']['source']
-        if any(declared.get(key) != value for key, value in source.items()):
-            raise ValueError('RGB hints metadata differs from the verified video')
-        _, normalized = validate_contract(frontend_deployment(document), hints, video)
-        entity_requests(normalized)
-        sides = participating_hands(normalized)
-        if not set(sides) <= {row['side'] for row in normalized['reconstruction']['hands']}:
-            raise ValueError('Each participating hand requires reviewed RGB box evidence')
-        entities = normalized['scene_entities']
-        if any('initial_support' not in entity for entity in entities.values()):
-            raise ValueError('Each entity requires a reviewed initial support declaration')
-        registration = normalized['registration']
-        if not {'support_plane', 'gravity_camera_prior'} <= set(registration) or not (
-                registration['support_plane'] or registration['gravity_camera_prior']):
-            raise ValueError('Record both registration fields and supply visible support or a sourced gravity prior')
-        support = registration['support_plane']
-        if support:
-            polygon = support['polygon_uv']
-            width, height = source['image_size_wh']
-            if (type(support['frame']) is not int or not 0 <= support['frame'] < source['frame_count'] or
-                    not isinstance(polygon, list) or len(polygon) < 3 or any(
-                        not isinstance(point, list) or len(point) != 2 or
-                        not all(type(v) in (int, float) and math.isfinite(v) for v in point) or
-                        not (0 <= point[0] < width and 0 <= point[1] < height) for point in polygon)):
-                raise ValueError('Support polygon must be finite and inside the inspected original frame')
-        return dict(status='published', hints=atomic(workspace / 'hints.json', normalized), uses_egodex_labels=False)
-    raise ValueError('Unknown hints operation: ' + op)
+    raise ValueError(
+        f'Retired or unknown non-authoring Pass-1 remote operation: mode={mode!r}, op={op!r} '
+        '(use pass1.intake for RGB/RGB-D/Mocap intake)'
+    )
 
 
 def source_images(video, params, release, workspace, deployment, available_frames=None):
@@ -16972,8 +16864,9 @@ def semantic_authoring(config, op, params, release, workspace, deployment):
             environment = dict(os.environ, **compute_resources.environment(lease))
             options = {} if lease is None else dict(pass_fds=(lease['fd'],))
             with (output / 'GROUNDING.log').open('w') as log:
+                sem_script = (release / 'pass1/semantic_pass1.py') if (release / 'pass1/semantic_pass1.py').is_file() else (release / 'pipeline/semantic_pass1.py')
                 ground_cmd = [
-                    config['runtime'], '-B', str(release / 'pipeline/semantic_pass1.py'), 'ground',
+                    config['runtime'], '-B', str(sem_script), 'ground',
                     '--frontend', str(checked(frontend)), '--deployment', str(release / 'DEPLOYMENT.json'),
                     '--hints', str(checked(files['agent_hints'])), '--semantic', str(semantic_path),
                     '--state', str(state_path), '--output', str(output), '--model-cache', str(compiled),

@@ -41,6 +41,7 @@ ALLOWED_WORKBENCH_SUBMODULE_NAMES = frozenset({
     'kin_api',
     '_kin_comotion',
     '_kin_hand_geom',
+    '_kin_memo',
     '_kin_contact_ik',
     '_kin_contact_bridge',
     '_kin_span_compiler',
@@ -50,7 +51,10 @@ ALLOWED_WORKBENCH_SUBMODULE_NAMES = frozenset({
     '_kin_articulated_inspect',
     '_kin_axial_gait',
     '_kin_polish',
+    '_kin_posture_free',
+    '_kin_surface_seed',
     '_kin_ilc',
+    '_preflight_diag',
     '_stability_diag',
     '_meta_cards',
     'contact_diff',
@@ -79,7 +83,8 @@ FORBIDDEN_FRAME_ATTRS = frozenset({
 })
 
 FORBIDDEN_IO_ATTRS = frozenset({
-    'from_xml_path', 'from_binary_path', 'mj_saveModel', 'mj_saveLastXML',
+    'from_xml_path', 'from_xml_string', 'from_string', 'from_binary_path', 'from_binary_string',
+    'mj_saveModel', 'mj_saveLastXML', 'to_xml',
     'mj_printModel', 'mj_printData', 'tofile', 'fromfile', 'savetxt', 'save',
     'savez', 'savez_compressed', 'load', 'memmap',
     'loadtxt', 'genfromtxt', 'fromregex', 'save_npz', 'load_npz',
@@ -107,13 +112,13 @@ _FORBIDDEN_MODULE_ATTRS = FORBIDDEN_FROM_IMPORT_NAMES | frozenset({
     'ctypeslib', 'enum', 'bltns', 'zipfile', 'bz2', 'lzma', 'platform',
     'fileinput', 'f2py', 'testing', 'distutils', 'sysconfig', 'cgl',
     'atexit', 'warnings', 'linecache', 'contextlib', 'weakref',
-    'test', 'LowLevelCallable',
+    'test', 'LowLevelCallable', 'lib', 'npyio', 'DataSource',
 })
 
 # Blocked dangerous callable attribute names (intentionally preserves 'open' for lab.open and 'compile' for re.compile).
 _FORBIDDEN_ATTR_CALLS = frozenset({
     'eval', 'exec', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'memoryview', 'breakpoint',
-    'test', 'LowLevelCallable', 'format', 'format_map', 'mro',
+    'test', 'LowLevelCallable', 'DataSource', 'format', 'format_map', 'mro',
     'get_type_hints', 'ForwardRef', 'evaluate_forward_ref',
 })
 

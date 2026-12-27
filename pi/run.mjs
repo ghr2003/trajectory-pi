@@ -8,6 +8,7 @@ import { watchBudget } from './budget.mjs';
 import { closeDomain, resolveUsageLogPath } from './domain.mjs';
 import { maybeInjectOpeningSummary } from './opening_summary.mjs';
 import { promptWithReconnect } from './controller-retry.mjs';
+import { extractProviderCostUsd, isCodexSubscriptionProvider, redactSecretText } from './provider_auth.mjs';
 
 const { values } = parseArgs({
   options: {
@@ -17,6 +18,7 @@ const { values } = parseArgs({
     'prompt-file': { type: 'string' },
     image: { type: 'string', multiple: true },
     resume: { type: 'boolean' },
+    relay: { type: 'boolean' },
     check: { type: 'boolean' },
   },
 });
@@ -97,15 +99,32 @@ try {
     );
     let prompt = boundPrompt;
     if (!prompt) throw new Error('Provide --prompt or --prompt-file');
-    const osRes = await maybeInjectOpeningSummary(config, configPath, prompt, { resume: Boolean(values.resume) });
+    const cliImages = values.image ?? [];
+    const isRestoredOrRelay =
+      Boolean(values.resume) ||
+      Boolean(values.relay) ||
+      config.restore_from_head === true ||
+      String(config.restore_episode_id ?? '').trim().length > 0;
+    const osRes = await maybeInjectOpeningSummary(config, configPath, prompt, {
+      resume: Boolean(values.resume),
+      relay: Boolean(values.relay),
+      hasCliImages: cliImages.length > 0,
+    });
     prompt = osRes.prompt;
     const images = await Promise.all(
-      (values.image ?? []).map(async path => ({
+      cliImages.map(async path => ({
         type: 'image',
         mimeType: /\.jpe?g$/i.test(path) ? 'image/jpeg' : /\.webp$/i.test(path) ? 'image/webp' : 'image/png',
         data: (await readFile(path)).toString('base64'),
       }))
     );
+    if (osRes.overviewImage && images.length === 0 && !isRestoredOrRelay) {
+      images.push({
+        type: 'image',
+        mimeType: osRes.overviewImage.mime_type || 'image/jpeg',
+        data: osRes.overviewImage.base64_data,
+      });
+    }
     const usagePath = resolveUsageLogPath(config, configPath);
     let pendingWrites = Promise.resolve();
     session.subscribe(event => {
@@ -119,13 +138,17 @@ try {
         if (event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted') {
           contextController?.recordProviderUsage?.(event.message.usage);
         }
+        const isCodexSub = isCodexSubscriptionProvider(event.message.provider);
+        const costUsd = extractProviderCostUsd(event.message.usage, event.message.provider);
         const row = {
           time: new Date().toISOString(),
           model: event.message.model,
           provider: event.message.provider,
           thinking: session.thinkingLevel,
           usage: tokenUsage,
-          subscription_usage: 'not_reported_by_provider',
+          provider_cost: !isCodexSub && cost && typeof cost === 'object' ? cost : null,
+          provider_cost_usd: costUsd,
+          subscription_usage: isCodexSub ? 'not_reported_by_provider' : 'not_applicable',
           stopReason: event.message.stopReason,
         };
         pendingWrites = pendingWrites.then(() => appendFile(usagePath, JSON.stringify(row) + '\n'));
@@ -153,6 +176,10 @@ try {
     }
     process.stdout.write('\n');
   }
+} catch (error) {
+  const safeMsg = redactSecretText(error?.message ?? String(error));
+  process.stderr.write(`[run] fatal error: ${safeMsg}\n`);
+  process.exitCode = 1;
 } finally {
   process.removeListener('SIGINT', onSigInt);
   process.removeListener('SIGTERM', onSigTerm);

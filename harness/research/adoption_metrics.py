@@ -29,6 +29,11 @@ def summarize_extension_adoption(
         for f in delivered_a1_files
         if str(f).endswith(".py") and "/" not in str(f) and not Path(str(f)).stem.startswith("_")
     })
+    delivered_skills = sorted({
+        Path(str(f)).stem
+        for f in delivered_a1_files
+        if str(f).startswith("skills/") and str(f).count("/") == 1 and str(f).endswith(".md")
+    })
     out: dict[str, Any] = {
         "observable": False,
         "adoption_weight_in_promotion": ADOPTION_WEIGHT_IN_PROMOTION,
@@ -47,6 +52,16 @@ def summarize_extension_adoption(
         "first_physics_pass_eval_seq": None,
         "delivered_modules": delivered_mods,
         "unused_delivered_modules": list(delivered_mods),
+        "skills_bundle_digest": None,
+        "skills_load_error": None,
+        "skills_listed": False,
+        "skills_read": [],
+        "skills_read_counts": {},
+        "skills_total_reads": 0,
+        "skills_read_errors": [],
+        "skills_read_error_count": 0,
+        "delivered_skills": delivered_skills,
+        "unused_delivered_skills": list(delivered_skills),
         "turns_observed": 0,
     }
     if not trials_jsonl_path:
@@ -68,6 +83,12 @@ def summarize_extension_adoption(
     ext_listed = False
     bundle_digest: str | None = None
     ext_load_error: str | None = None
+    skills_listed = False
+    skills_read_set: set[str] = set()
+    skills_read_counts: dict[str, int] = {}
+    skills_read_errors: list[dict[str, Any]] = []
+    skills_bundle_digest: str | None = None
+    skills_load_error: str | None = None
     turns_obs = 0
 
     for line in tp.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -95,6 +116,24 @@ def summarize_extension_adoption(
             ext_load_error = str(ut["ext_load_error"])
         if ut.get("ext_listed") is True:
             ext_listed = True
+        if ut.get("skills_bundle_digest"):
+            skills_bundle_digest = str(ut["skills_bundle_digest"])
+        if ut.get("skills_load_error"):
+            skills_load_error = str(ut["skills_load_error"])
+        if ut.get("skills_listed") is True:
+            skills_listed = True
+        for sk in ut.get("skills_read") or ():
+            skills_read_set.add(str(sk))
+        raw_sk_counts = ut.get("skills_read_counts")
+        if isinstance(raw_sk_counts, Mapping):
+            for sk, cnt in raw_sk_counts.items():
+                sk_s = str(sk)
+                skills_read_counts[sk_s] = skills_read_counts.get(sk_s, 0) + int(cnt or 0)
+                if int(cnt or 0) > 0:
+                    skills_read_set.add(sk_s)
+        for sk_err in ut.get("skills_read_errors") or ():
+            if isinstance(sk_err, Mapping) and len(skills_read_errors) < 32:
+                skills_read_errors.append(dict(sk_err))
         for sym in ut.get("ext_methods_called") or ():
             methods_called.add(str(sym))
         raw_counts = ut.get("ext_call_counts")
@@ -131,6 +170,7 @@ def summarize_extension_adoption(
 
     used_mods = {sym.split(".", 1)[0] for sym in methods_called if "." in sym}
     unused_mods = [m for m in delivered_mods if m not in used_mods]
+    unused_skills = [s for s in delivered_skills if s not in skills_read_set]
 
     out.update({
         "observable": True,
@@ -148,6 +188,15 @@ def summarize_extension_adoption(
         "ext_candidates_submitted": eff_submitted_ext,
         "first_physics_pass_eval_seq": first_pass_seq,
         "unused_delivered_modules": unused_mods,
+        "skills_bundle_digest": skills_bundle_digest,
+        "skills_load_error": skills_load_error,
+        "skills_listed": bool(skills_listed),
+        "skills_read": sorted(skills_read_set),
+        "skills_read_counts": dict(sorted(skills_read_counts.items())),
+        "skills_total_reads": sum(skills_read_counts.values()),
+        "skills_read_errors": skills_read_errors,
+        "skills_read_error_count": len(skills_read_errors),
+        "unused_delivered_skills": unused_skills,
         "turns_observed": turns_obs,
     })
     return out

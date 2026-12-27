@@ -335,7 +335,8 @@ def ground(frontend, deployment, hints, semantic_path, state_path, output, model
            rollout_comparison_metadata=None, retarget_mode=None,
            allow_hand_draft_diagnostics: bool = False,
            physics_contact_profile: str | None = None,
-           retarget_constraints_profile: str | None = None):
+           retarget_constraints_profile: str | None = None,
+           enable_collision_fidelity_escalation: bool = False):
     from bimanual_preview import render_reference
     from scene_adapter.frontend import build_input_manifest
     from scene_adapter.adapter import convert, ReferenceGateError, ConversionQualityError
@@ -399,6 +400,8 @@ def ground(frontend, deployment, hints, semantic_path, state_path, output, model
             conv_kwargs['retarget_constraints_profile'] = retarget_constraints_profile
         if allow_hand_draft_diagnostics:
             conv_kwargs['allow_hand_draft_diagnostics'] = True
+        if enable_collision_fidelity_escalation:
+            conv_kwargs['enable_collision_fidelity_escalation'] = True
         scene = convert(document, output / 'scene', **conv_kwargs)
     except (ReferenceGateError, ConversionQualityError) as error:
         rehearsal_fail = (

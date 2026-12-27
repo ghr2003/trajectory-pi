@@ -55,7 +55,7 @@ def _git_head_commit() -> str:
     try:
         out = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL)
         return out.strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return "unknown"
 
 
@@ -693,6 +693,11 @@ def main(argv: list[str] | None = None) -> int:
     p_vis.add_argument("--cost-json", default="{}")
     p_vis.add_argument("--simulated-test", action="store_true")
 
+    p_cpr = sub.add_parser("check-pair-regression", help="SSOT single-pair regression check for blind_val_loop early stop")
+    p_cpr.add_argument("--judge-a", required=True, help="Path to Arm A JUDGE_RESULT.json")
+    p_cpr.add_argument("--judge-b", required=True, help="Path to Arm B JUDGE_RESULT.json")
+    p_cpr.add_argument("--plan-case-json", default=None, help="Optional JSON string of planned case spec")
+
     p_rep = sub.add_parser("report", help="Generate PAIR_REPORT.json and PAIR_REPORT.md")
     p_rep.add_argument("--root", required=True, help="Lab root")
     p_rep.add_argument("--pair-plan", default=None, help="Optional explicit PAIR_PLAN.json path")
@@ -731,6 +736,47 @@ def main(argv: list[str] | None = None) -> int:
     p_gfb.add_argument("--snapshot-id", required=True, help="Failed wave snapshot ID")
     p_gfb.add_argument("--freeze-dir", required=True, help="Immutable freeze wave directory containing RESEARCH_SNAPSHOT.json")
     p_gfb.add_argument("--no-emit", action="store_true")
+
+    p_gkfb = sub.add_parser("loop-gatekeeper-feedback", help="Emit Gate-1 Red-Team Gatekeeper rejection feedback from GATEKEEPER_VERDICT.json")
+    p_gkfb.add_argument("--root", required=True, help="Lab root")
+    p_gkfb.add_argument("--snapshot-id", required=True, help="Rejected snapshot ID")
+    p_gkfb.add_argument("--verdict-path", required=True, help="Path to GATEKEEPER_VERDICT.json inside lab_root")
+    p_gkfb.add_argument("--no-emit", action="store_true")
+
+    p_rst = sub.add_parser("loop-reset-workspace", help="Archive 1-page negative summary, wipe research_session/{worktree,desk,scratch}, and emit reset feedback")
+    p_rst.add_argument("--root", required=True, help="Lab root")
+    p_rst.add_argument("--session-epoch", type=int, required=True, help="Monotonic positive session epoch integer")
+    p_rst.add_argument("--reason", required=True, help="Short trigger reason for workspace reset")
+    p_rst.add_argument("--summary", default="", help="Optional concise summary of retired hypothesis")
+    p_rst.add_argument("--snapshot-id", default=None, help="Optional retired snapshot ID")
+    p_rst.add_argument("--verdict-path", default=None, help="Optional GATEKEEPER_VERDICT.json path inside lab_root")
+    p_rst.add_argument("--findings-json", default="[]", help="Optional JSON list of concise negative findings")
+    p_rst.add_argument("--no-emit", action="store_true")
+
+    p_gki = sub.add_parser("gatekeeper-inspect", help="Inspect a frozen deliverable (classify SANDBOX_PROBES vs N/A_NON_CODE and extract factual AST audit)")
+    p_gki.add_argument("--freeze-dir", required=True, help="Frozen wave directory")
+    p_gki.add_argument("--root", default=None, help="Optional lab root for confinement and public dev receipt loading")
+    p_gki.add_argument("--include-dev-receipts", action="store_true", help="Include sanitized public dev failure receipts")
+
+    p_gkp = sub.add_parser("gatekeeper-probe", help="Run Landlock-isolated adversarial probes against a frozen deliverable")
+    p_gkp.add_argument("--freeze-dir", required=True, help="Frozen wave directory")
+    p_gkp.add_argument("--root", default=None, help="Optional lab root for confinement and public dev receipt loading")
+    p_gkp.add_argument("--probe-script-stdin", action="store_true", help="Read optional raw custom probe script from stdin")
+    p_gkp.add_argument("--probe-script-json-stdin", action="store_true", help="Read optional JSON {'probe_script': '...'} from stdin")
+    p_gkp.add_argument("--cpu-timeout-s", type=int, default=20)
+    p_gkp.add_argument("--wall-timeout-s", type=float, default=30.0)
+    p_gkp.add_argument("--require-landlock", action="store_true", help="Fail closed if Linux Landlock is unavailable")
+    p_gkp.add_argument("--skip-builtin", action="store_true", help="Skip built-in triplet probes when running a follow-up custom probe turn")
+
+    p_gkw = sub.add_parser("gatekeeper-probe-worker", help="Internal isolated subprocess worker for gatekeeper-probe")
+    p_gkw.add_argument("--freeze-dir", required=True)
+    p_gkw.add_argument("--probe-ws", required=True)
+    p_gkw.add_argument("--lab-root", default=None)
+    p_gkw.add_argument("--probe-script-file", default=None)
+    p_gkw.add_argument("--cpu-seconds", type=int, default=20)
+    p_gkw.add_argument("--require-landlock", action="store_true")
+    p_gkw.add_argument("--skip-builtin", action="store_true")
+    p_gkw.add_argument("--result-fd", type=int, default=None)
 
     p_cur = sub.add_parser("loop-cursor", help="Rebuild and print <lab_root>/loop/cursor.json from events.jsonl")
     p_cur.add_argument("--root", required=True, help="Lab root")
@@ -781,6 +827,12 @@ def main(argv: list[str] | None = None) -> int:
     p_pa = sub.add_parser("audit-prior", help="Run conditional white-box audit & deterministic recomputation on delivered numerical assets")
     p_pa.add_argument("--bundle-dir", required=True)
     p_pa.add_argument("--corpus-dir", default=None)
+
+    p_coc = sub.add_parser("case-opening-card", help="Build read-only symmetric Turn-0 checkup & optional 2x2 Real RGB overview for a case")
+    p_coc.add_argument("--lab-root", required=True, help="Lab root containing private/cases/")
+    p_coc.add_argument("--case-id", required=True, help="Case ID")
+    p_coc.add_argument("--out-image-dir", default=None, help="Optional cache directory for 2x2 Real RGB overview JPEG")
+    p_coc.add_argument("--include-overview-image", action="store_true", help="Render 2x2 Real RGB overview_only JPEG when video is available")
 
     args = ap.parse_args(argv)
     if args.cmd == "preflight":
@@ -962,6 +1014,100 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0
 
+    if args.cmd == "loop-gatekeeper-feedback":
+        from harness.research.loop_events import emit_gatekeeper_feedback
+
+        out = emit_gatekeeper_feedback(
+            args.root,
+            snapshot_id=args.snapshot_id,
+            verdict_path=args.verdict_path,
+            emit=not bool(args.no_emit),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "loop-reset-workspace":
+        from harness.research.loop_events import reset_research_workspace
+
+        raw_findings = json.loads(args.findings_json or "[]")
+        if not isinstance(raw_findings, list):
+            raise ValueError("--findings-json must decode to a JSON list")
+        out = reset_research_workspace(
+            args.root,
+            session_epoch=int(args.session_epoch),
+            reason=str(args.reason),
+            summary=str(args.summary or ""),
+            snapshot_id=args.snapshot_id,
+            verdict_path=args.verdict_path,
+            findings=raw_findings,
+            emit=not bool(args.no_emit),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "gatekeeper-inspect":
+        from harness.research.gatekeeper_probes import inspect_frozen_deliverable, load_dev_failure_receipts
+
+        out = inspect_frozen_deliverable(args.freeze_dir, lab_root=args.root)
+        if args.include_dev_receipts and args.root:
+            out["dev_failure_receipts"] = load_dev_failure_receipts(args.root)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "gatekeeper-probe":
+        from harness.research.gatekeeper_probes import run_gatekeeper_probe_sandbox
+
+        probe_script: str | None = None
+        if bool(args.probe_script_json_stdin):
+            req_doc = json.loads(sys.stdin.read() or "{}")
+            if isinstance(req_doc, dict) and req_doc.get("probe_script") is not None:
+                probe_script = str(req_doc.get("probe_script"))
+        elif bool(args.probe_script_stdin):
+            probe_script = sys.stdin.read()
+        out = run_gatekeeper_probe_sandbox(
+            freeze_dir=args.freeze_dir,
+            lab_root=args.root,
+            probe_script=probe_script,
+            cpu_timeout_s=int(args.cpu_timeout_s),
+            wall_timeout_s=float(args.wall_timeout_s),
+            require_landlock=bool(args.require_landlock),
+            skip_builtin=bool(args.skip_builtin),
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 2
+
+    if args.cmd == "gatekeeper-probe-worker":
+        from harness.research.gatekeeper_probes import execute_gatekeeper_probe_worker
+
+        result_fd = int(args.result_fd) if args.result_fd is not None else None
+        probe_script_txt: str | None = None
+        if args.probe_script_file:
+            sp = Path(args.probe_script_file)
+            if sp.is_file() and not sp.is_symlink():
+                probe_script_txt = sp.read_text(encoding="utf-8")
+                try:
+                    sp.unlink()
+                except OSError:
+                    pass
+        out = execute_gatekeeper_probe_worker(
+            freeze_dir=args.freeze_dir,
+            probe_ws=args.probe_ws,
+            lab_root=args.lab_root,
+            probe_script=probe_script_txt,
+            cpu_seconds=int(args.cpu_seconds),
+            require_landlock=bool(args.require_landlock),
+            skip_builtin=bool(args.skip_builtin),
+            result_fd=result_fd,
+        )
+        raw_line = json.dumps(out, ensure_ascii=False) + "\n"
+        if result_fd is not None:
+            with os.fdopen(result_fd, "wb") as out_fh:
+                out_fh.write(raw_line.encode("utf-8"))
+        else:
+            sys.stdout.write(raw_line)
+            sys.stdout.flush()
+        return 0 if out.get("ok") else 2
+
     if args.cmd == "loop-cursor":
         out = rebuild_loop_cursor(args.root)
         print(json.dumps(out, ensure_ascii=False))
@@ -1071,6 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_card_bytes=int(args.max_bytes),
                     enforce_ast_audit=not bool(args.no_ast_audit),
                     forbidden_tokens=forbidden_tokens,
+                    w1_dir=wb_res,
                 )
             out = {
                 "has_methods": bool(card_text),
@@ -1081,6 +1228,8 @@ def main(argv: list[str] | None = None) -> int:
                 "max_card_bytes": info["max_card_bytes"],
                 "truncated": info["truncated"],
                 "available_symbols": info["available_symbols"],
+                "visibility_tier": info.get("visibility_tier"),
+                "skills_audit": info.get("skills_audit"),
                 "validation_errors": info["validation_errors"],
             }
             _emit_cli_json(out)
@@ -1092,6 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_card_bytes=int(args.max_bytes),
                 enforce_ast_audit=not bool(args.no_ast_audit),
                 forbidden_tokens=forbidden_tokens,
+                w1_dir=wb_res,
             )
         _emit_cli_json(out)
         return 0 if out["passed"] else 2
@@ -1126,6 +1276,142 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, ensure_ascii=False))
         return 0 if out["ok"] else 2
+
+    if args.cmd == "case-opening-card":
+        import numpy as np
+        from collections.abc import Mapping
+        from harness.opening_contract_summary import (
+            build_acceptance_contract_summary,
+            build_scene_hand_physics_cards,
+            build_source_trust_summary,
+            format_opening_checkup_lines,
+        )
+        from harness.opening_overview import render_opening_rgb_2x2
+        from harness.pass1_loader import resolve_hand_reference_provenance
+        from harness.research.cases import resolve_scene_visual_hooks
+        from harness.research.isolation import assert_path_within
+
+        lab_raw = Path(args.lab_root)
+        lab_r = lab_raw.resolve()
+        cid = str(args.case_id or "").strip()
+        if not cid or "/" in cid or "\\" in cid or ".." in cid:
+            raise ValueError(f"Invalid case ID for case-opening-card: {args.case_id!r}")
+        priv_json = assert_path_within(lab_r / "private" / "cases", f"{cid}/CASE_PRIVATE.json")
+        if not priv_json.is_file() or priv_json.is_symlink():
+            raise FileNotFoundError(f"Private case descriptor not found: {priv_json}")
+        priv_doc = json.loads(priv_json.read_text(encoding="utf-8"))
+        pub_json = Path(str(priv_doc["public_case_dir"])) / "CASE_PUBLIC.json"
+        if not pub_json.is_file() or pub_json.is_symlink():
+            raise FileNotFoundError(f"Public case descriptor not found: {pub_json}")
+        pub_doc = json.loads(pub_json.read_text(encoding="utf-8"))
+
+        scene = Scene(priv_doc["clip_path"], priv_doc["config_path"], priv_doc["reference_path"])
+        win_raw = pub_doc.get("reference_window_s") or [0.0, 0.0]
+        win_s = [float(win_raw[0]), float(win_raw[1])]
+
+        ref_prov_map: dict[str, Any] | None = None
+        ref_p = Path(str(priv_doc["reference_path"]))
+        if ref_p.is_file() and not ref_p.is_symlink():
+            import zipfile
+
+            try:
+                with np.load(ref_p, allow_pickle=False) as rz:
+                    if "hand_reference_provenance" in rz.files:
+                        raw_hp = rz["hand_reference_provenance"]
+                        raw_val = raw_hp.item() if getattr(raw_hp, "ndim", 0) == 0 else raw_hp
+                        if isinstance(raw_val, (bytes, bytearray)):
+                            raw_val = raw_val.decode("utf-8", errors="ignore")
+                        ref_prov_map = {"hand_reference_provenance": str(raw_val)}
+            except (OSError, ValueError, TypeError, KeyError, EOFError, zipfile.BadZipFile):
+                ref_prov_map = None
+
+        hand_prov = resolve_hand_reference_provenance(
+            retarget=ref_prov_map,
+            config_path=priv_doc.get("config_path"),
+            scene=scene,
+        )
+        source_trust = build_source_trust_summary(hand_prov)
+
+        hand_chains, physics_card = build_scene_hand_physics_cards(scene.m, scene, dt_s=float(scene.dt))
+        bound_objs = getattr(getattr(scene, "b", None), "objects", ()) or ()
+        obj_ids = [str(o["id"]) for o in bound_objs if isinstance(o, Mapping) and "id" in o]
+        cc = getattr(scene, "coupling_contract", None)
+        pc = cc.get("phase_interaction_contract") if isinstance(cc, Mapping) else None
+
+        nc_doc: Mapping[str, Any] | None = None
+        ec_doc: Mapping[str, Any] | None = None
+        if priv_doc.get("observer_path"):
+            p_obs = Path(str(priv_doc["observer_path"]))
+            if p_obs.is_file() and not p_obs.is_symlink():
+                try:
+                    parsed_nc = json.loads(p_obs.read_text(encoding="utf-8"))
+                    if isinstance(parsed_nc, Mapping):
+                        nc_doc = parsed_nc
+                except (OSError, ValueError, TypeError):
+                    nc_doc = None
+        if priv_doc.get("evaluation_contract_path"):
+            p_ec = Path(str(priv_doc["evaluation_contract_path"]))
+            if p_ec.is_file() and not p_ec.is_symlink():
+                try:
+                    parsed_ec = json.loads(p_ec.read_text(encoding="utf-8"))
+                    if isinstance(parsed_ec, Mapping):
+                        ec_doc = parsed_ec
+                except (OSError, ValueError, TypeError):
+                    ec_doc = None
+        acc_summary = build_acceptance_contract_summary(
+            native_contract=nc_doc,
+            evaluation_contract=ec_doc,
+            phase_contract=pc if isinstance(pc, Mapping) else None,
+        )
+
+        opening_summary_doc = {
+            "task_clock": {
+                "dt_s": float(scene.dt),
+                "start_reference_s": win_s[0],
+                "task_end_reference_s": win_s[1],
+                "short_window_s": win_s,
+            },
+            "source_trust": source_trust,
+            "objects": obj_ids,
+            "hand_chains": hand_chains,
+            "physics_card": physics_card,
+            "acceptance_contract": acc_summary,
+            "baseline_eval": None,
+        }
+        checkup_lines = format_opening_checkup_lines(opening_summary_doc)
+
+        overview_img: dict[str, Any] | None = None
+        if bool(args.include_overview_image):
+            cache_dir_p: Path | None = None
+            if args.out_image_dir:
+                cand_out = Path(str(args.out_image_dir))
+                if cand_out.is_symlink():
+                    raise PermissionError(f"case-opening-card refuses symlinked --out-image-dir: {cand_out}")
+                cache_dir_p = cand_out.resolve()
+            rgb_res, _staged_res, _cam_track = resolve_scene_visual_hooks(
+                scene,
+                priv_doc["clip_path"],
+                priv_doc["config_path"],
+                priv_doc["reference_path"],
+            )
+            src_tag = f"{cid}:{str(pub_doc.get('start_state_sha256') or '')[:12]}"
+            overview_img = render_opening_rgb_2x2(
+                rgb_res,
+                win_s,
+                cache_dir=cache_dir_p,
+                source_tag=src_tag,
+            )
+
+        out = {
+            "schema": "trajectory.research_case_opening_card.v1",
+            "case_id": cid,
+            "reference_window_s": win_s,
+            "source_trust": source_trust,
+            "opening_checkup_lines": checkup_lines,
+            "overview_image": overview_img,
+        }
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
 
     if args.cmd == "solve-visual-bundle":
         from harness.research.isolation import assert_path_within
@@ -1174,6 +1460,18 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=out_p,
             mechanism_only=bool(args.mechanism_only),
         )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "check-pair-regression":
+        from harness.research.judge import check_single_pair_regression
+
+        ja_p = Path(args.judge_a).resolve()
+        jb_p = Path(args.judge_b).resolve()
+        ra = json.loads(ja_p.read_text(encoding="utf-8")) if ja_p.is_file() else None
+        rb = json.loads(jb_p.read_text(encoding="utf-8")) if jb_p.is_file() else None
+        pspec = json.loads(args.plan_case_json) if args.plan_case_json else None
+        out = check_single_pair_regression(ra, rb, planned_spec=pspec)
         print(json.dumps(out, ensure_ascii=False))
         return 0
 

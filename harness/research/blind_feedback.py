@@ -240,7 +240,7 @@ def _assert_zero_blind_leakage(serialized_text: str, forbidden_tokens: set[str],
         elif len(tlow) >= 3:
             if re.search(rf"(?<![A-Za-z0-9]){re.escape(tlow)}(?![A-Za-z0-9])", low):
                 raise PermissionError(f"Blind-val feedback leak sentinel blocked {label}: leaked token {tok!r}")
-    for forbidden_key in ("visual_reason", "per_case_briefs", "turns/"):
+    for forbidden_key in ("visual_reason", "per_case_briefs", "turns/", "early_stop_case_id"):
         if forbidden_key in serialized_text:
             raise PermissionError(f"Blind-val feedback leak sentinel blocked {label}: forbidden field {forbidden_key!r}")
 
@@ -269,9 +269,12 @@ def build_blind_val_aggregate_feedback(
     forbidden_tokens = _collect_heldout_leak_tokens(root, case_ids)
     forbidden_lower = {t.lower() for t in forbidden_tokens if len(t) >= 3}
 
-    eff_a, fail_a = _summarize_arm_metrics(per_case_entries, "A", forbidden_lower)
-    eff_b, fail_b = _summarize_arm_metrics(per_case_entries, "B", forbidden_lower)
-    both_passed_entries = [e for e in per_case_entries if str(e.get("outcome") or "") == "both_passed"]
+    evaluated_entries = [e for e in per_case_entries if str(e.get("outcome") or "") != "skipped_early_stop"]
+    n_skipped_early = len(per_case_entries) - len(evaluated_entries)
+
+    eff_a, fail_a = _summarize_arm_metrics(evaluated_entries, "A", forbidden_lower)
+    eff_b, fail_b = _summarize_arm_metrics(evaluated_entries, "B", forbidden_lower)
+    both_passed_entries = [e for e in evaluated_entries if str(e.get("outcome") or "") == "both_passed"]
     bp_a, _ = _summarize_arm_metrics(both_passed_entries, "A", forbidden_lower)
     bp_b, _ = _summarize_arm_metrics(both_passed_entries, "B", forbidden_lower)
 
@@ -291,9 +294,20 @@ def build_blind_val_aggregate_feedback(
         "mean_candidates_delta": _metric_delta(bp_b["controlled_candidates"], bp_a["controlled_candidates"]),
     }
 
-    b_read_count = sum(1 for e in per_case_entries if (e.get("B_usage") or {}).get("read") is True)
-    b_called_count = sum(1 for e in per_case_entries if (e.get("B_usage") or {}).get("imported_or_called") is True)
+    b_read_count = sum(1 for e in evaluated_entries if (e.get("B_usage") or {}).get("read") is True)
+    b_called_count = sum(1 for e in evaluated_entries if (e.get("B_usage") or {}).get("imported_or_called") is True)
     ext_adopt = dict(usage_summary.get("ext_adoption") or {})
+    delivered_skills = [str(s) for s in (ext_adopt.get("delivered_skills") or ()) if str(s).strip()]
+    skills_read_counts = {
+        str(k): int(v or 0)
+        for k, v in (ext_adopt.get("skills_read_counts") or {}).items()
+    }
+    unused_delivered_skills = [str(s) for s in (ext_adopt.get("unused_delivered_skills") or ()) if str(s).strip()]
+    skill_retirement_candidates = [
+        dict(item)
+        for item in (ext_adopt.get("skill_retirement_candidates") or ())
+        if isinstance(item, Mapping)
+    ]
 
     doc: dict[str, Any] = {
         "schema": BLIND_VAL_FEEDBACK_SCHEMA,
@@ -308,7 +322,9 @@ def build_blind_val_aggregate_feedback(
         "verdict": str(verdict),
         "pairing_valid": bool(pairing_valid),
         "n_blind_cases": len(set(case_ids)),
-        "n_paired_evaluations": len(per_case_entries),
+        "n_paired_evaluations": len(evaluated_entries),
+        "n_skipped_early_stop": int(n_skipped_early),
+        "early_stopped_on_regression": bool(n_skipped_early > 0),
         "counts": {str(k): int(v) for k, v in counts.items()},
         "n_regressions": int(n_regressions),
         "delivered_a1_files": list(a1_files),
@@ -322,6 +338,10 @@ def build_blind_val_aggregate_feedback(
             "any_B_imported_or_called": usage_summary.get("any_B_imported_or_called"),
             "any_B_benefited": bool(usage_summary.get("any_B_benefited")),
             "ext_adoption": ext_adopt,
+            "delivered_skills": delivered_skills,
+            "skills_read_counts": dict(sorted(skills_read_counts.items())),
+            "unused_delivered_skills": unused_delivered_skills,
+            "skill_retirement_candidates": skill_retirement_candidates,
         },
         "aggregate_efficiency": {
             "arm_A": eff_a,
@@ -340,9 +360,16 @@ def build_blind_val_aggregate_feedback(
         "",
         "- **Isolation Policy**: Strictly blind validation split (`scope=blind_val_loop`). Case IDs, object/task names, per-case windows, visual prose, and solver timelines are intentionally withheld to prevent test-set overfitting.",
         f"- **Snapshot**: `{snapshot_id}` (`a1={list(a1_files)}`, `wb={list(wb_files)}`, `symbols={list(wb_symbols)}`)",
-        f"- **Verdict**: `{verdict}` | **Blind Pairs**: `{len(per_case_entries)}` across `{len(set(case_ids))}` unseen tasks | **Regressions**: `{int(n_regressions)}`",
+        f"- **Verdict**: `{verdict}` | **Blind Pairs Evaluated**: `{len(evaluated_entries)}/{len(per_case_entries)}` across `{len(set(case_ids))}` unseen tasks (skipped_early_stop=`{n_skipped_early}`) | **Regressions**: `{int(n_regressions)}`",
         f"- **Paired Counts**: `{json.dumps(doc['counts'], sort_keys=True)}`",
-        f"- **Deliverable Usage**: `B_read={b_read_count}/{len(per_case_entries)}`, `B_called={b_called_count}/{len(per_case_entries)}`, `ext_calls={ext_adopt.get('total_ext_calls', 0)}`, `ext_errors={ext_adopt.get('total_ext_errors', 0)}`, `methods={ext_adopt.get('methods_called', [])}`",
+        f"- **Deliverable Usage**: `B_read={b_read_count}/{len(evaluated_entries)}`, `B_called={b_called_count}/{len(evaluated_entries)}`, `ext_calls={ext_adopt.get('total_ext_calls', 0)}`, `ext_errors={ext_adopt.get('total_ext_errors', 0)}`, `methods={ext_adopt.get('methods_called', [])}`",
+        *(
+            [
+                f"- **Skills Adoption (diagnostic only, promotion_weight=0.0)**: `delivered={delivered_skills}`, `read_counts={json.dumps(dict(sorted(skills_read_counts.items())), sort_keys=True)}`, `unused={unused_delivered_skills}`, `retirement_candidates={json.dumps(skill_retirement_candidates, sort_keys=True)}`"
+            ]
+            if delivered_skills
+            else []
+        ),
         "",
         "## Aggregate Efficiency (Arm A Baseline vs Arm B Candidate)",
         "",
@@ -378,7 +405,8 @@ def summarize_blind_feedback_for_event(blind_doc: Mapping[str, Any]) -> dict[str
     arm_b = eff.get("arm_B") if isinstance(eff.get("arm_B"), Mapping) else {}
     d_all = eff.get("B_minus_A_all_pairs") if isinstance(eff.get("B_minus_A_all_pairs"), Mapping) else {}
     f_b = (blind_doc.get("anonymized_failure_modes") or {}).get("arm_B") if isinstance(blind_doc.get("anonymized_failure_modes"), Mapping) else {}
-    return {
+    us_b = blind_doc.get("usage_summary") if isinstance(blind_doc.get("usage_summary"), Mapping) else {}
+    out_summary: dict[str, Any] = {
         "n_blind_cases": int(blind_doc.get("n_blind_cases") or 0),
         "n_paired_evaluations": int(blind_doc.get("n_paired_evaluations") or 0),
         "n_regressions": int(blind_doc.get("n_regressions") or 0),
@@ -390,6 +418,12 @@ def summarize_blind_feedback_for_event(blind_doc: Mapping[str, Any]) -> dict[str
         "arm_B_physics_failure_conditions": dict((f_b or {}).get("physics_failure_conditions") or {}),
         "arm_B_visual_verdicts": dict((f_b or {}).get("visual_verdicts") or {}),
     }
+    if us_b.get("delivered_skills"):
+        out_summary["delivered_skills"] = list(us_b.get("delivered_skills") or ())
+        out_summary["skills_read_counts"] = dict(us_b.get("skills_read_counts") or {})
+        out_summary["unused_delivered_skills"] = list(us_b.get("unused_delivered_skills") or ())
+        out_summary["skill_retirement_candidates"] = list(us_b.get("skill_retirement_candidates") or ())
+    return out_summary
 
 
 __all__ = [

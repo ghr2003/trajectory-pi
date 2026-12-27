@@ -5,6 +5,7 @@
  * Strictly red-line compliant:
  * - Zero hardware/anatomy/task/object hardcoding or forbidden blind vocabulary.
  * - Live-verified exact signatures and return keys matching `workbench/kin_api.py`.
+ * - Input-routed static branches (strong mocap prior vs weak monocular RGB prior + optional passive mechanism add-on).
  * - Explicit `ctx.meta['key']` dict-access contract, stateless sandbox rules, and high-frequency pitfalls.
  */
 
@@ -12,69 +13,208 @@ export const WORKBENCH_META_AND_CONVENTIONS = `- **\`ctx.meta\` is a read-only \
 - **\`c0.dense_commands\` is a read-only dict (access via \`['key']\`, not attributes)**: for N controls and H hands, keys are \`'wrist_position_world_m'\` [N,H,3], \`'wrist_quaternion_wxyz'\` [N,H,4], \`'actuator_target'\` [N,nu], \`'actual_time_s'\` [N+1], \`'reference_time_s'\` [N+1], and \`'hand_order'\`.
 - **Quaternion & \`Rotation\` convention**: All workbench/MuJoCo quaternions are \`wxyz\`; \`scipy.spatial.transform.Rotation.from_quat\` expects \`xyzw\` (\`np.roll(q, -1, axis=-1)\` -> \`from_quat\`; \`np.roll(rot.as_quat(), 1, axis=-1)\` -> \`wxyz\`). \`Rotation.from_rotvec\` requires shape \`(3,)\` or \`(N, 3)\` (never 1D length-N). Prefer \`ctx.math.quat_slerp_wxyz\`, \`ctx.math.quat_hemisphere_align\`, and \`Pose\`.`;
 
-export const WORKBENCH_KIN_REFERENCE = `- **White-Box Kinematics (\`ctx.kin\` — read-only on \`ctx.data\`, zero hidden rollouts; prefer built-ins over hand-rolled IK/spline loops)**:
-  - **Discovery & exact input conventions**:
-    - \`ctx.kin.chains\` -> tuple of \`{chain_id, side, root_body_id, endpoint_body_id, geom_ids, region_tags, actuator_ids}\`; \`ctx.kin.is_arm_enforced\` -> bool.
+const KIN_DISCOVERY_CONVENTIONS = `  - **Discovery & exact input conventions**:
+    - \`ctx.kin.chains\` -> tuple of \`{chain_id, side, root_body_id, endpoint_body_id, geom_ids, region_tags, actuator_ids}\` (\`cids = [c['chain_id'] for c in ctx.kin.chains if c['side'] == side]\`); \`ctx.kin.is_arm_enforced\` -> bool.
     - \`obj_pose=None\` reuses \`key['obj_pose']\` when fitted for the same \`obj_id\` or auto-samples \`obj_id\`'s reference pose at \`key['t_s']\` (or pass 7D \`xyz+wxyz\` / \`Pose\`).
-    - Keys in \`gaps\` (meters, \`0.0\`=surface contact), \`normal_forces_n\` (Newtons inward), \`goals\` (3D world m), and \`pins\` accept any \`chain_id\` on \`side\` (read from \`opening_summary['hand_chains']\`, \`clearance_map\`, or \`ctx.kin.chains\`), unique \`region_tag\`, or collision \`geom_id\` belonging to \`side\`.
-  - **Complete exact signatures & return keys**:
-    - \`ctx.kin.clearance_map(obj_id, side=None, t=None, ref='actual')\` -> formatted table of per-chain \`chain_id\`, endpoint \`g=<geom_id>\`, signed \`clr\` (mm), \`Fn\` (N), and servo \`lag\` (deg).
+    - Keys in \`gaps\` (meters, \`0.0\`=surface contact), \`normal_forces_n\` (Newtons inward), \`goals\` (3D world m), and \`pins\` accept any \`chain_id\` on \`side\` (read from \`opening_summary['hand_chains']\`, \`clearance_map\`, or \`ctx.kin.chains\`), unique \`region_tag\`, or collision \`geom_id\` belonging to \`side\`.`;
+
+const KIN_SHARED_CORE_SIGNATURES = `    - \`ctx.kin.clearance_map(obj_id, side=None, t=None, ref='actual')\` -> per-chain \`chain_id\`, \`g=<geom_id>\`, signed \`clr\` (mm), \`Fn\` (N), servo \`lag\` (deg).
     - \`ctx.kin.object_reference_track(obj_id, *, t0=None, t1=None)\` -> \`{'times_s', 'pos_world_m', 'quat_wxyz', 'poses_wxyz'}\`.
     - \`ctx.kin.sample_keyframe(cand, side, t_s)\` -> \`{'t_s', 'pos_m', 'quat_wxyz', 'ctrl'}\` (requires all 3 args: \`cand, side, t_s\`).
     - \`ctx.kin.hand_fk(side, pos, quat, ctrl, geom_ids=None, *, jac=False)\` -> \`{'geom_ids', 'xyz', 'rot', 'actuator_ids'}\` (plus \`'jac'\` when \`jac=True\`).
-    - \`ctx.kin.hand_gaps(side, pos, quat, ctrl, obj_id, obj_pose, geom_ids=None)\` -> \`{'geom_ids', 'gap', 'point', 'gradient', 'obj_geom', 'other', 'actuator_ids'}\` (all meters; negative \`gap\` = penetration).
+    - \`ctx.kin.hand_gaps(side, pos, quat, ctrl, obj_id, obj_pose, geom_ids=None)\` -> \`{'geom_ids', 'gap', 'point', 'gradient', 'obj_geom', 'other', 'actuator_ids'}\` (meters; negative \`gap\` = penetration).
     - \`ctx.kin.force_to_ctrl_delta(side, pos, quat, ctrl, body_ids, points_world_m, forces_world_n, *, clip_to_bounds=True)\` -> \`{'ctrl_target', 'delta_ctrl', 'joint_torque_nm', 'clamped_torque_nm', 'actuator_ids', 'body_ids', 'ctrl_saturated', 'force_saturated'}\`.
-    - \`ctx.kin.fit_contact_keyframe(side, obj_id, obj_pose, prior_key, *, goals=None, gaps=None, pins=None, init_key=None, clear_m=0.0015, digit_clear_m=None, floor_z_m=0.0, prior_scale=(0.015, 0.14, 0.24), local_sigma_m=None, goal_sigma_m=0.003, gap_sigma_m=0.0008, pin_sigma_m=0.00025, max_iters=12, ...)\` -> fitted keyframe dict (\`'t_s', 'pos_m', 'quat_wxyz', 'ctrl', 'obj_pose', 'obj_pose_obj_id', 'converged', 'wrist_delta_mm', 'wrist_delta_deg', 'geom_reports'\`).
+    - \`ctx.kin.fit_contact_keyframe(side, obj_id, obj_pose, prior_key, *, goals=None, gaps=None, pins=None, init_key=None, clear_m=0.0015, digit_clear_m=None, floor_z_m=0.0, prior_scale=(0.015, 0.14, 0.24), max_iters=12)\` -> fitted keyframe dict (\`'t_s', 'pos_m', 'quat_wxyz', 'ctrl', 'obj_pose', 'converged', 'wrist_delta_mm', 'wrist_delta_deg', 'geom_reports'\`).
     - \`ctx.kin.apply_contact_preload(side, obj_id, obj_pose, keyframe, normal_forces_n, *, clip_to_bounds=True)\` -> preloaded keyframe dict.
     - \`ctx.kin.interpolate_hand_path(cand, side, keyframes, *, obj_track=None, smooth_s=0.03, ramp_in_s=0.15, end_s=None, ramp_out_s=0.0)\` -> \`Candidate\`.
     - \`ctx.kin.transport_keyframe(keyframe, from_obj_pose, to_obj_pose)\` -> rigidly transported keyframe dict.
-    - \`ctx.kin.roll_contact_keyframes(side, obj_id, obj_pose, start_key, target_prior, *, pin_geom_ids, steps=4, gap_m=0.0, **fit_kwargs)\` -> \`list[keyframe]\`.
-    - \`ctx.kin.continue_moving_contact(cand, side, obj_id, targets, *, history_weight=0.35, gap_m=0.0004, preload_n=1.0, **fit_kwargs)\` -> \`list[keyframe]\`.
-    - \`ctx.kin.retime_hand_window(cand, side, times_s, delay_s)\` -> \`Candidate\` (\`times_s=(on, full, fade, off)\`).
-    - \`ctx.kin.swing_about_object(cand, side, obj_id, times_s, rotvec_deg, *, translate_m=(0.0, 0.0, 0.0))\` -> \`Candidate\`.
-    - \`ctx.kin.detect_rotation_strokes(obj_id, *, t_range=None, axis_world=None, min_speed_deg_s=30.0, min_arc_deg=8.0, merge_gap_s=0.18, smooth_s=0.032, side=None)\` -> \`{'axis_world', 'net_arc_deg', 'strokes', 'interaction_windows_s'}\`.
-    - \`ctx.kin.plan_axial_gait(cand, side, obj_id, strokes, *, axis_world=None, contact_geoms=None, counter_side=None, counter_angle_gain=0.0, normal_force_n=4.0, tangential_force_n=0.0, open_margin_m=0.004, axial_lift_m=0.0, stroke_axial_relief_m=0.0, unwind_fraction=1.0, stroke_scale=1.0, stroke_overrides=None, lead_s=0.0, compensate_damping=True, exit_window_s=None, pad_schedule=None, self_clear_m=None, self_clear_sigma_m=0.0001, ...)\` -> \`Candidate\`.
-    - \`ctx.kin.synthesize_contact_span(cand, side, obj_id, t_span, keyframe, *, normal_forces=None, entry_s=0.30, exit_s=0.30, entry_lift_m=0.010, clear_m=0.005, digit_clear_m=0.0008, lead_s=0.12, smooth_s=0.030, ...)\` -> \`Candidate | list[Candidate]\` (pass list of preload dicts to share transition IK across a parallel \`ctx.eval_native\` sweep).
-    - \`ctx.kin.discover_contact_spans(cand=None, *, entities=None, sides=None, near_margin_m=0.018, tip_bias_m=0.002, accel_smooth_s=0.04, safety_factor=2.0, min_carry_force_n=3.0, contact_force_n=1.0, inertial_accel_cap_g=2.0)\` -> \`list[dict]\` (\`'span_idx', 'entity_id', 'body_id', 'kinematic_mode', 'is_whole_free_rigid', 'side', 'carry', 't_span_s', 'active_span_s', 'seed_t_s', 'pads', 'chain_ids', 'partner_sides', 'mass_kg', 'friction_mu', 'accel_p90_m_s2', 'est_normal_force_n', 'min_gap_mm'\`).
-    - \`ctx.kin.balance_contact_forces(obj_id, obj_pose, contacts, *, balance_ratio=0.92, gravity_comp=1.0, external_wrench_world=None, wrench_reg=0.01, wrist_feedforward=True, max_wrist_ff_m=0.03, max_wrist_ff_rad=0.25, clip_to_bounds=True)\` -> \`{'obj_id', 'obj_pose', 'mass_kg', 'characteristic_arm_m', 'keyframes', 'per_hand', 'net_raw_wrench', 'net_internal_wrench_residual', 'target_load_wrench', 'achieved_load_wrench', 'wrench_counterexample?'}\` (automatically attaches a Coulomb friction-cone \`wrench_counterexample\` when infeasible; rejects articulated/fixed-base links unless \`external_wrench_world\` is passed).
-    - \`ctx.kin.compile_contact_spans(cand=None, spans=None, *, overrides=None, force_scales=1.0, balance_ratio=0.92, gravity_comp=1.0, wrist_feedforward=True, max_wrist_ff_m=0.03, max_wrist_ff_rad=0.25, entry_s=0.25, exit_s=0.25, entry_lift_m=0.0, exit_lift_m=0.0, clear_m=0.005, lead_s=0.015, smooth_s=0.025, follow_excursion=0.0, restore_idle=0.0, guard_after_release=False, return_report=False, ...)\` -> \`Candidate | list[Candidate] | dict\` (compiles all contract spans with shared bimanual 6D wrench balancing, SE(3)-covariant gravity load, 6-DoF wrist feedforward, and shared IK across \`force_scales\`; customize any span via \`overrides={idx: {'seed_t_s', 'start_s', 'end_s', 'pads', 'normal_force_n', 'offset_world_m', 'entry_lift_m', 'exit_lift_m', 'follow_excursion', 'pin_excursion', 'restore_idle', 'guard_after_release', 'skip', ...}}\`).
-    - \`ctx.kin.discover_passive_mechanisms()\` -> \`list[{'joint_id', 'joint_name', 'joint_type', 'body_id', 'body_name', 'root_entity_id', 'root_is_free', 'physical_range', 'stiffness', 'damping', 'frictionloss', 'child_collision_geoms'}]\`.
-    - \`ctx.kin.passive_joint_reference_track(joint_or_part, *, t0=None, t1=None)\` -> \`{'joint_name', 'times_s', 'qpos', 'source'} | None\`.
-    - \`ctx.kin.mechanism_demand_profile(joint_or_part, t_span=None, *, n_samples=25, base_pose=None)\` -> \`{'times_s', 'q_ref', 'tau_bias', 'tau_required', 'gravity_assisted', 'sign_flip_times_s', 'motion_onset_s', 'motion_end_s', 'peak_resist_tau', 'peak_assist_tau'}\` (exact RNE sweep revealing gravity dead-center sign flips and resist vs brake phases; single-state query: \`ctx.kin.mechanism_generalized_demand(joint_or_part, *, q_target=None, qdot=0.0, qddot=0.0, motion_dir=None, base_pose=None)\`).
-    - \`ctx.kin.body_local_surface_frame(body_or_part, *, t_s=None, q_passive=None, base_pose=None)\` -> \`{'pos_world_m', 'rot_world_3x3', 'extents_local_m', 'thickness_m', 'thin_axis_world', 'principal_axes_world_3x3', 'surface_faces_world', 'joint_axis_world?'}\` (compiled collision geometry faces & thin-plate normals).
-    - \`ctx.kin.audit_mechanism_rollout(row, joint_or_part, t_span=None, *, n_samples=41, divergence_tol=None)\` -> \`{'q_err_max_abs', 'q_err_rms', 'q_err_terminal', 'first_divergence', 'base_drift_max_mm', 'hand_child_contact_n'}\`.
-    - \`ctx.kin.solve_mechanism_drive(side, joint_or_part, keyframe, *, target_tau_q=None, target_q_delta=None, assist_mode='brake', ...)\` / \`ctx.kin.solve_base_stabilization(hold_side, root_entity, hold_keyframe, applied_wrench_world, *, safety_factor=1.5, ...)\` / \`ctx.kin.compile_mechanism_drive(cand=None, *, joint_or_part, drive_side, t_span, hold_side=None, force_scales=(1.0,), assist_mode='brake', ...)\` / \`ctx.kin.support_balance(obj_id, *, applied_wrench_world=(0,0,0,0,0,0), ...)\`.
-    - \`ctx.kin.trim_carry_pose(row, side, obj_id, t_range, *, gains=(0.35, 0.65, 0.95), ramp_s=0.22, blur_s=0.095, lead_s=0.02, limit_m=0.024, limit_deg=19.0, hold_end=False, relative_to=None, ...)\` -> \`list[Candidate]\` (pass \`relative_to=other_id\` for two-body relative alignment).
-    - \`ctx.kin.review_rollout(row, side, t_range, *, obj_id=None, n_samples=61, include_trace=False, force_threshold_n=0.05, onset_fraction=1/3, pre_onset_window_s=0.05)\` -> \`{'wrist_pos_mm', 'wrist_rot_deg', 'posture_mm', 'joint_rms_deg', 'chain_tip_review', 'obj_pos_mm', 'obj_rot_deg', 'obj_tilt_deg', 'chain_mean_load_n', 'onset_backtrace', ...}\`.
-    - \`ctx.kin.polish_trajectory(row, side, t_range, *, strengths=(0.2, 0.45, 0.8), chains=None, step_s=0.05, smooth_s=0.105, ramp_s=0.35, hold_end=False, ...)\` -> \`list[Candidate]\`.
-    - \`ctx.kin.sample_contact_loads(row, side, obj_id, t_range, *, n_samples=101, force_threshold_n=0.05)\` -> dict.
-    - \`ctx.kin.arm_reachability(side, wrist_pos, wrist_quat, prev_arm_q=None, *, include_wrist_camera=None)\` -> dict.
-    - \`ctx.kin.all_chain_fidelity(row_or_dense, t0=None, t1=None, *, max_fk_samples=None)\` -> dict.
-    - \`ctx.kin.phase_coverage(row, *, steps=None, history=True, force_n=None, grace_s=None)\` -> dict.
-  - **1) Fast multi-span compilation & force-scale sweep (recommended Turn-1 starter)**:
+    - \`ctx.kin.trim_carry_pose(row, side, obj_id, t_range, *, gains=(0.35, 0.65, 0.95), ramp_s=0.22, hold_end=False, relative_to=None)\` -> \`list[Candidate]\`.
+    - \`ctx.kin.review_rollout(row, side, t_range, *, obj_id=None, n_samples=61, include_trace=False)\` -> \`{'wrist_pos_mm', 'wrist_rot_deg', 'posture_mm', 'joint_rms_deg', 'chain_tip_review', 'reset_cost_mm', 'obj_pos_mm', 'obj_rot_deg', 'chain_mean_load_n', 'onset_backtrace'}\`.
+    - \`ctx.kin.polish_trajectory(row, side, t_range, *, strengths=(0.2, 0.45, 0.8), chains=None, hold_end=False)\` -> \`list[Candidate]\`.
+    - \`ctx.kin.retime_hand_window(cand, side, times_s, delay_s)\` / \`ctx.kin.swing_about_object(cand, side, obj_id, times_s, rotvec_deg, *, translate_m=(0.0, 0.0, 0.0))\` -> \`Candidate\`.
+    - \`ctx.kin.sample_contact_loads(row, side, obj_id, t_range, *, n_samples=101)\` / \`ctx.kin.arm_reachability(side, wrist_pos, wrist_quat, prev_arm_q=None)\` / \`ctx.kin.all_chain_fidelity(row_or_dense, t0=None, t1=None)\` -> diagnostic dicts.`;
+
+const KIN_STRONG_TIER1_SIGNATURES = `    - \`ctx.kin.discover_contact_spans(cand=None, *, entities=None, sides=None, near_margin_m=0.018)\` -> \`list[dict]\` of inferred interaction spans.
+    - \`ctx.kin.compile_contact_spans(cand=None, spans=None, *, overrides=None, force_scales=1.0, balance_ratio=0.92, gravity_comp=1.0, wrist_feedforward=True, entry_s=0.25, exit_s=0.25, clear_m=0.005, smooth_s=0.025, return_report=False)\` -> \`Candidate | list[Candidate] | dict\`.
+    - \`ctx.kin.synthesize_contact_span(cand, side, obj_id, t_span, keyframe, *, normal_forces=None, entry_s=0.30, exit_s=0.30, entry_lift_m=0.010, clear_m=0.005, digit_clear_m=0.0008, lead_s=0.12, smooth_s=0.030, guide_source='video', guide_alpha=1.0, transition_knots=5, prior_scale=(0.015, 0.14, 0.24), gap_sigma_m=0.0008, floor_z_m=0.0, max_iters=10)\` -> \`Candidate | list[Candidate]\`.`;
+
+const KIN_WEAK_TIER1_SIGNATURES = `    - \`ctx.kin.body_local_surface_frame(body_or_part, *, t_s=None, q_passive=None, base_pose=None)\` -> local AABB, surface faces, and world PCA axes.
+    - \`ctx.kin.seed_surface_keyframe(side, obj_id, obj_pose, anchor_world_m, approach_dir_world, *, tangent_dir_world=None, standoff_m=0.015, t_s=0.0, ctrl=None)\` -> geometry-seeded keyframe dict.
+    - \`ctx.kin.synthesize_contact_span(cand, side, obj_id, t_span, keyframe, *, normal_forces=None, entry_s=0.30, exit_s=0.30, entry_lift_m=0.010, clear_m=0.005, digit_clear_m=0.0008, lead_s=0.12, smooth_s=0.030, guide_source='geometry', guide_alpha=1.0, transition_knots=5, prior_scale=(0.08, 0.45, 0.6), gap_sigma_m=0.0008, floor_z_m=0.0, max_iters=10)\` -> \`Candidate | list[Candidate]\`.`;
+
+export const PASSIVE_MECHANISM_ADDON = `  - **Passive 1-DoF Mechanism Add-on (hinge/slide active in this scene)**:
     \`\`\`python
-    spans = ctx.kin.discover_contact_spans()
-    cands = ctx.kin.compile_contact_spans(spans=spans, force_scales=(0.8, 1.0, 1.5))
-    br = ctx.eval_native(cands, stop_on_failure=False)
+    mech = ctx.kin.discover_passive_mechanisms()[0]
+    sf = ctx.kin.body_local_surface_frame(mech['body_name'], t_s=t0)
+    kf = ctx.kin.fit_contact_keyframe(side, mech['body_name'], None, prior_kf, gaps={c0_id: 0.0})
+    cands = ctx.kin.compile_mechanism_drive(c0, joint_or_part=mech['joint_name'], drive_side=side, t_span=(t0, t1), init_keyframe=kf, force_scales=(1.0, 1.5))
     \`\`\`
-  - **2) Low-level single-span contact onset / preload / transport synthesis**:
+    - Tier-2 mechanism catalog (call \`print(ctx.help('kin/<name>'))\` for exact kwargs & return keys): \`ctx.kin.discover_passive_mechanisms\`, \`ctx.kin.passive_joint_reference_track\`, \`ctx.kin.mechanism_demand_profile\`, \`ctx.kin.mechanism_generalized_demand\`, \`ctx.kin.body_local_surface_frame\`, \`ctx.kin.audit_mechanism_rollout\`, \`ctx.kin.solve_mechanism_drive\`, \`ctx.kin.solve_base_stabilization\`, \`ctx.kin.compile_mechanism_drive\`, \`ctx.kin.support_balance\`.`;
+
+const KIN_STRONG_PRIOR_BLOCK = `  - **Strong-Prior Opening Card (3-line contact span synthesis)**:
     \`\`\`python
-    tr = ctx.kin.object_reference_track(obj_id)  # {'times_s','pos_world_m','quat_wxyz','poses_wxyz'}
-    cids = [c['chain_id'] for c in ctx.kin.chains if c['side'] == side]
-    k_pre, k0 = ctx.kin.sample_keyframe(c0, side, t_pre), ctx.kin.sample_keyframe(c0, side, t_touch)
-    fit = ctx.kin.fit_contact_keyframe(side, obj_id, None, k0, gaps={cids[0]: 0.0, cids[1]: 0.0})
-    loaded = ctx.kin.apply_contact_preload(side, obj_id, None, fit, {cids[0]: 3.0, cids[1]: 3.0})
-    c1 = ctx.kin.interpolate_hand_path(c0, side, [(t_pre, k_pre), (t_touch, fit), (t_load, loaded)], obj_track=tr, end_s=t_release, ramp_out_s=0.15)
+    kf = ctx.kin.fit_contact_keyframe(side, obj_id, obj_pose, ctx.kin.sample_keyframe(c0, side, t0), gaps={c0_id: 0.0})
+    cand = ctx.kin.synthesize_contact_span(c0, side, obj_id, (t0, t1), kf, normal_forces={c0_id: fn})
+    br = ctx.eval_native(cand, stop_on_failure=True)
     \`\`\`
-  - **3) Object pose drift during carry or two-body alignment**: \`cands = ctx.kin.trim_carry_pose(row, side, obj_id, (t_load, t_end), relative_to=ref_id_or_None)\` -> pass \`cands\` directly to \`ctx.eval_native(cands)\`.
-  - **4) Passive 1-DoF articulated mechanism (hinge/slide) white-box workflow**:
+  - **Tier-1 Core High-Frequency Signatures (strong mocap prior)**:
+${KIN_STRONG_TIER1_SIGNATURES}
+${KIN_SHARED_CORE_SIGNATURES}
+  - **Tier-2 Specialized Primitives (call \`print(ctx.help('kin/<name>'))\` for exact kwargs & return keys)**:
+    - Force balance, axial gait & selective posture: \`ctx.kin.balance_contact_forces\`, \`ctx.kin.roll_contact_keyframes\`, \`ctx.kin.detect_rotation_strokes\`, \`ctx.kin.plan_axial_gait\`, \`ctx.kin.phase_coverage\`, \`ctx.kin.free_blend\`.`;
+
+const KIN_WEAK_PRIOR_BLOCK = `  - **Weak-Prior Opening Card (monocular RGB — seed from geometry + Real RGB anchor)**:
     \`\`\`python
-    m0 = ctx.kin.discover_passive_mechanisms()[0]
-    prof = ctx.kin.mechanism_demand_profile(m0['joint_id'])        # gravity dead-center sign_flip_times_s & peak tau
-    surf = ctx.kin.body_local_surface_frame(m0['joint_id'], t_s=t) # exact thin-plate faces & lever edge
-    aud = ctx.kin.audit_mechanism_rollout(row, m0['joint_id'])     # first_divergence (lag/overshoot) + base drift
+    sf = ctx.kin.body_local_surface_frame(obj_id, t_s=t0)  # + Real RGB anchor
+    kf = ctx.kin.seed_surface_keyframe(side, obj_id, obj_pose, anchor_xyz, approach_dir)
+    kf = ctx.kin.fit_contact_keyframe(side, obj_id, obj_pose, kf, gaps={c0_id: 0.0}, prior_scale=(0.08, 0.45, 0.6))
+    cand = ctx.kin.synthesize_contact_span(c0, side, obj_id, (t0, t1), kf, normal_forces={c0_id: fn}, guide_source='geometry')
     \`\`\`
-  - **5) Wrist / posture / idle-chain drift vs Real RGB (plus earliest drift onset backtrace)**: \`print(ctx.kin.review_rollout(row, side, (t0, t1), obj_id=obj_id))\`; \`cands = ctx.kin.polish_trajectory(row, side, (t0, t1), chains=None)\` (pass \`chains=idle_cids\` to polish idle chains while preserving contact preload).`;
+  - **\`review_rollout\` weak-prior contract**: trust \`obj_pos_mm\`, \`obj_rot_deg\`, \`chain_mean_load_n\`, \`onset_backtrace\`, and Real RGB inspection; do **NOT** chase drift (\`wrist_pos_mm\`, \`wrist_rot_deg\`, \`joint_rms_deg\`) against weak \`'video'\` hand priors.
+  - **Weak-prior visual & rolling-commit discipline (Real RGB is sole motion truth)**:
+    - Before synthesizing controls, inspect the target span with \`ctx.watch(t0, t1, mode='rgb')\` to see phase transitions, large rotations, and any relative hand-object slide or re-contact (never assume one rigid hold fits an entire multi-phase clip).
+    - On multi-phase clips, \`commit\` incrementally at natural \`phase_contract\` boundaries after checking 2–4 key moments of that slice with 3-way \`ctx.show(..., scale='contact_closeup')\` so any later visual revision rewinds only to the previous phase boundary instead of \`0.0 s\`.
+    - Once the opening contact-and-motion slice passes native physics and looks clean in \`ctx.show\`, \`commit\` that first slice promptly so the lossless \`midrun_visual_check\` validates placement early instead of grinding full-clip sweeps on \`head_revision=0\`.
+    - After visual revision feedback, inspect the flagged interval once with \`ctx.watch(t_bad0, t_bad1, mode='rgb_and_candidate', ref=row)\` to pinpoint divergence before running parameter sweeps.
+  - **Tier-1 Core High-Frequency Signatures (weak monocular RGB prior)**:
+${KIN_WEAK_TIER1_SIGNATURES}
+${KIN_SHARED_CORE_SIGNATURES}
+  - **Tier-2 Specialized Primitives (call \`print(ctx.help('kin/<name>'))\` for exact kwargs & return keys)**:
+    - Span heuristics (assume accurate \`c0\` hand-object proximity — usually skip on monocular priors): \`ctx.kin.discover_contact_spans\`, \`ctx.kin.compile_contact_spans\`.
+    - Force balance, axial gait & selective posture: \`ctx.kin.balance_contact_forces\`, \`ctx.kin.roll_contact_keyframes\`, \`ctx.kin.detect_rotation_strokes\`, \`ctx.kin.plan_axial_gait\`, \`ctx.kin.phase_coverage\`, \`ctx.kin.free_blend\`.`;
+
+export function extractOpeningSummaryFromPrompt(promptText) {
+  if (typeof promptText !== 'string' || !promptText.trim()) return null;
+  const marker = 'Opening Workbench Summary (';
+  const idx = promptText.indexOf(marker);
+  if (idx < 0) return null;
+  const tail = promptText.slice(idx);
+  for (const rawLine of tail.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (
+          Object.hasOwn(parsed, 'source_trust') ||
+          Object.hasOwn(parsed, 'physics_card') ||
+          Object.hasOwn(parsed, 'task_clock') ||
+          Object.hasOwn(parsed, 'head_revision')
+        ) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore non-JSON lines
+    }
+  }
+  return null;
+}
+
+export function resolveWorkbenchPromptRouting(input = null) {
+  if (typeof input === 'string') {
+    const parsedSummary = extractOpeningSummaryFromPrompt(input);
+    if (parsedSummary) {
+      return { ...resolveWorkbenchPromptRouting(parsedSummary), detected: true };
+    }
+    const sawHandPrior = /hand_prior\s*=\s*([A-Za-z0-9_.-]+)/i.exec(input);
+    const sawPassiveList = /passive_joints\s*=\s*\[([^\]]+)\]/i.exec(input);
+    const sawPassiveNone = /passive_joints\s*=\s*none\b/i.test(input);
+    const detected = Boolean(sawHandPrior || sawPassiveList || sawPassiveNone);
+    const hand3dGtAvailable = sawHandPrior
+      ? sawHandPrior[1].trim().toLowerCase() !== 'monocular_weak_prior'
+      : true;
+    const hasPassiveMechanisms = Boolean(sawPassiveList && sawPassiveList[1].trim().length > 0);
+    return { hand3dGtAvailable, hasPassiveMechanisms, detected };
+  }
+
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    if (
+      typeof input.hand3dGtAvailable === 'boolean' ||
+      typeof input.hasPassiveMechanisms === 'boolean'
+    ) {
+      return {
+        hand3dGtAvailable: input.hand3dGtAvailable !== false,
+        hasPassiveMechanisms: Boolean(input.hasPassiveMechanisms),
+        detected: true,
+      };
+    }
+
+    const sourceTrust = input.source_trust && typeof input.source_trust === 'object' ? input.source_trust : null;
+    const physicsCard = input.physics_card && typeof input.physics_card === 'object' ? input.physics_card : null;
+    const accContract = input.acceptance_contract && typeof input.acceptance_contract === 'object' ? input.acceptance_contract : null;
+    const checkupLines = Array.isArray(input.opening_checkup_lines)
+      ? input.opening_checkup_lines.filter(ln => typeof ln === 'string').join('\n')
+      : '';
+
+    let hand3dGtAvailable = true;
+    let detected = false;
+    if (sourceTrust) {
+      detected = true;
+      if (sourceTrust.hand_3d_gt_available === false) {
+        hand3dGtAvailable = false;
+      } else if (sourceTrust.hand_3d_gt_available === true) {
+        hand3dGtAvailable = true;
+      } else if (String(sourceTrust.hand_prior || '').trim().toLowerCase() === 'monocular_weak_prior') {
+        hand3dGtAvailable = false;
+      }
+    } else if (/hand_prior\s*=\s*monocular_weak_prior/i.test(checkupLines)) {
+      hand3dGtAvailable = false;
+      detected = true;
+    } else if (/hand_prior\s*=/i.test(checkupLines)) {
+      detected = true;
+    }
+
+    let hasPassiveMechanisms = false;
+    if (physicsCard && Array.isArray(physicsCard.passive_mechanisms) && physicsCard.passive_mechanisms.length > 0) {
+      hasPassiveMechanisms = true;
+      detected = true;
+    } else if (
+      accContract &&
+      accContract.passive_joint_tolerances &&
+      typeof accContract.passive_joint_tolerances === 'object' &&
+      Object.keys(accContract.passive_joint_tolerances).length > 0
+    ) {
+      hasPassiveMechanisms = true;
+      detected = true;
+    } else if (Array.isArray(input.passive_mechanisms) && input.passive_mechanisms.length > 0) {
+      hasPassiveMechanisms = true;
+      detected = true;
+    } else if (/passive_joints\s*=\s*\[[^\]]+\]/i.test(checkupLines)) {
+      hasPassiveMechanisms = true;
+      detected = true;
+    } else if (physicsCard || accContract || /passive_joints\s*=\s*none\b/i.test(checkupLines)) {
+      detected = true;
+    }
+
+    return { hand3dGtAvailable, hasPassiveMechanisms, detected };
+  }
+
+  return { hand3dGtAvailable: true, hasPassiveMechanisms: false, detected: false };
+}
+
+export function buildWorkbenchKinReference({ hand3dGtAvailable = true, hasPassiveMechanisms = false } = {}) {
+  const isStrongPrior = hand3dGtAvailable !== false;
+  const parts = [
+    `- **White-Box Kinematics (\`ctx.kin\` — read-only on \`ctx.data\`, zero hidden rollouts; prefer built-ins over hand-rolled IK/spline loops)**:`,
+    KIN_DISCOVERY_CONVENTIONS,
+    isStrongPrior ? KIN_STRONG_PRIOR_BLOCK : KIN_WEAK_PRIOR_BLOCK,
+  ];
+  if (hasPassiveMechanisms === true) {
+    parts.push(PASSIVE_MECHANISM_ADDON);
+  }
+  parts.push(
+    isStrongPrior
+      ? `  - **Usage principle**: Compose primitives directly from live physics/RGB diagnosis instead of fixed scripts; preserve natural whole-hand and idle-chain fidelity to Real RGB.`
+      : `  - **Usage principle**: Anchor placement & whole-hand posture on Real RGB + geometry + physics contact balance rather than chasing Stage-3 hand drift.`,
+  );
+  return parts.join('\n');
+}
+
+export const WORKBENCH_KIN_REFERENCE = buildWorkbenchKinReference({
+  hand3dGtAvailable: true,
+  hasPassiveMechanisms: true,
+});
 
 export const WORKBENCH_PITFALLS = `- **High-frequency pitfalls to avoid**:
   - \`blend_window('video', t_range, ...)\`: \`'video'\` tracks cover wrists and chain joints only (not non-chain actuators); pass \`scope='wrists'\` or \`scope=[c['chain_id'] for c in ctx.kin.chains]\`, not default \`scope='all'\` when extra actuators exist.

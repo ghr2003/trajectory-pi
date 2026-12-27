@@ -403,6 +403,37 @@ def classify_and_fit_mechanism(
     }
 
 
+def project_fit_q_ref_to_full_timeline(
+    n_frames: int,
+    observable_indices: np.ndarray,
+    q_obs: np.ndarray,
+) -> np.ndarray:
+    """Lift a 1-DoF ``q_ref`` fitted on ``observable_indices`` cleanly to all ``n_frames``.
+
+    Uses exact certified values on observable frames and linear interpolation (with edge hold for
+    leading/trailing unobserved runs) across non-observable gaps, guaranteeing a 100% finite
+    timeline strictly enclosed within ``observed_range``. Strictly validates strictly-increasing
+    in-bounds integer indices and finite ``q_obs``.
+    """
+    n = int(n_frames)
+    if n <= 0:
+        raise ValueError(f"n_frames must be positive, got {n_frames!r}")
+    obs_idx = np.asarray(observable_indices, dtype=np.int64).reshape(-1)
+    q_o = np.asarray(q_obs, dtype=np.float64).reshape(-1)
+    if len(obs_idx) == 0 or len(obs_idx) != len(q_o):
+        raise ValueError(f"Mismatched observable_indices ({len(obs_idx)}) and q_obs ({len(q_o)})")
+    if not bool(np.all(np.isfinite(q_o))):
+        raise ValueError("q_obs must contain only finite values")
+    if int(obs_idx[0]) < 0 or int(obs_idx[-1]) >= n:
+        raise ValueError(f"observable_indices out of bounds [0, {n - 1}]: [{obs_idx[0]}, {obs_idx[-1]}]")
+    if len(obs_idx) >= 2 and not bool(np.all(np.diff(obs_idx) > 0)):
+        raise ValueError("observable_indices must be strictly increasing with no duplicates")
+    if len(obs_idx) == n and bool(np.array_equal(obs_idx, np.arange(n, dtype=np.int64))):
+        return q_o.copy()
+    all_idx = np.arange(n, dtype=np.float64)
+    return np.interp(all_idx, obs_idx.astype(np.float64), q_o).astype(np.float64)
+
+
 def build_part_spec_from_fit(
     part_id: str,
     fit: Mapping[str, Any],
@@ -461,5 +492,6 @@ __all__ = [
     "fit_hinge_from_tracks",
     "fit_slide_from_tracks",
     "medoid_pose",
+    "project_fit_q_ref_to_full_timeline",
     "robust_consensus_axis",
 ]

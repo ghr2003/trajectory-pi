@@ -36,6 +36,36 @@ def _read_optional_positive_int_env(name, environ=None):
     return parsed if parsed >= 1 else None
 
 
+def _effective_cpu_count() -> int:
+    """Return usable logical CPU count, respecting Linux sched affinity and cgroup v2/v1 CPU quota."""
+    cpus = int(os.cpu_count() or 1)
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            aff = len(os.sched_getaffinity(0))
+            if aff >= 1:
+                cpus = min(cpus, aff)
+        except OSError:
+            pass
+    # Linux cgroup v2: "<quota_us|max> <period_us>"
+    try:
+        raw_v2 = Path('/sys/fs/cgroup/cpu.max').read_text(encoding='utf-8').strip().split()
+        if len(raw_v2) >= 2 and raw_v2[0] != 'max':
+            quota_us, period_us = int(raw_v2[0]), int(raw_v2[1])
+            if quota_us > 0 and period_us > 0:
+                return max(1, min(cpus, quota_us // period_us))
+    except (OSError, ValueError):
+        pass
+    # Linux cgroup v1 fallback
+    try:
+        quota_us = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_quota_us').read_text(encoding='utf-8').strip())
+        period_us = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_period_us').read_text(encoding='utf-8').strip())
+        if quota_us > 0 and period_us > 0:
+            return max(1, min(cpus, quota_us // period_us))
+    except (OSError, ValueError):
+        pass
+    return max(1, cpus)
+
+
 def resolve_omp_num_threads(
     active_workers=1,
     *,
@@ -60,7 +90,7 @@ def resolve_omp_num_threads(
                 raise ValueError(f'{key} must be a positive integer, got {raw!r}') from exc
             return _require_positive_int(override, key)
     workers = _require_positive_int(active_workers, 'active_workers')
-    cpus = (os.cpu_count() or 1) if cpu_count is None else _require_positive_int(cpu_count, 'cpu_count')
+    cpus = _effective_cpu_count() if cpu_count is None else _require_positive_int(cpu_count, 'cpu_count')
     cap = _require_positive_int(max_threads_per_worker, 'max_threads_per_worker')
     return max(1, min(cap, cpus // workers))
 
@@ -210,7 +240,12 @@ def decompose(
         receipt['input_bbox'] = np.asarray(mesh.bounds).tolist()
 
         # Optional zero-displacement exact seam weld in memory only (disk OBJ untouched).
+        # Runs BEFORE exact_convex_components_fastpath so:
+        #   (a) single convex meshes with split face-duplicate vertices weld cleanly and hit fastpath;
+        #   (b) touching multi-box assemblies reject non-manifold pinch welding, keeping raw boxes for fastpath;
+        #   (c) receipt always records exact_seam_weld_applied / source_manifold_audit.
         manifold_report = None
+        weld_applied = False
         if exact_seam_weld or direct_coacd_preprocess_mode == 'off':
             try:
                 from pass1.scene_adapter.collision_fidelity import exact_weld_and_validate_manifold
@@ -222,14 +257,56 @@ def decompose(
                 np.asarray(mesh.faces, dtype=np.int64),
             )
             receipt['source_manifold_audit'] = manifold_report
-            if exact_seam_weld and manifold_report['welded']:
-                mesh = trimesh.Trimesh(vertices=welded_v, faces=welded_f, process=False)
+            if exact_seam_weld:
+                if manifold_report['welded']:
+                    raw_is_watertight = bool(mesh.is_watertight)
+                    weld_preserves_or_improves = bool(manifold_report.get('strict_watertight_manifold')) or (
+                        (not raw_is_watertight)
+                        and bool(manifold_report.get('edge_watertight'))
+                        and bool(manifold_report.get('vertex_manifold'))
+                        and int(manifold_report.get('degenerate_faces', 0)) == 0
+                        and int(manifold_report.get('duplicate_faces', 0)) == 0
+                        and float(manifold_report.get('signed_volume_m3', 0.0)) > 1e-12
+                    )
+                    if weld_preserves_or_improves:
+                        mesh = trimesh.Trimesh(vertices=welded_v, faces=welded_f, process=False)
+                        weld_applied = True
+                    else:
+                        receipt['exact_seam_weld_rejected_degradation'] = True
+                receipt['exact_seam_weld_applied'] = bool(weld_applied)
 
+        # Zero-approximation exact convex components fast-path: if every connected component of
+        # the audited mesh is already a strictly convex, watertight, positively-oriented polyhedron
+        # (e.g., thin-walled multi-box housing/tray assemblies), emit exact convex hulls directly
+        # without voxelized remeshing (zero bloat, 1000x faster, identical RECEIPT.json schema).
         raw = None
-        if direct_coacd_preprocess_mode == 'off':
-            # Strict watertight 2-manifold check before calling direct coacd.run_coacd(preprocess_mode='off');
+        try:
+            try:
+                from pass1.scene_adapter.exact_convex_fastpath import try_extract_exact_convex_components
+            except ImportError:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from exact_convex_fastpath import try_extract_exact_convex_components
+            fast_res = try_extract_exact_convex_components(
+                mesh,
+                max_convex_hull=int(receipt['effective_parameters'].get('max_convex_hull', 48)),
+                max_ch_vertex=int(receipt['effective_parameters'].get('max_ch_vertex', 256)),
+            )
+            if fast_res is not None:
+                raw, fast_audit = fast_res
+                receipt['exact_convex_components_fastpath'] = fast_audit
+                receipt['actual_backend'] = 'exact_convex_components_fastpath'
+        except Exception:
+            raw = None
+
+        if raw is None and direct_coacd_preprocess_mode == 'off':
+            # Strict watertight 2-manifold check on the ACTUAL mesh passed to CoACD (if seam welding was
+            # needed to reach strict manifoldness, weld_applied must be True before preprocess_mode='off');
             # deterministic audited fallback to official coacd_convex_decomp on any failure or non-manifold mesh.
-            strict_ok = bool(manifold_report and manifold_report.get('strict_watertight_manifold'))
+            strict_ok = bool(
+                manifold_report
+                and manifold_report.get('strict_watertight_manifold')
+                and (not manifold_report.get('welded') or weld_applied)
+            )
             if strict_ok:
                 try:
                     import coacd as _coacd_mod

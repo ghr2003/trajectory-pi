@@ -51,7 +51,7 @@ from authoring_adapter.native_scene import (
     resolve_non_hand_penetration_limit,
 )
 from frontend.components import artifact, checked, read as read_json, sha
-from frontend.known_meshes import inspect_obj_mesh
+from pass1.geometry.mesh_io import inspect_obj_mesh
 from frontend.mocap_frontend import (
     _choose_worktop_entity_id,
     _fill_invalid_poses,
@@ -67,7 +67,7 @@ from frontend.mocap_frontend import (
     resolve_support_height_m,
 )
 from frontend.real_rgb_bridge import probe_real_rgb_calibrations
-from frontend.run import write as write_json
+from pass1.frontend.contracts import write as write_json
 from library.common import load_clip
 from library.model import set_free
 from library.phase_interactions import compile_phases
@@ -103,12 +103,11 @@ try:
     )
     from pass1.scene_adapter.auto_mechanism_discovery import (
         VALID_AMBIGUOUS_POLICIES,
-        discover_articulated_mechanisms,
         load_articulated_mechanisms_arg as _load_articulated_mechanisms_arg,
-        resolve_deployment_mass_priors,
         seed_missing_parent_masses,
         verify_compiled_articulated_mechanisms,
     )
+    from pass1.scene_adapter.layer_a_discovery import run_layer_a_mechanism_discovery
     from pass1.scene_adapter.mechanism_fit import compute_relative_trajectory
     from pass1.frontend.articulated_mocap import fold_articulated_mocap_objects
     from pass1.frontend.support_graph import (
@@ -129,12 +128,11 @@ except ImportError:
     )
     from scene_adapter.auto_mechanism_discovery import (
         VALID_AMBIGUOUS_POLICIES,
-        discover_articulated_mechanisms,
         load_articulated_mechanisms_arg as _load_articulated_mechanisms_arg,
-        resolve_deployment_mass_priors,
         seed_missing_parent_masses,
         verify_compiled_articulated_mechanisms,
     )
+    from scene_adapter.layer_a_discovery import run_layer_a_mechanism_discovery
     from scene_adapter.mechanism_fit import compute_relative_trajectory
     from frontend.articulated_mocap import fold_articulated_mocap_objects
     from frontend.support_graph import (
@@ -541,6 +539,7 @@ def run_geometry_preflight(
     hand_kp_21_world[:, :, :, 2] += z_shift
 
     raw_contact_arr = np.asarray(clip_arrays["contact"], dtype=np.int8) if "contact" in clip_arrays else None
+    obs_audit_rec: dict[str, Any] | None = None
     auto_mech_report_rec: dict[str, Any] | None = None
     mech_spec_rec: dict[str, Any] | None = None
     ambiguous_mech_pairs: list[dict[str, Any]] = []
@@ -550,72 +549,26 @@ def run_geometry_preflight(
                 f"Unsupported articulated_mechanisms string {articulated_mechanisms!r}; expected 'auto'"
             )
         phys_cfg = config.get("physics") or {}
-        priors = resolve_deployment_mass_priors(phys_cfg)
-        poses_map = {oid: shifted_obj_poses[:, oi] for oi, oid in enumerate(object_ids)}
         meshes_map = {oid: (object_vertices[oid], object_faces[oid]) for oid in object_ids}
-        auto_report = discover_articulated_mechanisms(
-            poses_map,
-            meshes_by_obj=meshes_map,
-            explicit_masses_kg=object_masses,
-            density_kg_m3=priors["density_kg_m3"] if priors["default_mass_mode"] != "fixed" else None,
-            mass_clamp_kg=priors["mass_clamp_kg"],
-            fallback_mass_kg=priors["fallback_mass_kg"],
-        )
-        try:
-            from pass1.scene_adapter.rigid_attachment import discover_rigid_attachments
-        except ImportError:
-            from scene_adapter.rigid_attachment import discover_rigid_attachments
-        claimed_1dof_children = [
-            str(m["child_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
-        ]
-        claimed_1dof_parents = [
-            str(m["parent_id"]) for m in auto_report["mechanism_spec"]["articulated_mechanisms"]
-        ]
-        rigid_attach_report = discover_rigid_attachments(
-            object_ids,
-            shifted_obj_poses,
+        layer_a = run_layer_a_mechanism_discovery(
+            object_ids=object_ids,
+            shifted_obj_poses=shifted_obj_poses,
             meshes_by_obj=meshes_map,
             timestamps=pts_s,
             z_table_m=0.0,
+            explicit_masses_kg=object_masses,
+            physics_cfg=phys_cfg,
             contact=raw_contact_arr,
             hand_keypoints_21=hand_kp_21_world,
-            claimed_children=claimed_1dof_children,
-            claimed_parents=claimed_1dof_parents,
-            physics_cfg=phys_cfg,
+            object_valid=raw_obj_valid,
+            ambiguous_mechanism_policy=ambiguous_mechanism_policy,
+            artifact_dir=out,
         )
-        auto_report["rigid_attachments"] = rigid_attach_report
-        if rigid_attach_report["attachment_specs"]:
-            auto_report["mechanism_spec"]["articulated_mechanisms"].extend(
-                rigid_attach_report["attachment_specs"]
-            )
-            attached_keys = {
-                (str(r["parent_id"]), str(r["child_id"])) for r in rigid_attach_report["attachment_specs"]
-            }
-            auto_report["ambiguous_pairs"] = [
-                p for p in auto_report["ambiguous_pairs"]
-                if (str(p.get("parent_id")), str(p.get("child_id"))) not in attached_keys
-                and (str(p.get("child_id")), str(p.get("parent_id"))) not in attached_keys
-            ]
-        auto_report_path = out / "AUTO_MECHANISM_REPORT.json"
-        mech_spec_path = out / "MECHANISM_SPEC.json"
-        serializable_report = {
-            k: v for k, v in auto_report.items() if k != "accepted_high_conf"
-        }
-        serializable_report["accepted_high_conf"] = [
-            {k: v for k, v in r.items() if k != "fit"} for r in auto_report["accepted_high_conf"]
-        ]
-        write_json(auto_report_path, serializable_report)
-        write_json(mech_spec_path, auto_report["mechanism_spec"])
-        auto_mech_report_rec = artifact(auto_report_path)
-        mech_spec_rec = artifact(mech_spec_path)
-        ambiguous_mech_pairs = list(auto_report["ambiguous_pairs"])
-        if ambiguous_mech_pairs and ambiguous_mechanism_policy == "fail_closed":
-            pairs_lbl = [f"{p['parent_id']}->{p['child_id']}" for p in ambiguous_mech_pairs]
-            raise ValueError(
-                f"Ambiguous articulated mechanism candidates {pairs_lbl} require adjudication "
-                f"(ambiguous_mechanism_policy='fail_closed'); inspect {auto_report_path}"
-            )
-        raw_articulated_decls = list(auto_report["mechanism_spec"]["articulated_mechanisms"])
+        obs_audit_rec = artifact(layer_a["artifact_paths"]["track_observability_audit"])
+        auto_mech_report_rec = artifact(layer_a["artifact_paths"]["auto_mechanism_report"])
+        mech_spec_rec = artifact(layer_a["artifact_paths"]["mechanism_spec"])
+        ambiguous_mech_pairs = list(layer_a["ambiguous_pairs"])
+        raw_articulated_decls = list(layer_a["mechanism_specs"])
     else:
         raw_articulated_decls = (
             list(articulated_mechanisms)
@@ -1090,6 +1043,7 @@ def run_geometry_preflight(
         "non_hand_native_sweep": sweep,
         "articulated_mechanisms": articulated_fold_records,
         "articulated_compile_verification": articulated_compile_verify,
+        "track_observability_audit": obs_audit_rec,
         "auto_mechanism_report": auto_mech_report_rec,
         "mechanism_spec": mech_spec_rec,
         "ambiguous_mechanism_pairs": ambiguous_mech_pairs,

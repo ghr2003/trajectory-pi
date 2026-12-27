@@ -954,6 +954,8 @@ class KinematicsWorkbenchAPI:
         self._arm_same_frame: bool = True
         self._arm_scene_origin: tuple[np.ndarray, np.ndarray] | None = None
         self._hull_cache: dict[int, dict[str, Any]] = {}
+        from ._kin_memo import KinMemoCache
+        self._ik_memo: KinMemoCache = KinMemoCache()
         self._chains: list[dict[str, Any]] = discover_active_chains(ctx.model, ctx._static_meta)
 
     @property
@@ -1227,6 +1229,28 @@ class KinematicsWorkbenchAPI:
             ss = _load_step_series_cached(self._ctx, row_or_dense.batch_ref, row_or_dense.cid)
         return row_or_dense, ss
 
+    def free_blend(
+        self,
+        row: RolloutResult,
+        side: str,
+        *,
+        alpha: float = 1.0,
+        chain_ids: Sequence[str] | None = None,
+    ) -> Candidate:
+        """Blend unloaded chains on one side toward raw video; returns a new ``Candidate``.
+
+        Requires a complete native ``RolloutResult`` and raw video tracks. Any recorded
+        positive normal load by geometry or side-local region excludes that chain and any
+        shared actuator slots for the full window. Unknown sides, inconsistent ownership,
+        and unattributable loads raise ``ValueError``. Optional ``chain_ids`` narrows scope
+        to discovered chain IDs. Minimum-jerk pulse peaks at ``alpha`` in ``[0, 1]`` at
+        midspan in actual seconds while leaving base and edge commands unchanged.
+        """
+        from ._kin_posture_free import free_blend as _free_blend
+
+        row, series = self._row_series(row)
+        return _free_blend(row, self.chains, series, side, alpha, chain_ids)
+
     def phase_coverage(
         self,
         row: Any,
@@ -1427,6 +1451,35 @@ class KinematicsWorkbenchAPI:
         from ._kin_contact_ik import transport_hand_keyframe
         return transport_hand_keyframe(keyframe, from_obj_pose, to_obj_pose, nu=int(self._ctx.model.nu))
 
+    def seed_surface_keyframe(
+        self,
+        side: str,
+        obj_id: Any,
+        obj_pose: Any,
+        anchor_world_m: Sequence[float] | np.ndarray,
+        approach_dir_world: Sequence[float] | np.ndarray,
+        *,
+        tangent_dir_world: Sequence[float] | np.ndarray | None = None,
+        standoff_m: float = 0.015,
+        t_s: float = 0.0,
+        ctrl: Sequence[float] | np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Construct a c0-free surface-aligned hand keyframe directly from compiled kinematics and anchor geometry."""
+        from ._kin_surface_seed import seed_surface_keyframe as _seed_surface_keyframe
+        return _seed_surface_keyframe(
+            self._ctx,
+            self,
+            side,
+            obj_id,
+            obj_pose,
+            anchor_world_m,
+            approach_dir_world,
+            tangent_dir_world=tangent_dir_world,
+            standoff_m=standoff_m,
+            t_s=t_s,
+            ctrl=ctrl,
+        )
+
     def fit_contact_keyframe(
         self,
         side: str,
@@ -1536,33 +1589,6 @@ class KinematicsWorkbenchAPI:
             **fit_kwargs,
         )
 
-    def continue_moving_contact(
-        self,
-        cand: Any,
-        side: str,
-        obj_id: Any,
-        targets: Sequence[tuple[float, Any, Mapping[int | str, Sequence[float] | np.ndarray]]],
-        *,
-        history_weight: float = 0.35,
-        gap_m: float = 0.0004,
-        preload_n: float = 1.0,
-        **fit_kwargs: Any,
-    ) -> list[dict[str, Any]]:
-        """Warm-started contact-keyframe continuation along a moving object ``[(t_s, obj_pose, goals), ...]``."""
-        from ._kin_contact_ik import continue_moving_contact as _continue_moving_contact
-        return _continue_moving_contact(
-            self._ctx,
-            self,
-            cand,
-            side,
-            obj_id,
-            targets,
-            history_weight=history_weight,
-            gap_m=gap_m,
-            preload_n=preload_n,
-            **fit_kwargs,
-        )
-
     def interpolate_hand_path(
         self,
         cand: Any,
@@ -1624,7 +1650,14 @@ class KinematicsWorkbenchAPI:
         onset_fraction: float = 1.0 / 3.0,
         pre_onset_window_s: float = 0.05,
     ) -> dict[str, Any]:
-        """Compare executed rollout vs raw video (wrist, wrist-frame ``posture_mm``, per-chain ``chain_tip_review``, loads, and object tilt)."""
+        """Compare executed rollout vs raw video; includes local, world, and reset-cost drift.
+
+        ``reset_cost_mm`` (keyed by ``chain_id``): signed change in world endpoint error
+        from substituting raw local posture at the executed base. Positive means worse
+        (current local offset compensates for base mismatch). Samples are rounded at review
+        precision before mean and signed peak (``peak_t_s`` picks the first tie). Purely
+        kinematic; no contact inference or dynamic prediction.
+        """
         from ._kin_polish import review_rollout as _review_rollout
         return _review_rollout(
             self._ctx,
@@ -1750,10 +1783,21 @@ class KinematicsWorkbenchAPI:
         side: str,
         times_s: Sequence[float],
         delay_s: float,
+        *,
+        mode: str = 'auto',
+        auto_expand_ramp: bool = False,
     ) -> Candidate:
-        """Smoothly delay or advance one hand over a 4-knot envelope ``(on, full, fade, off)``."""
+        """Smoothly delay or advance one hand over a 4-knot envelope ``(on, full, fade, off)`` (with C1 monotone dwell)."""
         from ._kin_ilc import retime_hand_window as _retime_hand_window
-        return _retime_hand_window(self._ctx, cand, side, times_s, delay_s)
+        return _retime_hand_window(
+            self._ctx,
+            cand,
+            side,
+            times_s,
+            delay_s,
+            mode=mode,
+            auto_expand_ramp=auto_expand_ramp,
+        )
 
     def swing_about_object(
         self,
@@ -2269,6 +2313,9 @@ class KinematicsWorkbenchAPI:
         ramp_in_s: float = 0.15,
         ramp_out_s: float = 0.15,
         max_iters: int = 12,
+        init_keyframe: Mapping[str, Any] | None = None,
+        hold_init_keyframe: Mapping[str, Any] | None = None,
+        prior_scale: Sequence[float] | None = None,
         return_report: bool = False,
     ) -> Candidate | list[Candidate] | dict[str, Any]:
         """Compile 1-DoF passive mechanism drive Candidate(s) sharing contact IK across ``force_scales``."""
@@ -2296,6 +2343,9 @@ class KinematicsWorkbenchAPI:
             ramp_in_s=ramp_in_s,
             ramp_out_s=ramp_out_s,
             max_iters=max_iters,
+            init_keyframe=init_keyframe,
+            hold_init_keyframe=hold_init_keyframe,
+            prior_scale=prior_scale,
             return_report=return_report,
         )
 

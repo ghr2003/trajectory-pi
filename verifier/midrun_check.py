@@ -51,6 +51,7 @@ from verifier.evidence_pack import (
     make_anonymous_id,
     sanitize_blind_mapping,
 )
+from verifier.provider_auth import redact_secret_text
 from workbench.contact_diff import DEFAULT_LOAD_BEARING_FORCE_N
 
 _VALID_MIDRUN_STATUSES = frozenset({"PASS", "BLOCK", "UNKNOWN"})
@@ -266,6 +267,8 @@ def select_slice_event_keyframes(
     n_slice: int | None = None,
     diagnostics: Mapping[str, Any] | None = None,
     max_keyframes: int = 5,
+    rgb_valid_info: Mapping[str, Any] | None = None,
+    camera_track: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Select slice-bounded overview & physics-event keyframes strictly within `[t0, t1]` (`[:n_slice]`).
 
@@ -282,20 +285,24 @@ def select_slice_event_keyframes(
     if t1 <= t0 + _SLICE_DEGENERATE_EPS_S:
         return [{"time_s": round(t0, 6), "reason": "slice_start", "side": None}]
 
-    dur = t1 - t0
-    min_sep = max(0.004, min(0.08, dur / 10.0))
-    candidates: list[tuple[int, float, str, str | None]] = [
-        (0, round(t0, 6), "slice_start", None),
-        (0, round(t1, 6), "slice_end", None),
-    ]
+    from core.review.evidence_keyframes import (
+        extract_object_motion_series_from_step_series,
+        select_unified_evidence_keyframes,
+    )
+
+    contact_series: dict[str, Any] | None = None
+    object_motion_series: dict[str, Any] | None = None
+    drift_peaks: list[dict[str, Any]] = []
+    extra_events: list[dict[str, Any]] = []
 
     if isinstance(step_series, Mapping) and step_series.get("reference_times_s") is not None:
         rt_all = np.asarray(step_series["reference_times_s"], dtype=np.float64).reshape(-1)
         limit = int(rt_all.size) if n_slice is None else max(1, min(int(rt_all.size), int(n_slice)))
         rt = rt_all[:limit]
         in_win = np.isfinite(rt) & (rt >= t0 - 1e-6) & (rt <= t1 + 1e-6)
+        object_motion_series = extract_object_motion_series_from_step_series(step_series, limit=limit)
 
-        # 1) Contact onset & load peak strictly inside [:limit]
+        # 1) Contact series strictly inside [:limit]
         ctab = step_series.get("contact_table")
         if isinstance(ctab, Mapping) and rt.size > 0:
             offsets = np.asarray(ctab.get("step_offsets", ()), dtype=np.int64).reshape(-1)
@@ -323,18 +330,15 @@ def select_slice_event_keyframes(
                             if hs not in side_f:
                                 side_f[hs] = np.zeros((limit,), dtype=np.float64)
                             side_f[hs][ti] += fv
-                above = in_win & (step_f >= float(DEFAULT_LOAD_BEARING_FORCE_N))
-                if np.any(above):
-                    if limit >= 2:
-                        trans = np.flatnonzero(above[1:] & (~above[:-1])) + 1
-                        if trans.size > 0:
-                            ti_on = int(trans[0])
-                            dom_side = max(side_f.keys(), key=lambda s: float(side_f[s][ti_on])) if side_f else None
-                            candidates.append((1, round(float(rt[ti_on]), 6), "contact_onset", dom_side))
-                    ab_idx = np.flatnonzero(above)
-                    ti_pk = int(ab_idx[int(np.argmax(step_f[ab_idx]))])
-                    dom_side_pk = max(side_f.keys(), key=lambda s: float(side_f[s][ti_pk])) if side_f else None
-                    candidates.append((2, round(float(rt[ti_pk]), 6), "contact_load_peak", dom_side_pk))
+                dom_sides = [
+                    (max(side_f.keys(), key=lambda s: float(side_f[s][ti])) if side_f and step_f[ti] > 0.0 else None)
+                    for ti in range(limit)
+                ]
+                contact_series = {
+                    "times_s": rt,
+                    "total_force_n": step_f,
+                    "dominant_side": dom_sides,
+                }
 
         # 2) Per-side wrist drift peak strictly inside [:limit] (bimanual aware!)
         wks = step_series.get("wrist_kinematics_steps")
@@ -366,9 +370,15 @@ def select_slice_event_keyframes(
             side_drifts.sort(key=lambda x: x[0], reverse=True)
             for rank_s, (err_val, t_pk, side_lbl) in enumerate(side_drifts):
                 if err_val >= float(DEFAULT_WRIST_DRIFT_MIN_M):
-                    candidates.append((3 + rank_s, round(t_pk, 6), f"wrist_drift_peak_{side_lbl}", side_lbl))
+                    drift_peaks.append({
+                        "time_s": float(t_pk),
+                        "reason": f"wrist_drift_peak_{side_lbl}",
+                        "side": side_lbl if side_lbl in ("left", "right") else None,
+                        "priority": 3 + rank_s,
+                        "protected": rank_s == 0,
+                    })
 
-        # 3) Command / pose step-delta spike strictly masked to window [t0, t1] (P1-6 fix!)
+        # 3) Command / pose step-delta spike strictly masked to window [t0, t1]
         sc_raw = step_series.get("state_ctrl")
         if sc_raw is not None and rt.size >= 3:
             sc_arr = np.asarray(sc_raw, dtype=np.float64)[:limit]
@@ -381,7 +391,13 @@ def select_slice_event_keyframes(
                     max_du = float(du[max_i])
                     if max_du > max(float(DEFAULT_COMMAND_SPIKE_FLOOR_RAD), float(DEFAULT_COMMAND_SPIKE_RATIO) * med_du):
                         t_sp = float(rt[min(limit - 1, max_i + 1)])
-                        candidates.append((4, round(t_sp, 6), "command_spike_peak", None))
+                        extra_events.append({
+                            "time_s": float(t_sp),
+                            "reason": "command_spike_peak",
+                            "side": None,
+                            "priority": 4,
+                            "protected": True,
+                        })
 
     # 4) Diagnostics-provided wrist drift peak fallback strictly inside [t0, t1]
     if isinstance(diagnostics, Mapping):
@@ -396,26 +412,33 @@ def select_slice_event_keyframes(
                 if isinstance(pt, (int, float)) and not isinstance(pt, bool) and math.isfinite(float(pt)):
                     if t0 - 1e-6 <= float(pt) <= t1 + 1e-6:
                         slbl = str(side_k).strip().lower()
-                        candidates.append((3, round(float(pt), 6), f"wrist_drift_peak_{slbl}", slbl if slbl in ("left", "right") else None))
+                        drift_peaks.append({
+                            "time_s": float(pt),
+                            "reason": f"wrist_drift_peak_{slbl}",
+                            "side": slbl if slbl in ("left", "right") else None,
+                            "priority": 3,
+                            "protected": True,
+                        })
 
-    candidates.append((6, round(0.5 * (t0 + t1), 6), "slice_mid", None))
-
-    cap = max(3, int(max_keyframes))
-    chosen: list[dict[str, Any]] = []
-    event_dedup_s = min(min_sep, float(DEFAULT_EVENT_DEDUP_S))
-    for _prio, ts, reason, side_lbl in sorted(candidates, key=lambda item: (item[0], item[1])):
-        if len(chosen) >= cap:
-            break
-        if any(abs(ts - float(c["time_s"])) < 1e-5 for c in chosen):
-            continue
-        is_overview = reason in ("slice_start", "slice_end", "slice_mid")
-        sep_limit = min_sep if reason == "slice_mid" else (0.0 if is_overview else event_dedup_s)
-        if sep_limit > 0.0 and any(abs(ts - float(c["time_s"])) < sep_limit for c in chosen):
-            continue
-        chosen.append({"time_s": float(ts), "reason": str(reason), "side": side_lbl})
-
-    chosen.sort(key=lambda c: float(c["time_s"]))
-    return chosen
+    return select_unified_evidence_keyframes(
+        (t0, t1),
+        contact_series=contact_series,
+        object_motion_series=object_motion_series,
+        drift_peaks=drift_peaks,
+        extra_events=extra_events,
+        max_frames=max(3, int(max_keyframes)),
+        include_boundaries=True,
+        start_reason="slice_start",
+        end_reason="slice_end",
+        mid_reason="slice_mid",
+        min_sep_divisor=10.0,
+        min_sep_cap_s=0.08,
+        load_bearing_force_n=float(DEFAULT_LOAD_BEARING_FORCE_N),
+        event_dedup_s=float(DEFAULT_EVENT_DEDUP_S),
+        always_include_side_key=True,
+        rgb_valid_info=rgb_valid_info,
+        camera_track=camera_track,
+    )
 
 
 def render_midrun_closeup_sheet(
@@ -894,7 +917,7 @@ def _invoke_midrun_bridge_subprocess(
         check=False,
     )
     if proc.returncode != 0:
-        err_msg = proc.stderr.strip() or proc.stdout.strip() or f"exit_code={proc.returncode}"
+        err_msg = redact_secret_text(proc.stderr.strip() or proc.stdout.strip() or f"exit_code={proc.returncode}")
         raise RuntimeError(f"llm_bridge failed ({proc.returncode}): {err_msg}")
     stdout = proc.stdout.strip()
     if not stdout:
@@ -914,6 +937,8 @@ def run_midrun_visual_check(
     credential_path: str | Path | None = None,
     auth_path: str | Path | None = None,
     models_path: str | Path | None = None,
+    base_url: str | None = None,
+    api: str | None = None,
     timeout_s: float = DEFAULT_MIDRUN_CHECK_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Execute isolated read-only mid-run visual check."""
@@ -951,13 +976,17 @@ def run_midrun_visual_check(
             "user_text": user_text,
             "images": images_payload,
         }
-        cred_p = _resolve_credential_path(credential_path)
+        cred_p = _resolve_credential_path(credential_path, provider=str(provider))
         if cred_p:
             request["credential_path"] = cred_p
         if auth_path:
-            request["auth_path"] = str(Path(auth_path).resolve())
+            request["auth_path"] = str(Path(auth_path).expanduser().resolve())
         if models_path:
-            request["models_path"] = str(Path(models_path).resolve())
+            request["models_path"] = str(Path(models_path).expanduser().resolve())
+        if isinstance(base_url, str) and base_url.strip():
+            request["base_url"] = base_url.strip()
+        if isinstance(api, str) and api.strip():
+            request["api"] = api.strip()
 
         raw_res = (
             bridge_runner(request)
@@ -1079,12 +1108,38 @@ def prepare_midrun_bundle_from_tools(
         sliced_ss = step_series
         diag = _load_diagnostics_for_candidate(admitted, step_series)
 
+    # P1-6 fix: initialize each visual cache independently (never skip camera_track/staged_resolver when rgb_resolver is pre-cached!).
+    if getattr(tools, "_scene_sources", None) is not None:
+        clip_dir, cfg_p, ref_p = (Path(p) for p in tools._scene_sources)
+        if getattr(tools, "_rgb_resolver_cache", None) is None:
+            tools._rgb_resolver_cache = tools._build_rgb_resolver(clip_dir, cfg_p)
+        if getattr(tools, "_camera_track_cache", None) is None:
+            try:
+                from library.review_triptych import _try_load_camera_track
+                tools._camera_track_cache = _try_load_camera_track(clip_dir, cfg_p)
+            except Exception:
+                tools._camera_track_cache = None
+        if getattr(tools, "_staged_resolver_cache", None) is None and _scene is not None:
+            try:
+                tools._staged_resolver_cache = tools._build_staged_snapshot_resolver(_scene, clip_dir, ref_p)
+            except Exception:
+                tools._staged_resolver_cache = None
+
+    rgb_resolver = getattr(tools, "_rgb_resolver_cache", None)
+    staged_resolver = getattr(tools, "_staged_resolver_cache", None)
+    camera_track = getattr(tools, "_camera_track_cache", None)
+
+    from core.review.evidence_keyframes import load_rgb_valid_info_for_video
+    rgb_valid_info = load_rgb_valid_info_for_video(getattr(rgb_resolver, "video_path", None))
+
     event_kfs = select_slice_event_keyframes(
         (t0, t1),
         step_series=sliced_ss,
         n_slice=n_slice,
         diagnostics=diag,
         max_keyframes=6,
+        rgb_valid_info=rgb_valid_info,
+        camera_track=camera_track,
     )
     kf_times = [float(kf["time_s"]) for kf in event_kfs]
 
@@ -1113,26 +1168,6 @@ def prepare_midrun_bundle_from_tools(
             sim_snap["ctrl"] = np.asarray(sc_arr[idx], dtype=np.float64)
         rows.append({"time_s": float(rt_slice[idx]), "sim": sim_snap})
 
-    # P1-6 fix: initialize each visual cache independently (never skip camera_track/staged_resolver when rgb_resolver is pre-cached!).
-    if getattr(tools, "_scene_sources", None) is not None:
-        clip_dir, cfg_p, ref_p = (Path(p) for p in tools._scene_sources)
-        if getattr(tools, "_rgb_resolver_cache", None) is None:
-            tools._rgb_resolver_cache = tools._build_rgb_resolver(clip_dir, cfg_p)
-        if getattr(tools, "_camera_track_cache", None) is None:
-            try:
-                from library.review_triptych import _try_load_camera_track
-                tools._camera_track_cache = _try_load_camera_track(clip_dir, cfg_p)
-            except Exception:
-                tools._camera_track_cache = None
-        if getattr(tools, "_staged_resolver_cache", None) is None and _scene is not None:
-            try:
-                tools._staged_resolver_cache = tools._build_staged_snapshot_resolver(_scene, clip_dir, ref_p)
-            except Exception:
-                tools._staged_resolver_cache = None
-
-    rgb_resolver = getattr(tools, "_rgb_resolver_cache", None)
-    staged_resolver = getattr(tools, "_staged_resolver_cache", None)
-    camera_track = getattr(tools, "_camera_track_cache", None)
     renderer = getattr(getattr(tools, "_runtime_cache", None), "_renderer", None)
     if renderer is None:
         if getattr(tools, "_renderer", None) is None:

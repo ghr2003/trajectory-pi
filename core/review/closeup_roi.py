@@ -32,6 +32,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import core  # noqa: F401
+from core.review._video_stream import resolve_video_seek_time_s
 from core.sim.passive_joints import (
     apply_reference_passive_joints,
     resolve_staged_passive_joint_tracks,
@@ -343,7 +344,22 @@ def decode_native_rgb_frame(
         if allowed_backends is not None
         else ("ffmpeg_raw", "ffmpeg_png", "pyav", "imageio", "opencv")
     )
-    ss = max(0.0, float(cam_info["source_pts_s"])) if cam_info["source_pts_s"] is not None else max(0.0, t_req)
+    eff_ss_ff = resolve_video_seek_time_s(
+        vp,
+        time_s=t_req,
+        source_pts_s=cam_info["source_pts_s"],
+        frame_index=cam_info["frame_index"],
+        relative_to_start=True,
+    )
+    eff_ss_abs = resolve_video_seek_time_s(
+        vp,
+        time_s=t_req,
+        source_pts_s=cam_info["source_pts_s"],
+        frame_index=cam_info["frame_index"],
+        relative_to_start=False,
+    )
+    ss_ff = max(0.0, float(eff_ss_ff)) if eff_ss_ff is not None else max(0.0, t_req)
+    ss = max(0.0, float(eff_ss_abs)) if eff_ss_abs is not None else max(0.0, t_req)
     # P0-1 fix: probe ONLY from actual video stream (never from camera_track["size"]) for rawvideo stride safety!
     stream_wh = probe_video_native_size(vp, camera_track=None, allow_camera_fallback=False)
     rgb_arr: np.ndarray | None = None
@@ -362,7 +378,7 @@ def decode_native_rgb_frame(
             "error",
             "-noautorotate",
             "-ss",
-            f"{ss:.6f}",
+            f"{ss_ff:.6f}",
             "-i",
             str(vp),
             "-map",
@@ -398,7 +414,7 @@ def decode_native_rgb_frame(
             "error",
             "-noautorotate",
             "-ss",
-            f"{ss:.6f}",
+            f"{ss_ff:.6f}",
             "-i",
             str(vp),
             "-map",

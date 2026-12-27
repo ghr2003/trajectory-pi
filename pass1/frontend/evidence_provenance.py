@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 
 EVIDENCE_PROVENANCE_SCHEMA = "evidence_channel_provenance.v1"
 EVIDENCE_PREFLIGHT_SCHEMA = "evidence_preflight.v1"
+VALID_MODALITIES: tuple[str, ...] = ("mocap", "rgbd", "rgb", "unknown")
 
 CHANNEL_NAMES: tuple[str, ...] = (
     "object_pose",
@@ -335,8 +336,8 @@ def build_channel_provenance(
     synthetic_companion_video: Mapping[str, Any] | str | None = None,
     max_intervals: int = 12,
 ) -> dict[str, Any]:
-    """Build the unified 5-channel evidence provenance block shared by RGB and mocap frontends."""
-    mod = modality if modality in ("rgb", "mocap", "unknown") else "unknown"
+    """Build the unified 5-channel evidence provenance block shared by mocap, RGB-D, and monocular RGB frontends."""
+    mod = modality if modality in VALID_MODALITIES else "unknown"
 
     obj_agg, obj_rows = _extract_2d_object_mask(object_valid_mask)
     hand_agg, hand_rows = _extract_hand_masks(hands_valid_mask, hand_sides=hand_sides)
@@ -360,13 +361,22 @@ def build_channel_provenance(
             "Metric 3D object poses from mocap clip; invalid frames in anomaly_intervals "
             "were filled with nearest valid poses."
         )
+    elif mod == "rgbd":
+        op_source = object_pose_source or "rgbd_metric_depth_pose_track"
+        op_trust = object_pose_trust_tier or "rgbd_depth_tracked"
+        op_measured = False if object_pose_measured is None else object_pose_measured
+        op_reason = object_pose_anomaly_reason or "unobserved_object_frame"
+        op_notes = object_pose_notes or (
+            "Metric-scale RGB-D 6-DoF object pose tracking anchored to calibrated sensor depth; "
+            "unobserved/occluded frames are interpolated."
+        )
     elif mod == "rgb":
-        op_source = object_pose_source or "monocular_rgb_joint_fit"
+        op_source = object_pose_source or "monocular_rgb_reconstructed_pose"
         op_trust = object_pose_trust_tier or "monocular_rgb_estimated"
         op_measured = False if object_pose_measured is None else object_pose_measured
         op_reason = object_pose_anomaly_reason or "unobserved_object_frame"
         op_notes = object_pose_notes or (
-            "Monocular RGB joint-fit object pose estimate with unverified metric scale; "
+            "Monocular RGB reconstructed object pose estimate with inferred metric scale; "
             "unobserved frames are interpolated/regularized."
         )
     else:
@@ -410,6 +420,14 @@ def build_channel_provenance(
         hk_measured: bool | str = True if hand_keypoints_measured is None else hand_keypoints_measured
         hk_reason = hand_keypoints_anomaly_reason or "invalid_hand_keypoint_frame"
         hk_notes = hand_keypoints_notes or "Canonical 21-point 3D hand keypoints from mocap clip."
+    elif mod == "rgbd":
+        hk_source = hand_keypoints_source or "rgbd_hand_depth_aligned"
+        hk_trust = hand_keypoints_trust_tier or "rgbd_depth_aligned"
+        hk_measured = False if hand_keypoints_measured is None else hand_keypoints_measured
+        hk_reason = hand_keypoints_anomaly_reason or "missing_hand_detection"
+        hk_notes = hand_keypoints_notes or (
+            "RGB-D 3D hand keypoint estimate depth-aligned to calibrated sensor depth; subject to finger occlusion."
+        )
     elif mod == "rgb":
         hk_source = hand_keypoints_source or "monocular_rgb_hand_estimator"
         hk_trust = hand_keypoints_trust_tier or "monocular_rgb_estimated"
@@ -483,6 +501,19 @@ def build_channel_provenance(
             c_valid = 0 if c_total is not None else None
             c_ratio = 0.0 if (c_total is not None and c_total > 0) else None
             c_anoms = []
+    elif mod == "rgbd":
+        c_source = contact_source or "rgbd_geometric_proximity_inferred"
+        c_trust = contact_trust_tier or "geometric_inferred"
+        c_measured = False if contact_measured is None else contact_measured
+        c_region = contact_region_assignment or "geometric_proximity_inferred"
+        c_notes = contact_notes or (
+            "Contact is geometrically inferred from RGB-D hand-object proximity, not measured by tactile/force sensors."
+        )
+        contact_extra["region_assignment"] = c_region
+        c_total = inferred_total if isinstance(inferred_total, int) and inferred_total >= 0 else None
+        c_valid = 0 if c_total is not None else None
+        c_ratio = 0.0 if (c_total is not None and c_total > 0) else None
+        c_anoms = []
     elif mod == "rgb":
         c_source = contact_source or "unmeasured_rgb_visual_hint"
         c_trust = contact_trust_tier or "unmeasured_visual_hint"
@@ -544,6 +575,25 @@ def build_channel_provenance(
             ss_valid = None
             ss_ratio = None
             ss_notes = support_surface_notes or "Mocap support surface source not recorded."
+    elif mod == "rgbd":
+        if support_plane_observed is False:
+            ss_source = support_surface_source or "gravity_camera_prior_only"
+            ss_measured = False if support_surface_measured is None else support_surface_measured
+            ss_trust = support_surface_trust_tier or "prior_only"
+            ss_valid = 0 if ss_total is not None else None
+            ss_ratio = 0.0 if (ss_total is not None and ss_total > 0) else None
+            ss_notes = support_surface_notes or (
+                "No observed RGB-D support plane; world vertical gauge relies on camera prior."
+            )
+        else:
+            ss_source = support_surface_source or "rgbd_metric_depth_plane_fit"
+            ss_measured = True if support_surface_measured is None else support_surface_measured
+            ss_trust = support_surface_trust_tier or "measured_rgbd_plane"
+            ss_valid = ss_total
+            ss_ratio = 1.0 if (ss_total is not None and ss_total > 0) else None
+            ss_notes = support_surface_notes or (
+                "Support plane fitted directly from calibrated metric RGB-D depth point cloud."
+            )
     elif mod == "rgb":
         if support_plane_observed is True or (
             isinstance(support_surface_source, str) and support_surface_source == "reviewed_rgb_plane_fit"
@@ -674,6 +724,21 @@ def build_channel_provenance(
             vf_notes = video_notes or (
                 "Synthetic virtual-camera rerender from mocap poses and meshes, NOT real camera footage."
             )
+    elif mod == "rgbd":
+        vf_source = video_capture_source or "real_capture_rgbd_video"
+        vf_trust = "direct_observation"
+        vf_measured = True
+        vf_synth = False if synthetic_render is None else bool(synthetic_render)
+        vf_extra["synthetic_render"] = vf_synth
+        if encoder_backend is not None:
+            vf_extra["encoder_backend"] = encoder_backend
+        if has_real_rgb_views:
+            vf_extra["real_rgb_views"] = norm_real_rgb_views
+        if norm_mapping_mode is not None:
+            vf_extra["frame_mapping_mode"] = norm_mapping_mode
+        if norm_companion is not None:
+            vf_extra["synthetic_companion_video"] = norm_companion
+        vf_notes = video_notes or "Real captured RGB-D camera color + metric depth frames."
     elif mod == "rgb":
         vf_source = video_capture_source or "real_capture_rgb_video"
         vf_trust = "direct_observation"
@@ -705,7 +770,7 @@ def build_channel_provenance(
             reason="missing_video_frame",
             max_intervals=max_intervals,
         )
-    elif mod in ("rgb", "mocap") and isinstance(inferred_total, int) and inferred_total >= 0:
+    elif mod in ("rgb", "rgbd", "mocap") and isinstance(inferred_total, int) and inferred_total >= 0:
         vf_valid, vf_total = inferred_total, inferred_total
         vf_ratio = 1.0 if inferred_total > 0 else None
         vf_anoms = []
@@ -784,6 +849,8 @@ def _infer_legacy_provenance(
     src = source_doc if isinstance(source_doc, Mapping) else {}
     m_source = m.get("source") if isinstance(m.get("source"), Mapping) else {}
     mocap_prov = m.get("mocap_provenance") if isinstance(m.get("mocap_provenance"), Mapping) else None
+    recon_prov = m.get("recon_provenance") if isinstance(m.get("recon_provenance"), Mapping) else None
+    recon_track = str(recon_prov.get("track") or "").strip().lower() if recon_prov is not None else ""
     ref_sum = m.get("reference_summary") if isinstance(m.get("reference_summary"), Mapping) else {}
 
     total_frames = m_source.get("frame_count")
@@ -791,18 +858,34 @@ def _infer_legacy_provenance(
         sf = ref_sum.get("source_frames")
         total_frames = sf if (isinstance(sf, int) and not isinstance(sf, bool) and sf > 0) else None
 
-    is_mocap = (
+    force_mono = recon_track == "monocular_rgb"
+    is_mocap = (not force_mono) and (
         m.get("input_source_mode") == "optional_mocap_frontend"
         or mocap_prov is not None
         or m_source.get("video_capture_source") == "mocap_virtual_rerendered_video"
         or src.get("video_capture_source") == "mocap_virtual_rerendered_video"
     )
-    is_legacy_rgb = (
-        not is_mocap
+    is_rgbd = (
+        (not force_mono)
+        and (not is_mocap)
         and (
-            m.get("schema") == "video_only_frontend_manifest_v1"
-            or m_source.get("video_capture_source") == "real_capture_rgb_video"
-            or src.get("video_capture_source") == "real_capture_rgb_video"
+            recon_track == "rgbd"
+            or m.get("input_source_mode") == "rgbd_frontend"
+            or m_source.get("video_capture_source") == "real_capture_rgbd_video"
+            or src.get("video_capture_source") == "real_capture_rgbd_video"
+        )
+    )
+    is_legacy_rgb = (
+        force_mono
+        or (
+            not is_mocap
+            and not is_rgbd
+            and (
+                m.get("schema") == "video_only_frontend_manifest_v1"
+                or m.get("input_source_mode") == "monocular_rgb_frontend"
+                or m_source.get("video_capture_source") == "real_capture_rgb_video"
+                or src.get("video_capture_source") == "real_capture_rgb_video"
+            )
         )
     )
 
@@ -888,6 +971,55 @@ def _infer_legacy_provenance(
         channels["video_frames"] = {
             "source": str(video_capture_source),
             "measured": (not synthetic_video) if isinstance(synthetic_video, bool) else False,
+            "valid_ratio": 1.0 if total_frames else None,
+            "anomaly_interval_count": 0,
+            "anomaly_intervals_preview": [],
+        }
+        return {
+            "modality": modality,
+            "video_capture_source": str(video_capture_source),
+            "synthetic_video": synthetic_video,
+            "channels": channels,
+        }
+
+    if is_rgbd:
+        modality = "rgbd"
+        video_capture_source = m_source.get("video_capture_source") or src.get("video_capture_source") or "real_capture_rgbd_video"
+        synth_raw = m_source.get("synthetic_render")
+        if synth_raw is None:
+            synth_raw = src.get("synthetic_render")
+        synthetic_video = False if synth_raw is None else bool(synth_raw)
+        channels["object_pose"] = {
+            "source": "rgbd_metric_depth_pose_track",
+            "measured": False,
+            "valid_ratio": None,
+            "anomaly_interval_count": 0,
+            "anomaly_intervals_preview": [],
+        }
+        channels["hand_keypoints"] = {
+            "source": "rgbd_hand_depth_aligned",
+            "measured": False,
+            "valid_ratio": None,
+            "anomaly_interval_count": 0,
+            "anomaly_intervals_preview": [],
+        }
+        channels["contact"] = {
+            "source": "rgbd_geometric_proximity_inferred",
+            "measured": False,
+            "valid_ratio": 0.0 if total_frames else None,
+            "anomaly_interval_count": 0,
+            "anomaly_intervals_preview": [],
+        }
+        channels["support_surface"] = {
+            "source": "rgbd_metric_depth_plane_fit",
+            "measured": True,
+            "valid_ratio": 1.0 if total_frames else None,
+            "anomaly_interval_count": 0,
+            "anomaly_intervals_preview": [],
+        }
+        channels["video_frames"] = {
+            "source": str(video_capture_source),
+            "measured": not synthetic_video,
             "valid_ratio": 1.0 if total_frames else None,
             "anomaly_interval_count": 0,
             "anomaly_intervals_preview": [],
@@ -1011,6 +1143,8 @@ def _build_preflight_warnings(
 
     if modality == "rgb" and (channels.get("object_pose") or {}).get("measured") is False:
         warnings.append("object_pose and hand_keypoints are monocular RGB estimates (unverified metric scale).")
+    elif modality == "rgbd" and (channels.get("object_pose") or {}).get("measured") is False:
+        warnings.append("object_pose and hand_keypoints are RGB-D depth-aligned tracks (metric depth anchored, not optical mocap).")
 
     for name in CHANNEL_NAMES:
         cnt = int((channels.get(name) or {}).get("anomaly_interval_count") or 0)
@@ -1070,6 +1204,70 @@ def _enforce_max_bytes(summary: dict[str, Any], max_bytes: int) -> dict[str, Any
     return summary
 
 
+def _derive_preflight_track_fields(
+    modality: str,
+    m: Mapping[str, Any] | None,
+    req: Mapping[str, Any] | None,
+) -> tuple[str, str, str]:
+    """Derive canonical (evidence_tier, depth_source, scale_anchor) strictly consistent with modality."""
+    allowed_tier = {"mocap": "mocap", "rgbd": "rgbd", "rgb": "monocular_rgb"}
+    allowed_depth = {
+        "mocap": ("none_mocap",),
+        "rgbd": ("metric_rgbd_sensor",),
+        "rgb": ("monocular_estimated", "none"),
+    }
+    default_tier = allowed_tier.get(modality, "unknown")
+    default_depth = {"mocap": "none_mocap", "rgbd": "metric_rgbd_sensor", "rgb": "monocular_estimated"}.get(
+        modality, "unknown"
+    )
+    default_scale = {
+        "mocap": "optical_mocap_metric",
+        "rgbd": "metric_rgbd_sensor",
+        "rgb": "monocular_inferred",
+    }.get(modality, "unknown")
+
+    raw_tier = str(
+        (m.get("evidence_tier") if m else None)
+        or (req.get("evidence_tier") if req else None)
+        or ""
+    ).strip().lower()
+    # Never let a contradictory manifest/request label elevate modality (e.g., modality='rgb' claiming evidence_tier='mocap')
+    if modality in allowed_tier:
+        tier = allowed_tier[modality]
+    else:
+        tier = raw_tier or default_tier
+
+    raw_depth = str(
+        (m.get("depth_source") if m else None)
+        or (req.get("depth_source") if req else None)
+        or ""
+    ).strip().lower()
+    if modality in allowed_depth:
+        depth_source = raw_depth if raw_depth in allowed_depth[modality] else default_depth
+    else:
+        depth_source = raw_depth or default_depth
+
+    recon_meta = {}
+    if m and isinstance(m.get("recon_provenance"), Mapping):
+        rm = m["recon_provenance"].get("recon_metadata")
+        if isinstance(rm, Mapping):
+            recon_meta = rm
+    scale_anchor = str(
+        recon_meta.get("global_scale_basis")
+        or (m.get("scale_anchor") if m else None)
+        or (req.get("scale_anchor") if req else None)
+        or default_scale
+    ).strip() or "unknown"
+    sc_low = scale_anchor.lower()
+    if modality == "rgb" and any(tok in sc_low for tok in _FORBIDDEN_MONO_SOURCE_TOKENS):
+        scale_anchor = default_scale
+    elif modality == "rgbd" and any(tok in sc_low for tok in _FORBIDDEN_ELEVATED_SOURCE_TOKENS):
+        scale_anchor = default_scale
+    if len(scale_anchor) > 48:
+        scale_anchor = scale_anchor[:45] + "..."
+    return tier, depth_source, scale_anchor
+
+
 def summarize_evidence_preflight(
     manifest_doc: Mapping[str, Any] | None,
     *,
@@ -1077,7 +1275,7 @@ def summarize_evidence_preflight(
     source_doc: Mapping[str, Any] | None = None,
     max_bytes: int = 1500,
 ) -> dict[str, Any]:
-    """Build a compact, size-bounded preflight summary for first-turn consumption (RGB, mocap, or legacy)."""
+    """Build a compact, size-bounded preflight summary for first-turn consumption (RGB, RGB-D, mocap, or legacy)."""
     m = manifest_doc if isinstance(manifest_doc, Mapping) else None
     req = request_doc if isinstance(request_doc, Mapping) else None
     src = source_doc if isinstance(source_doc, Mapping) else None
@@ -1095,16 +1293,20 @@ def summarize_evidence_preflight(
 
     if cp is not None:
         raw_channels = cp["channels"]
-        modality = cp.get("modality") if cp.get("modality") in ("rgb", "mocap", "unknown") else "unknown"
+        modality = cp.get("modality") if cp.get("modality") in VALID_MODALITIES else "unknown"
         vf_raw = raw_channels.get("video_frames") if isinstance(raw_channels.get("video_frames"), Mapping) else {}
         video_capture_source = str(vf_raw.get("source") or "unknown")
         synth_raw = vf_raw.get("synthetic_render")
         synthetic_video: bool | str = synth_raw if isinstance(synth_raw, bool) else "unknown"
         channels = {name: _compact_channel(raw_channels.get(name), preview_limit=3) for name in CHANNEL_NAMES}
         warnings = _build_preflight_warnings(modality, synthetic_video, channels)
+        ev_tier, d_src, sc_anchor = _derive_preflight_track_fields(modality, m, req)
         summary = {
             "schema": EVIDENCE_PREFLIGHT_SCHEMA,
             "modality": modality,
+            "evidence_tier": ev_tier,
+            "depth_source": d_src,
+            "scale_anchor": sc_anchor,
             "video_capture_source": video_capture_source,
             "synthetic_video": synthetic_video,
             "channels": channels,
@@ -1130,12 +1332,34 @@ def summarize_evidence_preflight(
                     }
                 else:
                     channels[name] = _compact_channel(None)
-            modality = pre.get("modality") if pre.get("modality") in ("rgb", "mocap", "unknown") else "unknown"
+            modality = pre.get("modality") if pre.get("modality") in VALID_MODALITIES else "unknown"
             synth = pre.get("synthetic_video") if isinstance(pre.get("synthetic_video"), bool) else "unknown"
             warnings = [str(w) for w in (pre.get("warnings") or ())]
+            def_tier, def_depth, def_scale = _derive_preflight_track_fields(modality, None, req)
+            # Enforce modality consistency on precomputed evidence_preflight (never pass through forged elevation!)
+            eff_tier = def_tier if modality in ("mocap", "rgbd", "rgb") else str(pre.get("evidence_tier") or def_tier)
+            raw_pre_depth = str(pre.get("depth_source") or "").strip().lower()
+            allowed_pre_depth = {
+                "mocap": ("none_mocap",),
+                "rgbd": ("metric_rgbd_sensor",),
+                "rgb": ("monocular_estimated", "none"),
+            }
+            if modality in allowed_pre_depth:
+                eff_depth = raw_pre_depth if raw_pre_depth in allowed_pre_depth[modality] else def_depth
+            else:
+                eff_depth = raw_pre_depth or def_depth
+            raw_pre_scale = str(pre.get("scale_anchor") or def_scale).strip() or def_scale
+            ps_low = raw_pre_scale.lower()
+            if modality == "rgb" and any(tok in ps_low for tok in _FORBIDDEN_MONO_SOURCE_TOKENS):
+                raw_pre_scale = def_scale
+            elif modality == "rgbd" and any(tok in ps_low for tok in _FORBIDDEN_ELEVATED_SOURCE_TOKENS):
+                raw_pre_scale = def_scale
             summary = {
                 "schema": EVIDENCE_PREFLIGHT_SCHEMA,
                 "modality": modality,
+                "evidence_tier": eff_tier,
+                "depth_source": eff_depth,
+                "scale_anchor": raw_pre_scale,
                 "video_capture_source": str(pre.get("video_capture_source") or "unknown"),
                 "synthetic_video": synth,
                 "channels": channels,
@@ -1150,12 +1374,315 @@ def summarize_evidence_preflight(
         inferred["synthetic_video"],
         inferred["channels"],
     )
+    ev_tier, d_src, sc_anchor = _derive_preflight_track_fields(inferred["modality"], m, req)
     summary = {
         "schema": EVIDENCE_PREFLIGHT_SCHEMA,
         "modality": inferred["modality"],
+        "evidence_tier": ev_tier,
+        "depth_source": d_src,
+        "scale_anchor": sc_anchor,
         "video_capture_source": inferred["video_capture_source"],
         "synthetic_video": inferred["synthetic_video"],
         "channels": inferred["channels"],
         "warnings": warnings,
     }
     return _enforce_max_bytes(summary, max_bytes)
+
+
+_MONO_ALLOWED_TRUST_TIERS: dict[str, frozenset[str]] = {
+    "object_pose": frozenset({"monocular_rgb_estimated", "estimated_rgb", "model_fitted"}),
+    "hand_keypoints": frozenset({"monocular_rgb_estimated", "estimated_rgb", "model_fitted"}),
+    "contact": frozenset({"unmeasured_visual_hint", "geometric_inferred", "unmeasured"}),
+    "support_surface": frozenset({"monocular_rgb_estimated", "prior_only", "unknown"}),
+    "video_frames": frozenset({"direct_observation"}),
+}
+_RGBD_ALLOWED_TRUST_TIERS: dict[str, frozenset[str]] = {
+    "object_pose": frozenset({"rgbd_depth_tracked", "rgbd_depth_aligned"}),
+    "hand_keypoints": frozenset({"rgbd_depth_aligned", "rgbd_depth_tracked"}),
+    "contact": frozenset({"geometric_inferred", "unmeasured_visual_hint"}),
+    "support_surface": frozenset({"measured_rgbd_plane", "measured_rgbd", "prior_only"}),
+    "video_frames": frozenset({"direct_observation"}),
+}
+_FORBIDDEN_ELEVATED_SOURCE_TOKENS: tuple[str, ...] = (
+    "mocap",
+    "ground_truth",
+    "optical_motion_capture",
+    "optitrack",
+    "vicon",
+)
+_FORBIDDEN_MONO_SOURCE_TOKENS: tuple[str, ...] = (
+    *_FORBIDDEN_ELEVATED_SOURCE_TOKENS,
+    "rgbd",
+    "realsense",
+    "metric_depth",
+    "depth_sensor",
+)
+_FORBIDDEN_REAL_VIDEO_SOURCE_TOKENS: tuple[str, ...] = (
+    "mocap",
+    "virtual",
+    "synthetic",
+    "rerender",
+)
+
+
+def validate_channel_provenance_integrity(
+    channel_provenance: Mapping[str, Any],
+    *,
+    evidence_tier: str | None = None,
+    input_source_mode: str | None = None,
+    depth_source: str | None = None,
+    recon_provenance: Mapping[str, Any] | None = None,
+    scale_anchor: str | None = None,
+) -> list[str]:
+    """Fail-closed per-track whitelist anti-forgery validator for 5-channel provenance.
+
+    Prevents:
+      - Missing/empty channels dict or missing required channels
+      - Track/modality/input_source_mode/depth_source contradictions
+      - Monocular RGB masquerading as optical mocap or metric RGB-D (including synonym trust_tiers/sources or 'unknown' measured)
+      - RGB-D claiming optical mocap ground truth, monocular depth, or measured prior_only support planes
+      - Real RGB/RGB-D claiming synthetic_render!=False (including truthy ints), measured!=True, or synthetic/mocap video sources
+      - Mocap claiming measured=True on inferred contact or synthetic_render video frames
+    Returns an empty list on success; raises ``ValueError`` with concrete violations otherwise.
+    """
+    if not isinstance(channel_provenance, Mapping):
+        raise ValueError("channel_provenance must be a mapping")
+    if channel_provenance.get("schema") != EVIDENCE_PROVENANCE_SCHEMA:
+        raise ValueError(f"Unsupported channel_provenance schema: {channel_provenance.get('schema')!r}")
+    channels = channel_provenance.get("channels")
+    if not isinstance(channels, Mapping) or not channels:
+        raise ValueError("channel_provenance.channels must be a non-empty mapping covering all 5 channels")
+
+    mod = str(channel_provenance.get("modality") or "unknown").strip().lower()
+    tier = str(evidence_tier or "").strip().lower()
+    src_mode = str(input_source_mode or "").strip().lower()
+    d_src = str(depth_source or "").strip().lower()
+
+    violations: list[str] = []
+
+    # 1. All 5 required channels must be present and structurally populated
+    for cname in CHANNEL_NAMES:
+        ch = channels.get(cname)
+        if not isinstance(ch, Mapping):
+            violations.append(f"missing required channel {cname!r}")
+            continue
+        if not str(ch.get("source") or "").strip():
+            violations.append(f"channel {cname!r} missing non-empty source")
+        if not str(ch.get("trust_tier") or "").strip():
+            violations.append(f"channel {cname!r} missing non-empty trust_tier")
+        meas = ch.get("measured")
+        if not isinstance(meas, bool) and meas != "unknown":
+            violations.append(f"channel {cname!r} has invalid measured={meas!r}")
+
+    # 2. Strict modality <-> evidence_tier <-> input_source_mode <-> depth_source alignment
+    if mod not in ("mocap", "rgbd", "rgb"):
+        violations.append(f"unsupported or unknown provenance modality {mod!r}")
+
+    is_mono = mod == "rgb" or tier == "monocular_rgb" or src_mode == "monocular_rgb_frontend"
+    is_rgbd = mod == "rgbd" or tier == "rgbd" or src_mode == "rgbd_frontend"
+    is_mocap = mod == "mocap" or tier == "mocap" or src_mode == "optional_mocap_frontend"
+
+    active_tracks = [t for t, flg in (("monocular_rgb", is_mono), ("rgbd", is_rgbd), ("mocap", is_mocap)) if flg]
+    if len(active_tracks) > 1:
+        violations.append(
+            f"contradictory track metadata ({', '.join(active_tracks)}): "
+            f"modality={mod!r}, evidence_tier={tier!r}, input_source_mode={src_mode!r}"
+        )
+
+    def _check_real_camera_video(track_label: str, vf: Mapping[str, Any], allowed_tiers: frozenset[str]) -> None:
+        sr = vf.get("synthetic_render")
+        if not isinstance(sr, bool) or sr is not False:
+            violations.append(f"{track_label} video_frames must have bool synthetic_render=False, got {sr!r}")
+        if vf.get("measured") is not True:
+            violations.append(f"{track_label} video_frames must have measured=True, got {vf.get('measured')!r}")
+        vtier = str(vf.get("trust_tier") or "").strip().lower()
+        if vtier not in allowed_tiers:
+            violations.append(f"{track_label} video_frames trust_tier={vtier!r} invalid")
+        vsrc = str(vf.get("source") or "").strip().lower()
+        if any(tok in vsrc for tok in _FORBIDDEN_REAL_VIDEO_SOURCE_TOKENS):
+            violations.append(f"{track_label} video_frames cannot claim synthetic/mocap source={vsrc!r}")
+
+    if is_mono:
+        if mod != "rgb":
+            violations.append(f"monocular_rgb track requires modality='rgb', got {mod!r}")
+        if tier and tier != "monocular_rgb":
+            violations.append(f"monocular_rgb track contradicts evidence_tier={tier!r}")
+        if src_mode and src_mode not in ("monocular_rgb_frontend", "video_only_rgb_frontend", "rgb_frontend"):
+            violations.append(f"monocular_rgb track contradicts input_source_mode={src_mode!r}")
+        if d_src and d_src not in ("monocular_estimated", "none"):
+            violations.append(f"monocular_rgb track contradicts depth_source={d_src!r}")
+        for cname in ("object_pose", "hand_keypoints", "contact", "support_surface"):
+            ch = channels.get(cname)
+            if not isinstance(ch, Mapping):
+                continue
+            if ch.get("measured") is not False:
+                violations.append(f"monocular_rgb channel {cname!r} must have measured=False, got {ch.get('measured')!r}")
+            ctier = str(ch.get("trust_tier") or "").strip().lower()
+            if ctier not in _MONO_ALLOWED_TRUST_TIERS[cname]:
+                violations.append(
+                    f"monocular_rgb channel {cname!r} trust_tier={ctier!r} not in allowed whitelist {sorted(_MONO_ALLOWED_TRUST_TIERS[cname])}"
+                )
+            csrc = str(ch.get("source") or "").strip().lower()
+            if any(tok in csrc for tok in _FORBIDDEN_MONO_SOURCE_TOKENS):
+                violations.append(f"monocular_rgb channel {cname!r} cannot claim elevated source={csrc!r}")
+        vf = channels.get("video_frames")
+        if isinstance(vf, Mapping):
+            _check_real_camera_video("monocular_rgb", vf, _MONO_ALLOWED_TRUST_TIERS["video_frames"])
+
+    if is_rgbd:
+        if mod != "rgbd":
+            violations.append(f"rgbd track requires modality='rgbd', got {mod!r}")
+        if tier and tier != "rgbd":
+            violations.append(f"rgbd track contradicts evidence_tier={tier!r}")
+        if src_mode and src_mode != "rgbd_frontend":
+            violations.append(f"rgbd track contradicts input_source_mode={src_mode!r}")
+        if d_src and d_src != "metric_rgbd_sensor":
+            violations.append(f"rgbd track requires depth_source='metric_rgbd_sensor', got {d_src!r}")
+        for cname in ("object_pose", "hand_keypoints", "contact", "support_surface"):
+            ch = channels.get(cname)
+            if not isinstance(ch, Mapping):
+                continue
+            ctier = str(ch.get("trust_tier") or "").strip().lower()
+            csrc = str(ch.get("source") or "").strip().lower()
+            if ctier not in _RGBD_ALLOWED_TRUST_TIERS[cname]:
+                violations.append(
+                    f"rgbd channel {cname!r} trust_tier={ctier!r} not in allowed whitelist {sorted(_RGBD_ALLOWED_TRUST_TIERS[cname])}"
+                )
+            if any(tok in csrc for tok in _FORBIDDEN_ELEVATED_SOURCE_TOKENS):
+                violations.append(f"rgbd channel {cname!r} cannot forge elevated source={csrc!r}")
+            if cname in ("object_pose", "hand_keypoints", "contact") and ch.get("measured") is not False:
+                violations.append(f"rgbd channel {cname!r} must have measured=False, got {ch.get('measured')!r}")
+            if cname == "support_surface":
+                is_prior = ctier == "prior_only" or "prior_only" in csrc or "gravity_camera_prior" in csrc
+                if is_prior:
+                    if ch.get("measured") is not False:
+                        violations.append("rgbd support_surface with prior_only source/trust_tier must have measured=False")
+                    if ctier != "prior_only":
+                        violations.append(f"rgbd prior_only support_surface must have trust_tier='prior_only', got {ctier!r}")
+                elif not isinstance(ch.get("measured"), bool):
+                    violations.append(f"rgbd support_surface must have bool measured, got {ch.get('measured')!r}")
+        vf = channels.get("video_frames")
+        if isinstance(vf, Mapping):
+            _check_real_camera_video("rgbd", vf, _RGBD_ALLOWED_TRUST_TIERS["video_frames"])
+
+    if is_mocap:
+        if mod != "mocap":
+            violations.append(f"mocap track requires modality='mocap', got {mod!r}")
+        if tier and tier != "mocap":
+            violations.append(f"mocap track contradicts evidence_tier={tier!r}")
+        if src_mode and src_mode != "optional_mocap_frontend":
+            violations.append(f"mocap track contradicts input_source_mode={src_mode!r}")
+        if d_src and d_src != "none_mocap":
+            violations.append(f"mocap track contradicts depth_source={d_src!r}")
+        ss = channels.get("support_surface")
+        if isinstance(ss, Mapping):
+            stier = str(ss.get("trust_tier") or "").strip().lower()
+            ssrc = str(ss.get("source") or "").strip().lower()
+            if (stier == "prior_only" or "prior_only" in ssrc) and ss.get("measured") is True:
+                violations.append("mocap prior_only support_surface cannot claim measured=True")
+        ct = channels.get("contact")
+        if isinstance(ct, Mapping):
+            ctier = str(ct.get("trust_tier") or "").strip().lower()
+            csrc = str(ct.get("source") or "").strip().lower()
+            is_inferred_contact = (
+                ctier in ("geometric_inferred", "unmeasured_visual_hint", "unmeasured")
+                or is_proximity_derived_contact_provenance(csrc)
+                or is_unmeasured_contact_provenance(csrc)
+            )
+            if is_inferred_contact and ct.get("measured") is True:
+                violations.append(
+                    f"mocap inferred/unmeasured contact (source={csrc!r}, trust_tier={ctier!r}) cannot forge measured=True"
+                )
+        vf = channels.get("video_frames")
+        if isinstance(vf, Mapping):
+            sr = vf.get("synthetic_render")
+            if sr is not None and not isinstance(sr, bool) and sr != "unknown":
+                violations.append(f"mocap video_frames synthetic_render must be bool or 'unknown', got {sr!r}")
+            vtier = str(vf.get("trust_tier") or "").strip().lower()
+            if (sr is True or vtier == "synthetic_visualization") and vf.get("measured") is True:
+                violations.append("mocap synthetic_render video_frames cannot forge measured=True")
+
+    if isinstance(recon_provenance, Mapping):
+        r_track = str(recon_provenance.get("track") or "").strip().lower()
+        expected_mod = {"monocular_rgb": "rgb", "rgbd": "rgbd", "mocap": "mocap"}.get(r_track)
+        if expected_mod and expected_mod != mod:
+            violations.append(f"recon_provenance.track={r_track!r} contradicts channel_provenance modality={mod!r}")
+        r_meta = recon_provenance.get("recon_metadata")
+        if isinstance(r_meta, Mapping):
+            gsb = str(r_meta.get("global_scale_basis") or "").strip().lower()
+            if is_mono and gsb and any(tok in gsb for tok in _FORBIDDEN_MONO_SOURCE_TOKENS):
+                violations.append(f"monocular_rgb global_scale_basis={gsb!r} cannot forge elevated provenance")
+            if is_rgbd and gsb and any(tok in gsb for tok in _FORBIDDEN_ELEVATED_SOURCE_TOKENS):
+                violations.append(f"rgbd global_scale_basis={gsb!r} cannot forge mocap provenance")
+    if scale_anchor:
+        sa_low = str(scale_anchor).strip().lower()
+        if is_mono and any(tok in sa_low for tok in _FORBIDDEN_MONO_SOURCE_TOKENS):
+            violations.append(f"monocular_rgb scale_anchor={sa_low!r} cannot forge elevated provenance")
+        if is_rgbd and any(tok in sa_low for tok in _FORBIDDEN_ELEVATED_SOURCE_TOKENS):
+            violations.append(f"rgbd scale_anchor={sa_low!r} cannot forge mocap provenance")
+
+    if violations:
+        raise ValueError("Channel provenance anti-forgery check failed: " + "; ".join(violations))
+    return violations
+
+
+_ELEVATED_VIDEO_CAPTURE_SOURCES: frozenset[str] = frozenset({
+    "real_capture_rgbd_video",
+    "mocap_virtual_rerendered_video",
+    "real_capture_rgb_video_with_mocap",
+})
+_TRACK_INPUT_SOURCE_MODES: frozenset[str] = frozenset({
+    "rgbd_frontend",
+    "monocular_rgb_frontend",
+    "optional_mocap_frontend",
+})
+
+
+def enforce_manifest_provenance_integrity(
+    manifest_doc: Mapping[str, Any] | None,
+    *,
+    request_doc: Mapping[str, Any] | None = None,
+) -> None:
+    """Single SSOT fail-closed provenance gate shared by ``build_input_manifest`` and ``prepare_from_pass1``.
+
+    Whenever a frontend manifest or trajectory request asserts any track/modality/depth/capture-source
+    provenance (or carries ``channel_provenance`` / ``recon_provenance`` / ``mocap_provenance``),
+    requires a valid dict ``channel_provenance`` and verifies full anti-forgery consistency.
+    """
+    docs: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(manifest_doc, Mapping):
+        docs.append(("frontend_manifest", manifest_doc))
+    elif isinstance(request_doc, Mapping):
+        docs.append(("trajectory_request", request_doc))
+
+    for label, doc in docs:
+        src_blk = doc.get("source") if isinstance(doc.get("source"), Mapping) else {}
+        vcs = str(src_blk.get("video_capture_source") or "").strip().lower()
+        ism = str(doc.get("input_source_mode") or "").strip().lower()
+        has_cp_key = "channel_provenance" in doc and doc.get("channel_provenance") is not None
+        needs_check = (
+            has_cp_key
+            or bool(doc.get("evidence_tier"))
+            or bool(doc.get("depth_source"))
+            or isinstance(doc.get("recon_provenance"), Mapping)
+            or isinstance(doc.get("mocap_provenance"), Mapping)
+            or ism in _TRACK_INPUT_SOURCE_MODES
+            or vcs in _ELEVATED_VIDEO_CAPTURE_SOURCES
+        )
+        if not needs_check:
+            continue
+        cp = doc.get("channel_provenance")
+        if not isinstance(cp, Mapping):
+            raise ValueError(
+                f"{label} asserting track/capture provenance (input_source_mode={ism!r}, "
+                f"evidence_tier={doc.get('evidence_tier')!r}, video_capture_source={vcs!r}) "
+                "must include a valid dict channel_provenance"
+            )
+        validate_channel_provenance_integrity(
+            cp,
+            evidence_tier=doc.get("evidence_tier"),
+            input_source_mode=doc.get("input_source_mode"),
+            depth_source=doc.get("depth_source"),
+            recon_provenance=doc.get("recon_provenance") if isinstance(doc.get("recon_provenance"), Mapping) else None,
+            scale_anchor=doc.get("scale_anchor"),
+        )

@@ -115,8 +115,8 @@ def synthesize_contact_span(
     ld_s = _require_finite_float_not_bool('lead_s', lead_s, min_val=0.0)
     sm_s = _require_finite_float_not_bool('smooth_s', smooth_s, min_val=0.0)
     g_src = str(guide_source or 'base').strip().lower()
-    if g_src not in ('video', 'base'):
-        raise ValueError(f"guide_source must be 'video' or 'base', got {guide_source!r}")
+    if g_src not in ('video', 'base', 'geometry'):
+        raise ValueError(f"guide_source must be 'video', 'base', or 'geometry', got {guide_source!r}")
     g_alpha = _require_finite_float_not_bool('guide_alpha', guide_alpha, min_val=0.0, max_val=1.0)
     n_tknots = _require_int_not_bool('transition_knots', transition_knots, min_val=2)
     ps_arr = _require_float_sequence('prior_scale', prior_scale)
@@ -252,8 +252,12 @@ def synthesize_contact_span(
         room = min(abs(anchor_t - bound_t), horizon_s)
         if room < _MIN_TRANSITION_ROOM_S or horizon_s <= 0.0:
             hold_boundary_ts.append(anchor_t)
-            # Cap edge blend to <= 25% of span_dur so interior always reaches 1.0 saturation even on narrow spans (P2-4)
-            blend_edge = min(0.06, 0.25 * span_dur, abs(anchor_t - bound_t)) if abs(anchor_t - bound_t) > 1e-3 else 0.0
+            if g_src == 'geometry':
+                # Pure geometry mode: never blend drifted external cand/c0 into the core [start_s, end_s] span.
+                blend_edge = 0.0
+            else:
+                # Cap edge blend to <= 25% of span_dur so interior always reaches 1.0 saturation even on narrow spans (P2-4)
+                blend_edge = min(0.06, 0.25 * span_dur, abs(anchor_t - bound_t)) if abs(anchor_t - bound_t) > 1e-3 else 0.0
         else:
             shared_transition_knots.append((anchor_t, _move_key(keyframe, anchor_t)))
             blend_edge = min(0.14, 0.30 * room)
@@ -263,19 +267,29 @@ def synthesize_contact_span(
                 ratio = float(ratio_raw)
                 u_t = float(np.clip(anchor_t + direction * room * ratio, t_lo, t_hi))
                 obj_p_u = _sample_obj_pose7(tr_t, tr_p, tr_q, u_t)
-                guide_kf = sample_hand_keyframe(guide_cand, side_s, u_t)
-                w_mix = float(_quintic_ramp((ratio - 0.08) / 0.65))
-                ref_kf = _blend_keyframes(_move_key(keyframe, u_t), guide_kf, w_mix)
-                # Smooth bell-shaped lift peaking at ratio ~ 0.35 for clear entry/exit
-                if lift_m != 0.0:
-                    bell = math.exp(-(((ratio - 0.35) / 0.22) ** 2))
-                    ref_kf['pos_m'] = np.asarray(ref_kf['pos_m'], dtype=np.float64).copy()
-                    ref_kf['pos_m'][2] += lift_m * bell
-                if ratio > 0.70:
-                    base_kf_u = sample_hand_keyframe(cand_obj, side_s, u_t)
-                    ref_kf = _blend_keyframes(ref_kf, base_kf_u, (ratio - 0.70) / 0.30)
-                transported_prev = transport_hand_keyframe(prev_kf, prev_pose, obj_p_u, nu=nu)
-                init_kf = _blend_keyframes(transported_prev, ref_kf, 0.25)
+                if g_src == 'geometry':
+                    # Purely geometric entry/exit transition directly from transported keyframe:
+                    # zero blend toward drifted video or cand tracks; lift monotonically along world +Z.
+                    ref_kf = _move_key(keyframe, u_t)
+                    if lift_m != 0.0:
+                        ref_kf['pos_m'] = np.asarray(ref_kf['pos_m'], dtype=np.float64).copy()
+                        ref_kf['pos_m'][2] += ratio * lift_m
+                    transported_prev = transport_hand_keyframe(prev_kf, prev_pose, obj_p_u, nu=nu)
+                    init_kf = _blend_keyframes(transported_prev, ref_kf, 0.5)
+                else:
+                    guide_kf = sample_hand_keyframe(guide_cand, side_s, u_t)
+                    w_mix = float(_quintic_ramp((ratio - 0.08) / 0.65))
+                    ref_kf = _blend_keyframes(_move_key(keyframe, u_t), guide_kf, w_mix)
+                    # Smooth bell-shaped lift peaking at ratio ~ 0.35 for clear entry/exit
+                    if lift_m != 0.0:
+                        bell = math.exp(-(((ratio - 0.35) / 0.22) ** 2))
+                        ref_kf['pos_m'] = np.asarray(ref_kf['pos_m'], dtype=np.float64).copy()
+                        ref_kf['pos_m'][2] += lift_m * bell
+                    if ratio > 0.70:
+                        base_kf_u = sample_hand_keyframe(cand_obj, side_s, u_t)
+                        ref_kf = _blend_keyframes(ref_kf, base_kf_u, (ratio - 0.70) / 0.30)
+                    transported_prev = transport_hand_keyframe(prev_kf, prev_pose, obj_p_u, nu=nu)
+                    init_kf = _blend_keyframes(transported_prev, ref_kf, 0.25)
                 opening_m = clr_m * min(1.0, ratio / 0.25)
                 fitted_u = fit_contact_keyframe(
                     ctx,

@@ -1066,12 +1066,21 @@ def _create_research_lab_api(
             "ext_call_errors": [],
             "ext_candidate_digests_produced": set(),
         },
+        "skills_usage_sink": {
+            "skills_bundle_digest": None,
+            "skills_load_error": None,
+            "skills_listed": False,
+            "skills_read": set(),
+            "skills_read_counts": {},
+            "skills_read_errors": [],
+        },
         "evaluated_candidate_digests": set(),
         "submitted_candidate_digests": set(),
         "ext_candidate_digests_evaluated": set(),
         "ext_candidate_submitted_count": 0,
         "first_physics_pass_eval_seq": None,
         "eval_seq_counter": 0,
+        "eval_receipts": [],
     }
 
     ru_turn_start = resource.getrusage(resource.RUSAGE_SELF)
@@ -1081,6 +1090,30 @@ def _create_research_lab_api(
         self_now = max(0.0, (ru_now.ru_utime - ru_turn_start.ru_utime) + (ru_now.ru_stime - ru_turn_start.ru_stime))
         # RUSAGE_SELF already includes inline eval CPU; add ONLY child worker pool CPU to avoid 2x double-counting!
         return self_now + float(state["child_eval_cpu_s"])
+
+    def _snapshot_current_code_py_sha256s() -> dict[str, str]:
+        """Compute live SHA-256 of every A1/W1 .py file AT THE EXACT MOMENT eval_native executes (defeats post-eval edits)."""
+        out_shas: dict[str, str] = {}
+        wb_dir_live = Path(wb_root).resolve() / "workbench"
+        if wb_dir_live.is_dir():
+            for fp in sorted(wb_dir_live.rglob("*.py")):
+                if "__pycache__" in fp.parts or fp.is_symlink() or not fp.is_file():
+                    continue
+                try:
+                    rel = fp.relative_to(Path(wb_root).resolve()).as_posix()
+                    out_shas[f"W1/{rel}"] = hashlib.sha256(fp.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+        if desk is not None and desk.is_dir():
+            for fp in sorted(desk.rglob("*.py")):
+                if "__pycache__" in fp.parts or fp.is_symlink() or not fp.is_file():
+                    continue
+                try:
+                    rel = fp.relative_to(desk).as_posix()
+                    out_shas[f"A1/{rel}"] = hashlib.sha256(fp.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+        return out_shas
 
     def _emit_meter(reserved_in_flight: bool) -> None:
         if callable(meter_writer):
@@ -1321,8 +1354,35 @@ def _create_research_lab_api(
         # Populate SSOT read-only ctx.meta['opening_summary'] matching Production Pass-2 structure.
         from harness.opening_contract_summary import (
             build_scene_hand_physics_cards,
+            build_source_trust_summary,
             extract_compact_phases,
+            format_opening_checkup_lines,
         )
+        from harness.pass1_loader import resolve_hand_reference_provenance
+
+        ref_prov_map: dict[str, Any] | None = None
+        ref_p_str = spec.get("reference_path")
+        if ref_p_str:
+            import zipfile
+
+            ref_p = Path(str(ref_p_str))
+            if ref_p.is_file() and not ref_p.is_symlink():
+                try:
+                    with np.load(ref_p, allow_pickle=False) as rz:
+                        if "hand_reference_provenance" in rz.files:
+                            raw_hp = rz["hand_reference_provenance"]
+                            raw_val = raw_hp.item() if getattr(raw_hp, "ndim", 0) == 0 else raw_hp
+                            if isinstance(raw_val, (bytes, bytearray)):
+                                raw_val = raw_val.decode("utf-8", errors="ignore")
+                            ref_prov_map = {"hand_reference_provenance": str(raw_val)}
+                except (OSError, ValueError, TypeError, KeyError, EOFError, zipfile.BadZipFile):
+                    ref_prov_map = None
+        hand_prov_fork = resolve_hand_reference_provenance(
+            retarget=ref_prov_map,
+            config_path=spec.get("config_path"),
+            scene=scene,
+        )
+        source_trust_fork = build_source_trust_summary(hand_prov_fork)
 
         m_fork = ctx.model
         dt_fork = float(getattr(scene, "dt", float(m_fork.opt.timestep)))
@@ -1332,15 +1392,17 @@ def _create_research_lab_api(
         phases_fork, total_phases_fork, phases_trunc_fork = extract_compact_phases(
             pc if isinstance(pc, Mapping) else None
         )
-        fork_opening = {
+        fork_opening: dict[str, Any] = {
             "schema": "trajectory.opening_summary.v1",
             "head_revision": 0,
             "task_clock": {
                 "dt_s": dt_fork,
                 "start_reference_s": float(win_s[0]),
                 "task_end_reference_s": float(win_s[1]),
+                "short_window_s": [float(win_s[0]), float(win_s[1])],
                 "remaining_s": max(0.0, float(win_s[1]) - float(win_s[0])),
             },
+            "source_trust": source_trust_fork,
             "objects": obj_ids_fork,
             "hand_chains": hand_chains_fork,
             "command_shapes": {
@@ -1357,6 +1419,7 @@ def _create_research_lab_api(
             "phases_truncated": phases_trunc_fork,
             "baseline_eval": None,
         }
+        fork_opening["opening_checkup_lines"] = format_opening_checkup_lines(fork_opening)
         if callable(getattr(ctx, "set_opening_summary", None)):
             ctx.set_opening_summary(fork_opening)
 
@@ -1542,6 +1605,7 @@ def _create_research_lab_api(
                 )
                 # Unconditional worktree AST/integrity audit AFTER pure-builtin coercion & BEFORE eval/child spawn!
                 _audit_workbench_tree(wb_root, trusted_w0_workbench)
+                code_shas_at_eval = _snapshot_current_code_py_sha256s() if mode == "research" else {}
 
                 if state["controlled_candidates"] + planned_new_cands > max_candidates:
                     raise RuntimeError(
@@ -1699,6 +1763,34 @@ def _create_research_lab_api(
                         state["evaluated_digests"].add(rdig)
 
                 n_unique_exec = int(getattr(br, "n_unique", len(settled_digests)) or 0)
+                n_qual_batch = sum(1 for r in br.rows if bool(getattr(r, "qualified", False)))
+                n_hc_batch = sum(1 for r in br.rows if bool(getattr(r, "horizon_complete", False)))
+                mvt_vals = [
+                    float(getattr(r, "max_valid_time_s"))
+                    for r in br.rows
+                    if isinstance(getattr(r, "max_valid_time_s", None), (int, float))
+                    and math.isfinite(float(getattr(r, "max_valid_time_s")))
+                ]
+                best_mvt = round(max(mvt_vals), 4) if mvt_vals else None
+                ff_conds: list[str] = []
+                for r in br.rows:
+                    ff = getattr(r, "first_failure", None)
+                    if isinstance(ff, Mapping):
+                        cstr = str(ff.get("condition_id") or ff.get("status") or "").split(":", 1)[0].strip()
+                        if cstr:
+                            ff_conds.append(cstr)
+                state["eval_receipts"].append({
+                    "case_id": str(case_id),
+                    "window_s": [round(float(eff_win[0]), 4), round(float(eff_win[1]), 4)],
+                    "n_candidates": len(items_list),
+                    "n_unique": n_unique_exec,
+                    "n_qualified": int(n_qual_batch),
+                    "n_horizon_complete": int(n_hc_batch),
+                    "best_max_valid_time_s": best_mvt,
+                    "first_failure_conditions": ff_conds[:8],
+                    "candidate_digests": sorted(settled_digests)[:8],
+                    "code_file_sha256s_at_eval": code_shas_at_eval,
+                })
                 state["controlled_candidates"] += (n_unique_exec - planned_new_cands)
                 state["controlled_steps"] += (actual_steps_this - planned_new_steps)
                 state["dedup_skipped_candidates"] += max(batch_dups, max(0, len(items_list) - n_unique_exec))
@@ -1847,6 +1939,63 @@ def _create_research_lab_api(
                     bind_empty_extension_registry(ctx, usage_sink=state["ext_usage_sink"])
             else:
                 bind_empty_extension_registry(ctx, usage_sink=state["ext_usage_sink"])
+
+        # V3.2: Bind read-only physical-fingerprint skills registry (`ctx.skills`) right after `ctx.ext`!
+        # In solve mode, binds strictly to read-only `ext_bundle` (never Solver's writable desk/);
+        # in research mode, binds to `desk` with non-fatal load_error capture so draft edits never break fork().
+        from workbench.research_skills import (
+            bind_empty_skills_registry,
+            bind_research_skills_bundle,
+        )
+
+        if mode == "solve":
+            ext_skills_path = (ext_bundle / "skills") if ext_bundle is not None else None
+            has_ext_skills = bool(
+                ext_bundle is not None
+                and ext_skills_path is not None
+                and (ext_skills_path.exists() or ext_skills_path.is_symlink())
+                and (
+                    ext_skills_path.is_symlink()
+                    or not ext_skills_path.is_dir()
+                    or any(ext_skills_path.iterdir())
+                )
+            )
+            if has_ext_skills and ext_bundle is not None:
+                bind_research_skills_bundle(
+                    ctx,
+                    bundle_dir=ext_bundle,
+                    w1_dir=wb_root,
+                    usage_sink=state["skills_usage_sink"],
+                    enforce_audit=True,
+                )
+            else:
+                bind_empty_skills_registry(ctx, usage_sink=state["skills_usage_sink"])
+        else:
+            desk_skills_path = (desk / "skills") if desk is not None else None
+            has_desk_skills = bool(
+                desk is not None
+                and desk_skills_path is not None
+                and not desk_skills_path.is_symlink()
+                and desk_skills_path.is_dir()
+                and any(
+                    p.is_file() and not p.is_symlink() and p.suffix == ".md"
+                    for p in desk_skills_path.iterdir()
+                )
+            )
+            if has_desk_skills and desk is not None:
+                try:
+                    bind_research_skills_bundle(
+                        ctx,
+                        bundle_dir=desk,
+                        w1_dir=wb_root,
+                        usage_sink=state["skills_usage_sink"],
+                        enforce_audit=True,
+                    )
+                except (PermissionError, ValueError, TypeError, OSError, KeyError, RuntimeError) as sk_exc:
+                    state["skills_usage_sink"]["skills_load_error"] = f"{type(sk_exc).__name__}: {sk_exc}"[:240]
+                    bind_empty_skills_registry(ctx, usage_sink=state["skills_usage_sink"])
+            else:
+                bind_empty_skills_registry(ctx, usage_sink=state["skills_usage_sink"])
         if getattr(ctx, "_kin", None) is not None:
             from workbench.sandbox import _FORBIDDEN_MODULE_ATTRS, _is_safe_attr_name, wrap_module_proxy
 
@@ -2588,6 +2737,7 @@ def main(argv: list[str] | None = None) -> None:
         and str(a.get("path") or "").strip().lstrip("/").startswith("desk")
     })
     ext_sink = lab_state["ext_usage_sink"]
+    skills_sink = lab_state["skills_usage_sink"]
     usage_trace = {
         "desk_files_listed": bool(desk_files_listed),
         "desk_files_read": desk_files_read,
@@ -2612,6 +2762,12 @@ def main(argv: list[str] | None = None) -> None:
         "ext_candidate_digests_evaluated": sorted(lab_state.get("ext_candidate_digests_evaluated") or ()),
         "ext_candidate_submitted_count": int(lab_state.get("ext_candidate_submitted_count", 0)),
         "first_physics_pass_eval_seq": lab_state.get("first_physics_pass_eval_seq"),
+        "skills_bundle_digest": skills_sink.get("skills_bundle_digest"),
+        "skills_load_error": skills_sink.get("skills_load_error"),
+        "skills_listed": bool(skills_sink.get("skills_listed", False)),
+        "skills_read": sorted(skills_sink.get("skills_read") or ()),
+        "skills_read_counts": dict(sorted((skills_sink.get("skills_read_counts") or {}).items())),
+        "skills_read_errors": list(skills_sink.get("skills_read_errors") or ()),
     }
 
     result = {
@@ -2634,6 +2790,7 @@ def main(argv: list[str] | None = None) -> None:
         "early_stopped_saved_steps": int(lab_state["early_stopped_saved_steps"]),
         "fork_count": int(lab_state["fork_count"]),
         "opened_cases": list(lab_state["opened_cases"]),
+        "eval_receipts": list(lab_state.get("eval_receipts") or ()),
         "file_accesses": file_accesses[-64:],
         "usage_trace": usage_trace,
         "submission": lab_state["submission"],

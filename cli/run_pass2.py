@@ -44,11 +44,101 @@ DEFAULT_PASS2_PROMPT = (
     "and complete independent unassisted replay via finish."
 )
 
+DEFAULT_PASS2_WEAK_PRIOR_PROMPT = (
+    "Synthesize and verify this video's Pass 2 trajectory from the committed head through task_end, meeting BOTH "
+    "frozen EvaluationContract physics acceptance AND whole-hand visual fidelity to the Real RGB video "
+    "(natural wrist posture, accurate contacts, faithful active/idle chain posture, and arm reachability when enforced). "
+    "Real RGB is the sole visual ground truth—inspect the demonstration with ctx.watch(..., mode='rgb') and verify "
+    "smoothness, C0/C1 seam continuity, and Real RGB vs Candidate Sim alignment via compare=('rgb', 'sim') "
+    "(add 'top' when checking clearance; skip 'staged'); rewind if upstream state compromises downstream physics or "
+    "visual fidelity, and complete independent unassisted replay via finish."
+)
+
+
+def _profile_uses_weak_hand_prior(profile: Mapping[str, Any] | None) -> bool:
+    """Return True when the Pass-2 profile represents a weak visual prior (monocular RGB / RGB-D without 3D hand GT)."""
+    if not isinstance(profile, Mapping):
+        return False
+    if profile.get("hand_3d_gt_available") is False:
+        return True
+    if profile.get("hand_3d_gt_available") is True:
+        return False
+    repair = profile.get("repair") if isinstance(profile.get("repair"), Mapping) else {}
+    if repair.get("hand_3d_gt_available") is False:
+        return True
+    if repair.get("hand_3d_gt_available") is True:
+        return False
+    for raw_tok in (
+        profile.get("hand_reference_provenance"),
+        repair.get("hand_reference_provenance"),
+        profile.get("evidence_tier"),
+        repair.get("evidence_tier"),
+        profile.get("track"),
+    ):
+        tok = str(raw_tok or "").strip().lower()
+        if tok in ("monocular_rgb", "monocular_rgb_estimated", "rgbd", "rgbd_estimated", "rgbd_sensor_estimated"):
+            return True
+        if tok in ("mocap", "optical_mocap"):
+            return False
+
+    # SSOT fallback: inspect linked Pass-1 request / config / retarget / run_root manifests when present locally
+    from harness.pass1_loader import _read_retarget_provenance_scalar_safe, resolve_hand_reference_provenance
+
+    inputs = profile.get("inputs") if isinstance(profile.get("inputs"), Mapping) else {}
+    req_cand: Path | None = None
+    cfg_cand: Path | None = None
+    ref_cand: Path | None = None
+    out_cand: Path | None = None
+    for base_k in ("parent_run_dir", "root", "run_root"):
+        raw_b = profile.get(base_k)
+        if isinstance(raw_b, str) and raw_b.strip():
+            bp = Path(raw_b)
+            if bp.is_dir():
+                out_cand = bp
+                break
+    for rk in ("request", "trajectory_request", "request_path"):
+        rv = inputs.get(rk) or repair.get(rk) or profile.get(rk)
+        if isinstance(rv, str) and rv.strip() and not rv.strip().startswith("art_"):
+            rp = Path(rv)
+            if rp.is_file():
+                req_cand = rp
+                break
+    for ck in ("config", "config_json", "scene_config", "config_path"):
+        cv = inputs.get(ck) or repair.get(ck) or profile.get(ck)
+        if isinstance(cv, str) and cv.strip() and not cv.strip().startswith("art_"):
+            cp = Path(cv)
+            if cp.is_file():
+                cfg_cand = cp
+                break
+    for fk in ("reference", "retarget_npz", "reference_path"):
+        fv = inputs.get(fk) or repair.get(fk) or profile.get(fk)
+        if isinstance(fv, str) and fv.strip() and not fv.strip().startswith("art_"):
+            fp = Path(fv)
+            if fp.is_file():
+                ref_cand = fp
+                break
+    if req_cand is not None or cfg_cand is not None or ref_cand is not None or out_cand is not None:
+        prov = resolve_hand_reference_provenance(
+            retarget=_read_retarget_provenance_scalar_safe(ref_cand),
+            config_path=cfg_cand,
+            request_path=req_cand,
+            out_dir=out_cand,
+        )
+        if prov.get("source") != "default_optical_mocap":
+            return not bool(prov["hand_3d_gt_available"])
+
+    task_txt = str(repair.get("frozen_task_description") or profile.get("goal") or "").lower()
+    if "monocular_rgb" in task_txt or "rgbd_reconstructed" in task_txt:
+        return True
+    return False
+
 
 def build_verifier_revision_prompt(
     base_prompt: str,
     verdict_doc: Mapping[str, Any],
     preview_path: str | Path | None = None,
+    *,
+    hand_3d_gt_available: bool | None = None,
 ) -> str:
     """Append a strictly blinded BLOCKING verifier revision directive onto the Pass-2 prompt."""
     clean_base = str(base_prompt or "")
@@ -98,6 +188,28 @@ def build_verifier_revision_prompt(
     if preview_path is not None and str(preview_path).strip():
         payload["composite_preview_image"] = str(preview_path)
 
+    is_weak_prior = (
+        (hand_3d_gt_available is False)
+        if hand_3d_gt_available is not None
+        else ("compare=('rgb', 'sim')" in clean_base or "monocular_rgb" in clean_base.lower())
+    )
+    if is_weak_prior:
+        rev_compare = (
+            "command-stream smoothness/jerk, C0/C1 seam continuity, and Real RGB vs Candidate Sim alignment "
+            "via ctx.show(cand, times_s=..., compare=('rgb', 'sim')), then re-commit and finish."
+        )
+        rev_compare_no_t = (
+            "smoothness, seam continuity, and ctx.show Real RGB vs Candidate Sim alignment, then re-commit and finish."
+        )
+    else:
+        rev_compare = (
+            "drift_by_hand, command-stream smoothness/jerk, C0/C1 seam continuity, and Panel 0 vs Panel 1/2 "
+            "via ctx.show(cand, times_s=..., compare=('rgb', 'staged', 'sim')), then re-commit and finish."
+        )
+        rev_compare_no_t = (
+            "drift_by_hand, smoothness, seam continuity, and ctx.show 3-way alignment, then re-commit and finish."
+        )
+
     lines = [
         clean_base,
         "",
@@ -105,12 +217,10 @@ def build_verifier_revision_prompt(
         f"Independent visual review returned {overall_status} with {len(blocking)} BLOCKING finding(s).",
         (
             f"Rewind via rewind(before_reference_time_s={earliest_t:.6f}, ...) to the clean frontier checkpoint "
-            "prior to the earliest BLOCKING window, resolve every discrepancy below while checking "
-            "drift_by_hand, command-stream smoothness/jerk, C0/C1 seam continuity, and Panel 0 vs Panel 1/2 "
-            "via ctx.show(cand, times_s=..., compare=('rgb', 'staged', 'sim')), then re-commit and finish."
+            f"prior to the earliest BLOCKING window, resolve every discrepancy below while checking {rev_compare}"
             if earliest_t is not None
-            else "Rewind to a clean frontier checkpoint before the compromised segment, resolve every discrepancy "
-            "below while checking drift_by_hand, smoothness, seam continuity, and ctx.show 3-way alignment, then re-commit and finish."
+            else f"Rewind to a clean frontier checkpoint before the compromised segment, resolve every discrepancy "
+            f"below while checking {rev_compare_no_t}"
         ),
         json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False),
     ]
@@ -122,7 +232,8 @@ def build_pass2_prompt(profile: dict[str, Any]) -> str:
     task = repair.get("frozen_task_description") or profile.get("goal")
     if not isinstance(task, str) or not task.strip():
         raise ValueError("Pass 2 preparation requires non-empty frozen_task_description or goal")
-    parts = [DEFAULT_PASS2_PROMPT, f"Frozen task description:\n{task.strip()}"]
+    header = DEFAULT_PASS2_WEAK_PRIOR_PROMPT if _profile_uses_weak_hand_prior(profile) else DEFAULT_PASS2_PROMPT
+    parts = [header, f"Frozen task description:\n{task.strip()}"]
     recovery = repair.get("recovery_context")
     if isinstance(recovery, str) and recovery.strip():
         parts.append(f"Trusted recovery context:\n{recovery.strip()}")
@@ -477,6 +588,23 @@ def _run_post_pass2_review(
         review_argv.append("--final-review")
     if node_bin:
         review_argv.extend(["--node", node_bin])
+    if isinstance(sess_cfg, dict):
+        model_cfg = sess_cfg.get("model") if isinstance(sess_cfg.get("model"), dict) else {}
+        if model_cfg.get("provider"):
+            review_argv.extend(["--provider", str(model_cfg["provider"])])
+        if model_cfg.get("id"):
+            review_argv.extend(["--model", str(model_cfg["id"])])
+        if model_cfg.get("thinking"):
+            review_argv.extend(["--thinking", str(model_cfg["thinking"])])
+        if sess_cfg.get("auth_path"):
+            review_argv.extend(["--auth-path", _resolve_rel_path_str(str(sess_cfg["auth_path"]), run_dir)])
+        if sess_cfg.get("models_path"):
+            review_argv.extend(["--models-path", _resolve_rel_path_str(str(sess_cfg["models_path"]), run_dir)])
+        base_url = model_cfg.get("base_url") or sess_cfg.get("base_url")
+        if base_url:
+            review_argv.extend(["--base-url", str(base_url)])
+        if model_cfg.get("api"):
+            review_argv.extend(["--api", str(model_cfg["api"])])
     if skip_verifier:
         review_argv.append("--skip-verifier")
     if overwrite:
@@ -819,11 +947,20 @@ def _run_review_with_revisions(
             break
         preview_cand = out_dir / "REVIEW_TRIPTYCH_PREVIEW.png"
         base_prompt = prompt_file.read_text(encoding="utf-8") if prompt_file.is_file() else build_pass2_prompt(sess_cfg)
+        from harness.pass1_loader import resolve_hand_reference_provenance
+
+        rev_prov = resolve_hand_reference_provenance(out_dir=out_dir)
+        rev_hand_gt = (
+            bool(rev_prov["hand_3d_gt_available"])
+            if rev_prov.get("source") != "default_optical_mocap"
+            else (not _profile_uses_weak_hand_prior(sess_cfg))
+        )
         prompt_file.write_text(
             build_verifier_revision_prompt(
                 base_prompt,
                 verdict_doc,
                 preview_path=preview_cand if preview_cand.is_file() else None,
+                hand_3d_gt_available=rev_hand_gt,
             ),
             encoding="utf-8",
         )

@@ -3,6 +3,7 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { invokeLlmBridge } from './llm_bridge.mjs';
+import { redactSecretText } from './provider_auth.mjs';
 
 export const MAX_CHAT_HINT_TOKENS = 120;
 
@@ -181,6 +182,8 @@ export async function invokeMemoryReview(request, deps = {}) {
         auth_path: request.auth_path,
         models_path: request.models_path,
         credential_path: request.credential_path,
+        base_url: request.base_url,
+        api: request.api,
       },
       deps.bridgeDeps ?? deps,
     );
@@ -195,7 +198,7 @@ export async function invokeMemoryReview(request, deps = {}) {
       latency_ms: Math.round((performance.now() - startedAt) * 1000) / 1000,
     };
   } catch (err) {
-    const msg = err?.message ?? String(err);
+    const msg = redactSecretText(err?.message ?? String(err));
     const reason = msg.includes('memory_review_timeout') ? 'timeout' : `bridge_error:${msg.slice(0, 120)}`;
     return {
       decision: 'ABSTAIN',
@@ -239,7 +242,7 @@ if (isMain) {
   main().catch(err => {
     process.stdout.write(JSON.stringify({
       decision: 'ABSTAIN',
-      reason: `fatal:${err?.message ?? String(err)}`,
+      reason: `fatal:${redactSecretText(err?.message ?? String(err))}`,
       hint: '',
       operators: [],
     }) + '\n');

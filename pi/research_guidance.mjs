@@ -155,12 +155,99 @@ function readCorpusJsonFile(computeCfg, researchHistoryDir, fileName, { runSsh, 
   }
 }
 
+export function summarizeDevFailurePanorama(panoramaDoc) {
+  if (
+    !panoramaDoc
+    || typeof panoramaDoc !== 'object'
+    || Array.isArray(panoramaDoc)
+    || Number(panoramaDoc.n_dev_slices || 0) <= 0
+  ) {
+    return null;
+  }
+  const nSlices = Number(panoramaDoc.n_dev_slices || 0);
+  const condHist = panoramaDoc.failure_condition_histogram && typeof panoramaDoc.failure_condition_histogram === 'object'
+    ? panoramaDoc.failure_condition_histogram
+    : {};
+  const mechHist = panoramaDoc.mechanism_histogram && typeof panoramaDoc.mechanism_histogram === 'object'
+    ? panoramaDoc.mechanism_histogram
+    : {};
+  const durRange = Array.isArray(panoramaDoc.slice_duration_s_range) ? panoramaDoc.slice_duration_s_range : null;
+  const parts = [
+    `Tier-0 Dev failure panorama at \`history/DEV_FAILURE_PANORAMA.json\` (no reference solutions—real failing windows only):`,
+    `${nSlices} failing dev slices`,
+    `failure_conditions=${JSON.stringify(condHist)}`,
+    `mechanisms=${JSON.stringify(mechHist)}`,
+  ];
+  if (durRange && durRange.length === 2) {
+    parts.push(`slice_duration_s=[${durRange[0]}..${durRange[1]}]`);
+  }
+  const text = parts.join(' | ');
+  return text.length <= 1200 ? text : `${text.slice(0, 1197)}...`;
+}
+
+export function buildRemoteHistoryJsonReadScript(
+  maxBytes = MAX_CORPUS_INDEX_READ_BYTES,
+  fileName = 'DEV_FAILURE_PANORAMA.json',
+) {
+  const cap = Math.max(1, Math.floor(Number(maxBytes) || MAX_CORPUS_INDEX_READ_BYTES));
+  const safeName = String(fileName || 'DEV_FAILURE_PANORAMA.json').replace(/[^A-Za-z0-9._-]/g, '');
+  return [
+    'import sys',
+    'from pathlib import Path',
+    'hist = Path(sys.argv[1])',
+    `target = hist / ${JSON.stringify(safeName)}`,
+    'if hist.is_symlink() or target.is_symlink() or not target.is_file():',
+    '    sys.exit(0)',
+    'rh, rt = hist.resolve(), target.resolve()',
+    'try:',
+    '    rt.relative_to(rh)',
+    'except ValueError:',
+    '    sys.exit(0)',
+    `if target.stat().st_size > ${cap}:`,
+    '    sys.exit(0)',
+    'sys.stdout.write(target.read_text(encoding="utf-8"))',
+  ].join('\n');
+}
+
+function readHistoryRootJsonFile(computeCfg, researchHistoryDir, fileName, { runSsh, shQuote }) {
+  const histDir = String(researchHistoryDir || '');
+  const targetPath = `${histDir}/${fileName}`;
+  try {
+    let rawTxt = '';
+    if (computeCfg?.ssh_host) {
+      const pyBin = String(computeCfg.python_bin || 'python3');
+      const pyCheck = buildRemoteHistoryJsonReadScript(MAX_CORPUS_INDEX_READ_BYTES, fileName);
+      const out = runSsh(
+        computeCfg.ssh_host,
+        `${shQuote(pyBin)} -c ${shQuote(pyCheck)} ${shQuote(histDir)}`,
+      );
+      rawTxt = String(out.stdout || '').trim();
+    } else {
+      if (!existsSync(histDir) || lstatSync(histDir).isSymbolicLink()) return null;
+      if (!existsSync(targetPath) || lstatSync(targetPath).isSymbolicLink()) return null;
+      const st = statSync(targetPath);
+      if (!st.isFile() || st.size > MAX_CORPUS_INDEX_READ_BYTES) return null;
+      const realHist = realpathSync(histDir);
+      const realTarget = realpathSync(targetPath);
+      const prefix = realHist.endsWith(sep) ? realHist : `${realHist}${sep}`;
+      if (!realTarget.startsWith(prefix)) return null;
+      rawTxt = readFileSync(realTarget, 'utf8').trim();
+    }
+    if (!rawTxt) return null;
+    return JSON.parse(rawTxt);
+  } catch {
+    return null;
+  }
+}
+
 export function readResearchCorpusSummaries(computeCfg, researchHistoryDir, deps) {
   const panoramaDoc = readCorpusJsonFile(computeCfg, researchHistoryDir, 'PHYSICAL_PANORAMA.json', deps);
   const indexDoc = readCorpusJsonFile(computeCfg, researchHistoryDir, 'CORPUS_INDEX.json', deps);
+  const devFailureDoc = readHistoryRootJsonFile(computeCfg, researchHistoryDir, 'DEV_FAILURE_PANORAMA.json', deps);
   return {
     panoramaLine: summarizePhysicalCorpusPanorama(panoramaDoc),
     indexLine: summarizePhysicalCorpusIndex(indexDoc),
+    devFailurePanoramaLine: summarizeDevFailurePanorama(devFailureDoc),
   };
 }
 
@@ -168,6 +255,7 @@ export function buildResearchOpeningPrompt({
   devIds = [],
   corpusPanoramaLine = null,
   corpusIndexLine = null,
+  devFailurePanoramaLine = null,
   sourceLine = '',
   researchBudget = {},
   openResearchGoal = '',
@@ -184,7 +272,10 @@ export function buildResearchOpeningPrompt({
     lines.push('### Research Mission', openResearchGoal.trim(), '');
   }
 
-  // Invert Turn-0 gravity when physical corpus exists: present the multimodal physical mine FIRST.
+  // Invert Turn-0 gravity when physical corpus or Tier-0 dev failure panorama exists.
+  if (devFailurePanoramaLine) {
+    lines.push(devFailurePanoramaLine);
+  }
   if (corpusPanoramaLine) {
     lines.push(corpusPanoramaLine);
   } else if (corpusIndexLine) {
@@ -222,7 +313,7 @@ export function buildResearchOpeningPrompt({
   }
   lines.push(
     `Budget: max_turns=${researchBudget.max_turns}, max_candidates=${researchBudget.max_candidates}, max_controlled_steps=${researchBudget.max_controlled_steps}.`,
-    `Choose your own hypotheses, analyses, experiments, and deliverable form. Explicitly submit reusable deliverables for cold-start Solvers/Researchers (\`lab.submit(include=[...], include_workbench=True/False, track="method_workbench")\`), evidenced negative findings (\`lab.submit(track="negative_finding", ...)\`), and/or local dev verification trajectories (\`lab.submit(cand, case_id=..., track="dev_candidate")\`).`,
+    `Target high-leverage, task-agnostic primitives or workbench upgrades backed by real before-vs-after \`ctx.eval_native\` receipts across >=2 dev slices (the host records unforgeable per-.py SHA-256 \`eval_receipts\` in \`TRIALS.jsonl\`). Explicitly submit reusable deliverables for cold-start Solvers/Researchers (\`lab.submit(include=[...], include_workbench=True/False, track="method_workbench")\`), evidenced negative findings (\`lab.submit(track="negative_finding", ...)\`), and/or local dev verification trajectories (\`lab.submit(cand, case_id=..., track="dev_candidate")\`).`,
   );
   return lines.join('\n');
 }

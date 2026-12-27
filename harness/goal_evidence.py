@@ -126,6 +126,7 @@ def record_show_visual_evidence(
     missing_times_s: Sequence[Any] | None = None,
     camera_fallback: bool | None = None,
     is_three_way_complete: bool | None = None,
+    hand_3d_gt_available: bool = True,
     goal_id: str | None = None,
     contact_plan_digest: str | None = None,
     head_revision: int = 0,
@@ -178,6 +179,11 @@ def record_show_visual_evidence(
         and len(norm_cols) == len(set(norm_cols))
         and {"rgb", "staged", "sim"}.issubset(set(norm_cols))
     )
+    cols_rgb_sim_ok = (
+        len(norm_cols) >= 2
+        and len(norm_cols) == len(set(norm_cols))
+        and {"rgb", "sim"}.issubset(set(norm_cols))
+    )
     missing_list = [
         copy.deepcopy(dict(m)) if isinstance(m, Mapping) else m
         for m in (missing_times_s or ())
@@ -189,6 +195,9 @@ def record_show_visual_evidence(
     compare_requested = True if isinstance(compare, bool) and compare else bool(eff_cols)
     is_three_way = bool(
         compare_requested and cols_ok and (step_rng is not None) and no_missing and times_aligned and complete_flag_ok
+    )
+    is_rgb_sim = bool(
+        compare_requested and cols_rgb_sim_ok and (step_rng is not None) and no_missing and times_aligned
     )
 
     par_rev = int(parent_head_revision) if parent_head_revision is not None else int(head_revision or 0)
@@ -210,6 +219,8 @@ def record_show_visual_evidence(
         "evidence_kind": "show_compare_3way" if is_three_way else "show_visual",
         "is_three_way_compare": is_three_way,
         "is_three_way_complete": bool(is_three_way_complete) if is_three_way_complete is not None else is_three_way,
+        "is_rgb_sim_compare": is_rgb_sim,
+        "hand_3d_gt_available": bool(hand_3d_gt_available),
         "views": [str(v) for v in views],
         "compare": cmp_list or None,
         "columns": cols_list or cmp_list or None,

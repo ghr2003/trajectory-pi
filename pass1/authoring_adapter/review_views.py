@@ -16,7 +16,7 @@ def review_indices(clock, frames, hints, times):
                 type(time) in (int, float) and math.isfinite(time) and time >= 0 for time in times)):
             raise ValueError('Select one to eight finite nonnegative inspection times')
         return sorted(set(int(np.abs(clock - time).argmin()) for time in times))
-    from frontend.run import phases_by_hand
+    from pass1.frontend.contracts import phases_by_hand
 
     fractions = (.16, .33, .5, .67, .84)
     span = float(clock[-1] - clock[0])
@@ -179,7 +179,7 @@ def render_sheets(model, data, track, indices, output, *, pose, visible, focus):
     from PIL import Image, ImageDraw, ImageFont
     from final_video import source_projection
     from frontend.components import artifact, checked
-    from reconstruct import inspect
+    from pass1.geometry.video_frames import inspect
 
     width, height = PANEL_SIZE
     inner, focal, affine = source_projection(track['K'], track['size'], PANEL_SIZE)

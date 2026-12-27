@@ -5,6 +5,16 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { localModelRuntime } from './model_runtime.mjs';
+import {
+  assertModelCapabilities,
+  assertProviderAuthConfigured,
+  defaultTransportForProvider,
+  extractProviderCostUsd,
+  isCodexSubscriptionProvider,
+  normalizeProvider,
+  redactSecretText,
+  sanitizeCredentialPathForProvider,
+} from './provider_auth.mjs';
 
 export const DEFAULT_BRIDGE_PROVIDER = 'openai-codex';
 export const DEFAULT_BRIDGE_MODEL = 'gpt-6.3-astra';
@@ -109,7 +119,7 @@ export async function invokeLlmBridge(request, deps = {}) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) {
     throw new TypeError('LLM bridge request must be a JSON object');
   }
-  const provider = String(request.provider || deps.provider || DEFAULT_BRIDGE_PROVIDER);
+  const provider = normalizeProvider(request.provider || deps.provider, DEFAULT_BRIDGE_PROVIDER);
   const modelId = String(request.model || deps.model || DEFAULT_BRIDGE_MODEL);
   const thinking = String(request.thinking || deps.thinking || DEFAULT_BRIDGE_THINKING);
   const systemPrompt = String(request.system_prompt ?? request.systemPrompt ?? '');
@@ -205,21 +215,27 @@ export async function invokeLlmBridge(request, deps = {}) {
   }
 
   const runtimeFactory = deps.runtimeFactory ?? localModelRuntime;
+  const rawCredPath = request.credential_path ?? request.credentialPath ?? deps.credentialPath;
+  const safeCredPath = sanitizeCredentialPathForProvider(provider, rawCredPath);
   const runtime = deps.runtime ?? await runtimeFactory({
-    credentialPath: request.credential_path ?? request.credentialPath ?? deps.credentialPath,
+    provider,
+    credentialPath: safeCredPath,
     authPath: request.auth_path ?? request.authPath ?? deps.authPath,
     modelsPath: request.models_path ?? request.modelsPath ?? deps.modelsPath,
-    requiredModelId: provider === 'openai-codex' ? modelId : undefined,
+    requiredModelId: modelId,
+    baseUrl: request.base_url ?? request.baseUrl ?? deps.baseUrl ?? null,
+    api: request.api ?? deps.api ?? null,
   });
 
   const model = runtime.getModel(provider, modelId);
   if (!model) {
     throw new Error(`LLM bridge model unavailable: ${provider}/${modelId}`);
   }
+  const defaultFallbackApi = isCodexSubscriptionProvider(provider) ? 'openai-codex-responses' : 'openai-responses';
   if (normalizedMessages) {
     for (const m of normalizedMessages) {
       if (m.role === 'assistant') {
-        m.api = m.api ?? model.api ?? 'openai-codex-responses';
+        m.api = m.api ?? model.api ?? defaultFallbackApi;
         m.provider = m.provider ?? model.provider ?? provider;
         m.model = m.model ?? model.id ?? modelId;
         const hasToolCall = Array.isArray(m.content) && m.content.some(b => b?.type === 'toolCall');
@@ -240,12 +256,8 @@ export async function invokeLlmBridge(request, deps = {}) {
   const anyImages = hasExplicitMessages
     ? normalizedMessages.some(m => Array.isArray(m.content) && m.content.some(b => b?.type === 'image'))
     : imageBlocks.length > 0;
-  if (anyImages && Array.isArray(model.input) && !model.input.includes('image')) {
-    throw new Error(`LLM bridge model ${provider}/${modelId} does not support image inputs`);
-  }
-  if (typeof runtime.hasConfiguredAuth === 'function' && !runtime.hasConfiguredAuth(provider)) {
-    throw new Error(`LLM bridge provider authentication missing for ${provider}`);
-  }
+  assertModelCapabilities(model, { thinking, requireImage: anyImages });
+  assertProviderAuthConfigured(runtime, provider);
 
   const userContent = [];
   if (!hasExplicitMessages) {
@@ -273,8 +285,7 @@ export async function invokeLlmBridge(request, deps = {}) {
       : (rawReqSignal ?? timeoutSignal);
   const rawSessionId = request.session_id ?? request.sessionId ?? deps.sessionId;
   const sessionId = typeof rawSessionId === 'string' && rawSessionId.trim() ? rawSessionId.trim() : null;
-  const rawTransport = request.transport ?? deps.transport ?? (provider === 'openai-codex' ? 'sse' : null);
-  const transport = typeof rawTransport === 'string' && rawTransport.trim() ? rawTransport.trim() : null;
+  const transport = defaultTransportForProvider(provider, request.transport ?? deps.transport) ?? null;
   const streamOptions = {
     reasoning: thinking,
     ...(sessionId ? { sessionId } : {}),
@@ -287,14 +298,31 @@ export async function invokeLlmBridge(request, deps = {}) {
   };
 
   const startedAt = performance.now();
-  const assistant = await runtime.completeSimple(model, context, streamOptions);
+  let assistant;
+  try {
+    assistant = await runtime.completeSimple(model, context, streamOptions);
+  } catch (err) {
+    const safeMsg = redactSecretText(err?.message ?? String(err));
+    const safeErr = new Error(safeMsg);
+    if (err && typeof err === 'object') {
+      if (err.code !== undefined) safeErr.code = err.code;
+      if (err.status !== undefined) safeErr.status = err.status;
+      if (err.usage !== undefined) safeErr.usage = err.usage;
+    }
+    throw safeErr;
+  }
   const latencyMs = Math.round((performance.now() - startedAt) * 1000) / 1000;
 
   if (assistant?.stopReason === 'error' || assistant?.stopReason === 'aborted') {
-    throw new Error(assistant.errorMessage || `LLM bridge request ended with ${assistant.stopReason}`);
+    throw new Error(redactSecretText(assistant.errorMessage || `LLM bridge request ended with ${assistant.stopReason}`));
   }
 
+  const resolvedProvider = assistant?.provider ?? model.provider ?? provider;
   const usageComplete = hasCompleteBridgeUsage(assistant?.usage);
+  const providerCostUsd = extractProviderCostUsd(assistant?.usage, resolvedProvider);
+  const providerCostComplete = isCodexSubscriptionProvider(resolvedProvider)
+    ? true
+    : (usageComplete && providerCostUsd !== null);
   const toolCalls = extractBridgeToolCalls(assistant);
   return {
     text: extractBridgeText(assistant),
@@ -303,9 +331,12 @@ export async function invokeLlmBridge(request, deps = {}) {
     usage: normalizeBridgeUsage(assistant?.usage),
     usage_complete: usageComplete,
     raw_usage: usageComplete ? assistant.usage : null,
+    provider_cost: !isCodexSubscriptionProvider(resolvedProvider) && assistant?.usage?.cost ? assistant.usage.cost : null,
+    provider_cost_usd: providerCostUsd,
+    provider_cost_complete: providerCostComplete,
     latency_ms: latencyMs,
     model: assistant?.model ?? model.id ?? modelId,
-    provider: assistant?.provider ?? model.provider ?? provider,
+    provider: resolvedProvider,
     stop_reason: assistant?.stopReason ?? 'stop',
   };
 }
@@ -324,6 +355,8 @@ async function main() {
       'auth-path': { type: 'string' },
       'models-path': { type: 'string' },
       'credential-path': { type: 'string' },
+      'base-url': { type: 'string' },
+      api: { type: 'string' },
       provider: { type: 'string' },
       model: { type: 'string' },
       thinking: { type: 'string' },
@@ -337,6 +370,8 @@ async function main() {
     authPath: values['auth-path'],
     modelsPath: values['models-path'],
     credentialPath: values['credential-path'],
+    baseUrl: values['base-url'],
+    api: values.api,
     provider: values.provider,
     model: values.model,
     thinking: values.thinking,
@@ -347,7 +382,7 @@ async function main() {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) {
   main().catch(error => {
-    process.stderr.write(JSON.stringify({ error: error?.message ?? String(error) }) + '\n');
+    process.stderr.write(JSON.stringify({ error: redactSecretText(error?.message ?? String(error)) }) + '\n');
     process.exitCode = 1;
   });
 }

@@ -5,7 +5,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from joint_rgb.appearance import load_obj, transform_obj
+from pass1.geometry.appearance import load_obj, transform_obj
 from scene_adapter.adapter import ref, require
 
 

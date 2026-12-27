@@ -196,6 +196,93 @@ export function isEvalOutageAbortError(err) {
 }
 
 /**
+ * Typed error raised by `runResearchGatekeeper` when transient LLM retries exhaust.
+ * Preserves exact partial cost accounting without writing a fake code `REJECT` verdict,
+ * burning `consecutive_gatekeeper_rejections`, or wiping the Research Agent workspace.
+ */
+export function createGatekeeperOutageError(message, details = {}) {
+  const err = new Error(String(message || 'Gatekeeper aborted due to transient LLM infrastructure outage'));
+  err.code = 'GATEKEEPER_INFRA_OUTAGE';
+  err.transient = true;
+  err.snapshot_id = details.snapshot_id ?? null;
+  err.task_id = details.task_id ?? null;
+  err.abort_path = details.abort_path ?? null;
+  err.outage_reason = String(details.outage_reason || err.message);
+  err.cost = details.cost ?? {
+    model_calls: 0,
+    total_tokens: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    provider_cost_usd: 0,
+    provider_cost_complete: true,
+    usage_complete: true,
+    wall_s: 0,
+  };
+  return err;
+}
+
+export function isGatekeeperOutageError(err) {
+  return Boolean(err && typeof err === 'object' && err.code === 'GATEKEEPER_INFRA_OUTAGE');
+}
+
+/**
+ * Typed error raised by `runResearchGatekeeper` on non-transient infrastructure/auth errors
+ * (e.g. HTTP 401/403, invalid API key, provider misconfiguration) so infra failures never
+ * forge a false code `REJECT` verdict against the Research Agent.
+ */
+export function createGatekeeperInfraError(message, details = {}) {
+  const err = new Error(String(message || 'Gatekeeper failed due to non-transient infrastructure or auth error'));
+  err.code = 'GATEKEEPER_INFRA_ERROR';
+  err.transient = false;
+  err.snapshot_id = details.snapshot_id ?? null;
+  err.task_id = details.task_id ?? null;
+  err.abort_path = details.abort_path ?? null;
+  err.infra_reason = String(details.infra_reason || err.message);
+  err.cost = details.cost ?? {
+    model_calls: 0,
+    total_tokens: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    provider_cost_usd: 0,
+    provider_cost_complete: true,
+    usage_complete: true,
+    wall_s: 0,
+  };
+  return err;
+}
+
+export function isGatekeeperInfraError(err) {
+  return Boolean(err && typeof err === 'object' && err.code === 'GATEKEEPER_INFRA_ERROR');
+}
+
+/**
+ * Typed error raised by `runResearchGatekeeper` when remaining global turn budget cannot
+ * satisfy a mandatory custom probe turn (`custom_probe_required === true && max_llm_turns < 2`).
+ */
+export function createGatekeeperBudgetError(message, details = {}) {
+  const err = new Error(String(message || 'Insufficient remaining budget for mandatory Gatekeeper custom probe'));
+  err.code = 'GATEKEEPER_BUDGET_INSUFFICIENT';
+  err.snapshot_id = details.snapshot_id ?? null;
+  err.task_id = details.task_id ?? null;
+  err.reason = String(details.reason || 'budget_insufficient_for_gatekeeper_custom_probe');
+  err.cost = details.cost ?? {
+    model_calls: 0,
+    total_tokens: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    provider_cost_usd: 0,
+    provider_cost_complete: true,
+    usage_complete: true,
+    wall_s: 0,
+  };
+  return err;
+}
+
+export function isGatekeeperBudgetError(err) {
+  return Boolean(err && typeof err === 'object' && err.code === 'GATEKEEPER_BUDGET_INSUFFICIENT');
+}
+
+/**
  * Format deterministic, non-colliding eval_id (`<= 96` chars, valid under EVAL_ID_RE, zero `..`)
  * with `_r<N>` suffix for outage retries. Always preserves the 10-char `pairKey` prefix AND retry
  * suffix intact by truncating ONLY the `snapshotId` segment when needed.

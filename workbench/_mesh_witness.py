@@ -36,6 +36,8 @@ _ORIGIN_ON_FACET_TOL = 1e-12
 _BARYCENTRIC_TOL = 1e-6
 # Upper bound on polytope expansion iterations (typical convex pairs converge in 4-20).
 _MAX_POLYTOPE_ITERS = 128
+_MJGEOM_MESH = int(mujoco.mjtGeom.mjGEOM_MESH)
+_MJGEOM_BOX = int(mujoco.mjtGeom.mjGEOM_BOX)
 
 
 def _point_to_triangles_closest_and_dist(
@@ -135,11 +137,12 @@ def _point_to_triangles_closest_and_dist(
 
 def _is_supported_mesh_polytope_pair(model: mujoco.MjModel, ga: int, gb: int) -> bool:
     """True for convex polytope pairs involving at least one mesh (mesh-mesh, mesh-box, box-mesh)."""
-    mesh_t = int(mujoco.mjtGeom.mjGEOM_MESH)
-    box_t = int(mujoco.mjtGeom.mjGEOM_BOX)
-    ta = int(model.geom_type[ga])
-    tb = int(model.geom_type[gb])
-    return (ta == mesh_t or tb == mesh_t) and ta in (mesh_t, box_t) and tb in (mesh_t, box_t)
+    gtypes = model.geom_type
+    ta = int(gtypes[ga])
+    tb = int(gtypes[gb])
+    return (ta == _MJGEOM_MESH or tb == _MJGEOM_MESH) and (
+        (ta == _MJGEOM_MESH or ta == _MJGEOM_BOX) and (tb == _MJGEOM_MESH or tb == _MJGEOM_BOX)
+    )
 
 
 def is_inconsistent_mesh_witness(
@@ -162,36 +165,55 @@ def is_inconsistent_mesh_witness(
     ga, gb = int(geom_a), int(geom_b)
     if not (0 <= ga < ngeom and 0 <= gb < ngeom):
         return False
-    if not _is_supported_mesh_polytope_pair(model, ga, gb):
+    gtypes = model.geom_type
+    ta_t = int(gtypes[ga])
+    tb_t = int(gtypes[gb])
+    if not (
+        (ta_t == _MJGEOM_MESH or tb_t == _MJGEOM_MESH)
+        and (ta_t == _MJGEOM_MESH or ta_t == _MJGEOM_BOX)
+        and (tb_t == _MJGEOM_MESH or tb_t == _MJGEOM_BOX)
+    ):
         return False
-    if not (math.isfinite(dist) and bool(np.all(np.isfinite(p0))) and bool(np.all(np.isfinite(p1)))):
+    p0x, p0y, p0z = float(p0[0]), float(p0[1]), float(p0[2])
+    p1x, p1y, p1z = float(p1[0]), float(p1[1]), float(p1[2])
+    if not (
+        math.isfinite(dist)
+        and math.isfinite(p0x) and math.isfinite(p0y) and math.isfinite(p0z)
+        and math.isfinite(p1x) and math.isfinite(p1y) and math.isfinite(p1z)
+    ):
         return True
     dmax = float(distmax)
     if math.isfinite(dmax) and dmax > 0.0 and dist >= dmax * (1.0 - 1e-9):
         return False
 
-    span = float(np.linalg.norm(p0 - p1))
-    tol = max(_WITNESS_ABS_TOL_M, _WITNESS_REL_TOL * abs(dist))
-    if abs(span - abs(dist)) > tol:
+    span = math.hypot(p0x - p1x, p0y - p1y, p0z - p1z)
+    adist = abs(dist)
+    tol = _WITNESS_ABS_TOL_M if (_WITNESS_REL_TOL * adist) < _WITNESS_ABS_TOL_M else (_WITNESS_REL_TOL * adist)
+    if abs(span - adist) > tol:
         return True
 
-    rb_a = float(model.geom_rbound[ga])
-    rb_b = float(model.geom_rbound[gb])
+    rbounds = model.geom_rbound
+    rb_a = float(rbounds[ga])
+    rb_b = float(rbounds[gb])
     if rb_a > 0.0 and rb_b > 0.0:
-        pos_a = data.geom_xpos[ga]
-        pos_b = data.geom_xpos[gb]
-        ta = rb_a + max(_WITNESS_ABS_TOL_M, _WITNESS_REL_TOL * rb_a)
-        tb = rb_b + max(_WITNESS_ABS_TOL_M, _WITNESS_REL_TOL * rb_b)
-        in_order = (
-            float(np.linalg.norm(p0 - pos_a)) <= ta
-            and float(np.linalg.norm(p1 - pos_b)) <= tb
-        )
-        swapped = (
-            float(np.linalg.norm(p0 - pos_b)) <= tb
-            and float(np.linalg.norm(p1 - pos_a)) <= ta
-        )
-        if not (in_order or swapped):
-            return True
+        xpos = data.geom_xpos
+        pos_a = xpos[ga]
+        pos_b = xpos[gb]
+        ax, ay, az = float(pos_a[0]), float(pos_a[1]), float(pos_a[2])
+        bx, by, bz = float(pos_b[0]), float(pos_b[1]), float(pos_b[2])
+        ta = rb_a + (_WITNESS_ABS_TOL_M if (_WITNESS_REL_TOL * rb_a) < _WITNESS_ABS_TOL_M else (_WITNESS_REL_TOL * rb_a))
+        tb = rb_b + (_WITNESS_ABS_TOL_M if (_WITNESS_REL_TOL * rb_b) < _WITNESS_ABS_TOL_M else (_WITNESS_REL_TOL * rb_b))
+        if (
+            math.hypot(p0x - ax, p0y - ay, p0z - az) <= ta
+            and math.hypot(p1x - bx, p1y - by, p1z - bz) <= tb
+        ):
+            return False
+        if (
+            math.hypot(p0x - bx, p0y - by, p0z - bz) <= tb
+            and math.hypot(p1x - ax, p1y - ay, p1z - az) <= ta
+        ):
+            return False
+        return True
     return False
 
 

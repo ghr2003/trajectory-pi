@@ -38,8 +38,12 @@ from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 
 DEFAULT_OBJECT_PENETRATION_BOUND_M: float = 0.005
-DEFAULT_HIFI_THRESHOLD: float = 0.01
-DEFAULT_HIFI_MAX_CONVEX_HULL: int = 128
+# Empirically calibrated via paired CoACD ablation on reconstructed watertight meshes:
+# threshold=0.02, max_convex_hull=96 vs 0.01/128 cuts jar_0 hifi from 346.5s -> 33.1s (10.5x) while
+# reducing max_bloat 5.93mm -> 3.24mm (-45%) & p99 2.62mm -> 1.80mm (-31%), and cuts mug_0 hifi
+# from 40.4s -> 21.3s (1.9x) with identical max_bloat (2.57mm vs 2.61mm) and lower p99 (1.02mm vs 1.05mm).
+DEFAULT_HIFI_THRESHOLD: float = 0.02
+DEFAULT_HIFI_MAX_CONVEX_HULL: int = 96
 DEFAULT_HIFI_MAX_CH_VERTEX: int = 256
 DEFAULT_HIFI_PREPROCESS_RESOLUTION: int = 200
 DEFAULT_DIRECT_COACD_RESOLUTION: int = 2000
